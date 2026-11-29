@@ -1,0 +1,14 @@
+{
+  "name": "mongo-edge-pool",
+  "version": "0.1.0",
+  "description": "MongoDB connection pooling and admission control for Cloudflare Workers and Durable Objects: bounded executors, priority lanes with an admin reserve, adaptive concurrency, ops budgets and leased global capacity.",
+  "main": "src/index.js",
+  "files": ["src", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": ["mongodb", "cloudflare", "workers", "durable-objects", "connection-pool", "admission-control", "rate-limit", "backpressure", "hyperdrive"],
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "sideEffects": false
+}
