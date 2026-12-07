@@ -1,0 +1,45 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for the report. For a security problem, use private vulnerability reporting instead (see SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The smallest code and configuration that show the problem.
+      render: js
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and headers
+      description: Errors, and the Server-Timing header of an affected response. Remove secrets and connection strings.
+      render: txt
+  - type: input
+    id: version
+    attributes:
+      label: mongo-edge-pool version
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: Driver and version
+      placeholder: mongodb 7.0.0, or mongoose 9.0.0
+  - type: input
+    id: wrangler
+    attributes:
+      label: Wrangler version and compatibility date
+      placeholder: wrangler 4.50.0, 2025-11-01
