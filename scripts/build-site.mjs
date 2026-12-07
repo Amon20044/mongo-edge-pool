@@ -116,6 +116,15 @@ const marked = new Marked({
       const external = /^https?:/.test(target) && !target.startsWith(SITE);
       return `<a href="${escapeHtml(target)}"${title ? ` title="${escapeHtml(title)}"` : ''}${external ? ' rel="noopener"' : ''}>${text}</a>`;
     },
+    // GitHub-style alerts (> [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]) render as callouts.
+    blockquote({ tokens }) {
+      const body = this.parser.parse(tokens);
+      const m = body.match(/^<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/);
+      if (!m) return `<blockquote>\n${body}</blockquote>\n`;
+      const kind = m[1].toLowerCase();
+      const glyph = { note: 'info', tip: 'check', important: 'info', warning: 'triangle-alert', caution: 'triangle-alert' }[kind];
+      return `<div class="callout ${kind}" role="note">${icon(glyph)}<div>${body.replace(m[0], '<p>')}</div></div>\n`;
+    },
     table(token) {
       const cell = (c, tag) => `<${tag}${c.align ? ` style="text-align:${c.align}"` : ''}>${this.parser.parseInline(c.tokens)}</${tag}>`;
       const headRow = `<tr>${token.header.map((c) => cell(c, 'th')).join('')}</tr>`;
