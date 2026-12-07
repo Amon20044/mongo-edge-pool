@@ -527,7 +527,7 @@ function landingBody(base) {
   const html = read('site/index.html');
   const learn = (html.match(/<script type="text\/plain" id="ai-learn">([\s\S]*?)<\/script>/) || [])[1] || '';
   return html
-    .replaceAll('{{LEARN_Q}}', encodeURIComponent(learn.trim()))
+    .replaceAll('{{LEARN_Q}}', encodeURIComponent(learn.trim().replaceAll('{{VERSION}}', pkg.version)))
     .replace('<!--CHROME-->', '')
     .replace('<!--FOOTER-->', '')
     .replaceAll('{{BASE}}', base)
@@ -539,8 +539,9 @@ function landingPage() {
   const path = '';
   const base = './';
   searchIndex.push({ t: 'MEP: Mongo Edge Pool', u: './', s: 'Home', x: landing.description });
-  searchIndex.push({ t: 'Benchmarks: MEP vs connecting per request', u: '#benchmarks', s: 'Home', x: 'Median latency 28.3 ms to 3.5 ms, throughput 2,154 to 15,177 requests a second, 128 to 10 open sockets.' });
-  searchIndex.push({ t: 'Pool calculator', u: '#calculator', s: 'Home', x: 'How many objects, which POOL_SIZE, how many MongoDB connections and what it costs for your traffic.' });
+  searchIndex.push({ t: 'What it saves: benchmarks', u: '#saves', s: 'Home', x: 'Median latency 37.9 ms to 4.7 ms, throughput 1,673 to 12,683 requests a second, 12,288 to 10 connections opened, 27% to 100% of a burst served.' });
+  searchIndex.push({ t: 'Pool calculator', u: '#calculator', s: 'Home', x: 'Objects awake, POOL_SIZE, MongoDB connections, and the Durable Objects cost for your traffic at Cloudflare prices.' });
+  searchIndex.push({ t: 'Simulator', u: '#simulator', s: 'Home', x: 'Watch the pool fill, ramp, round robin and queue as traffic grows.' });
   searchIndex.push({ t: 'Set it up with your AI', u: '#ai-setup', s: 'Home', x: 'One copyable prompt for Claude Code, Cursor, Copilot or Codex that installs and wires MEP.' });
   const jsonLd = {
     '@context': 'https://schema.org',

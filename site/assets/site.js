@@ -59,7 +59,7 @@
   // ── setup steps ──
   const steps = $('[data-steps]');
   if (steps) {
-    const files = ['terminal', 'src/index.ts · the pool object', 'src/index.ts · the Worker', 'wrangler.jsonc'];
+    const files = ['terminal', 'src/index.ts · the Durable Objects', 'src/index.ts · the Worker', 'wrangler.jsonc'];
     let current = 0;
     const show = (i) => {
       current = i;
@@ -77,39 +77,59 @@
   }
 
   // ── calculator ──
+  // Durable Objects pricing, Workers Paid (developers.cloudflare.com/durable-objects/platform/pricing):
+  // requests $0.15/M after 1M a month (every RPC call is one), duration $12.50/M GB-s after
+  // 400,000 GB-s, 128 MB per object, billed while awake and unable to hibernate. A pool object holds
+  // a MongoDB connection, so it is billed while awake; the coordinator holds none, so it is billed for
+  // its heartbeat requests, not for idle time.
   const calc = $('[data-calc]');
   if (calc) {
-    const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Math.round(n).toLocaleString('en-US'));
-    const money = (n) => (n < 0.01 ? '$0' : n < 10 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`);
-    const usersFrom = (v) => Math.round(100 * Math.pow(5000, v / 100)); // 100 .. 500,000, log scale
-    const inputs = { users: $('#c-users'), every: $('#c-every'), ms: $('#c-ms'), hours: $('#c-hours'), members: $('#c-members') };
+    const fmt = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Math.round(n).toLocaleString('en-US'));
+    const money = (n) => (n < 0.005 ? '$0' : n < 10 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`);
+    const qpsFrom = (v) => Math.max(1, Math.round(Math.pow(10, (v / 100) * 4))); // 1 .. 10,000, log scale
+    const duration = (h) => (h >= 48 ? `${Math.round(h / 24).toLocaleString('en-US')} days` : `${Math.round(h).toLocaleString('en-US')} h`);
+    const inputs = { qps: $('#c-qps'), hours: $('#c-hours'), quiet: $('#c-quiet'), ms: $('#c-ms') };
     const out = (k, v) => { const o = $(`[data-out="${k}"]`, calc); if (o) o.textContent = v; };
     const res = (k) => $(`[data-r="${k}"]`, calc);
+    const MONTH_S = 30 * 86400;
     const update = () => {
-      const users = usersFrom(Number(inputs.users.value));
-      const every = Number(inputs.every.value);
-      const ms = Number(inputs.ms.value);
+      const qps = qpsFrom(Number(inputs.qps.value));
       const hours = Number(inputs.hours.value);
-      const members = Number(inputs.members.value);
-      out('users', fmt(users)); out('every', `${every} s`); out('ms', `${ms} ms`); out('hours', `${hours} h`); out('members', String(members));
-      const rps = users / every;
+      const quietShare = Number(inputs.quiet.value) / 100;
+      const ms = Number(inputs.ms.value);
+      out('qps', fmt(qps)); out('hours', `${hours} h`); out('quiet', `${Math.round(quietShare * 100)}% of peak`); out('ms', `${ms} ms`);
+
+      // One object serves the lower of Cloudflare's ~1,000 requests/s soft limit and 64 in flight at 85%.
       const perObject = Math.min(1000, (64 * 0.85) / (ms / 1000));
-      const objects = Math.max(1, Math.ceil(rps / perObject));
-      const poolSize = Math.max(2, objects + 1);
-      const conns = (poolSize + 1) * (8 + 2 * members);
-      const gbs = (h) => 0.125 * h * 3600 * 30;
-      const price = 12.5 / 1e6;
-      // Busy hours: the objects the peak needs. Quiet hours: pool-0 wakes for stray requests; counted as awake.
-      const withMep = (objects * gbs(hours) + gbs(24 - hours) * (rps > 0 ? 1 : 0)) * price;
-      const alwaysOn = (poolSize + 1) * gbs(24) * price;
-      const saved = alwaysOn > 0 ? Math.max(0, 1 - withMep / alwaysOn) : 0;
-      res('rps').textContent = fmt(rps);
-      res('objects').textContent = String(objects);
-      res('poolsize').textContent = String(poolSize);
+      const need = (q) => (q > 0 ? Math.ceil(q / perObject) : 0);
+      const peakObjects = Math.max(1, need(qps));
+      const quietQps = qps * quietShare;
+      const quietObjects = need(quietQps);
+      const poolSize = Math.min(64, Math.max(2, peakObjects + 1));
+      const conns = poolSize * (8 + 2 * 3);
+
+      const busyS = (hours / 24) * MONTH_S;
+      const quietS = MONTH_S - busyS;
+      const queries = qps * busyS + quietQps * quietS;
+      const beats = peakObjects * busyS + quietObjects * quietS; // ≤ 1 per awake object per second
+      const gbs = 0.125 * (peakObjects * busyS + quietObjects * quietS);
+      const requestsCost = (Math.max(0, queries + beats - 1e6) * 0.15) / 1e6;
+      const durationCost = (Math.max(0, gbs - 400000) * 12.5) / 1e6;
+      const total = requestsCost + durationCost;
+      const alwaysOnDuration = (Math.max(0, 0.125 * poolSize * MONTH_S - 400000) * 12.5) / 1e6;
+      const alwaysOn = requestsCost + alwaysOnDuration;
+
+      res('objects').textContent = String(peakObjects);
+      res('poolsize').textContent = `set POOL_SIZE to ${poolSize}`;
       res('conns').textContent = String(conns);
-      res('cost').textContent = `${money(withMep)} / month`;
+      res('time').textContent = duration((queries * 0.265) / 3600);
+      res('avoided').textContent = fmt(queries * 2);
+      res('cost').textContent = `${money(total)} / month`;
+      res('req').textContent = `requests ${fmt(queries + beats)} → ${money(requestsCost)}`;
+      res('dur').textContent = `duration ${fmt(gbs)} GB-s → ${money(durationCost)}`;
+      const saved = alwaysOn > 0 ? Math.max(0, 1 - total / alwaysOn) : 0;
       res('bar').style.width = `${Math.max(3, (1 - saved) * 100).toFixed(1)}%`;
-      res('vs').textContent = `${Math.round(saved * 100)}% less than ${money(alwaysOn)} for the same objects always on. Before the 400,000 GB-s your plan includes.`;
+      res('vs').textContent = alwaysOn > total ? `${Math.round(saved * 100)}% less than ${money(alwaysOn)} with ${poolSize} objects always awake.` : 'Within the included usage of Workers Paid.';
     };
     Object.values(inputs).forEach((i) => i.addEventListener('input', update));
     update();

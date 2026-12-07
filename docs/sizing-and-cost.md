@@ -77,19 +77,31 @@ many responses, raise `POOL_MAX_INFLIGHT` or `POOL_SIZE`.
 
 ### The coordinator
 
-The coordinator is one more Durable Object per pool and cluster. It costs:
+The coordinator is one more Durable Object per pool and cluster. On
+[Cloudflare's pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), an
+object that is idle and able to hibernate is not billed for duration. The coordinator holds no
+connections, sets no alarms and keeps no timers, so it is billed only while it handles a heartbeat.
+What it costs:
 
-- **Requests:** at most one heartbeat per active pool object per `beatMs` (default 1 second), so at
-  most 86,400 per object per day while that object has traffic all day, and none while it is idle.
-  Four objects busy around the clock send at most 345,600 a day.
-- **Duration:** it is in memory while heartbeats arrive, so with traffic all day it is billed like
-  one more awake object (the formula above). When the pool goes idle it receives nothing, holds no
-  connections and sets no alarms, so it leaves memory with the pool objects and costs nothing.
+- **Requests:** at most one heartbeat per active pool object per `beatMs` (default 1 second): at
+  most 86,400 per object per day while that object has traffic all day, none while it is idle.
+  Four objects busy around the clock send at most 10.4 million a month, $1.41 at $0.15 per million
+  after the included million.
+- **Duration:** the time to handle each heartbeat. No MongoDB connection, so no idle time is billed.
 - **Storage:** one small record per lease and one for the placement, written on grant and release,
   not on every heartbeat.
 
 It adds nothing to your MongoDB cluster. Raise `beatMs` to send fewer heartbeats; the pool table is
 then refreshed less often.
+
+### Requests are the larger cost at high traffic
+
+Every query is one Durable Object request (an RPC call is billed as one request), and so is every
+page of a streamed cursor and every step of a transaction. At $0.15 per million after the included
+million, 100 queries a second around the clock is 259 million requests, about $39 a month. Connecting
+per request has no Durable Object requests, but every request pays the connection setup and opens
+new connections on your cluster. The [calculator](https://mep.heyamon.com/#calculator) shows both
+parts for your traffic.
 
 ## Related
 

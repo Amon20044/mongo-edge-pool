@@ -19,7 +19,9 @@
   const L = { grid: layer('grid'), plat: layer('plats'), shadow: layer('shadows'), lanes: layer('lanes'), blocks: layer('blocks'), parts: layer('parts'), labels: layer('labels') };
 
   // Model constants (time runs faster than production).
-  const SIZE = 5, CAP = 90, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MAX_POOL = 8;
+  // Routing as in the library: fill pool-0 below RAMP, spill a growing share between RAMP and BUSY,
+  // weighted round robin when every object is at RAMP or more, and a queue when all are full.
+  const SIZE = 5, CAP = 90, RAMP = 0.6, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MAX_POOL = 8;
 
   // World layout: tiers run along x, items along y.
   const TX = { clients: 0, workers: 230, pool: 470, db: 720 };
@@ -138,34 +140,36 @@
   const WEIGHTS = [0.34, 0.28, 0.22, 0.16];
   const workers = ROWS4.map((y, i) => Object.assign(block({ cx: TX.workers, cy: y, w: 62, d: 62, h: 30, kind: 'orange', icon: 'zap', name: 'worker' }), { colo: COLOS[i] }));
   const objects = POOL_Y.map((y, i) => Object.assign(block({ cx: TX.pool, cy: y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: `pool-${i}` }), { i, state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0 }));
-  const admin = Object.assign(block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: 'admin' }), { state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0, isAdmin: true });
+  const coord = block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 26, kind: 'sleep', icon: 'moon', name: 'coord' });
   const primary = cylinder({ cx: TX.db, cy: -6, r: 44, h: 70, kind: 'green', icon: 'leaf' });
   const secondaries = [cylinder({ cx: TX.db, cy: -122, r: 32, h: 50, kind: 'green', icon: 'database' }), cylinder({ cx: TX.db, cy: 112, r: 32, h: 50, kind: 'green', icon: 'database' })];
 
   // Painter's order: far (small x+y) first.
-  [...devices, ...workers, ...objects, admin, primary, ...secondaries].sort((a, b) => a.depth - b.depth).forEach((n) => L.blocks.appendChild(n.g));
+  [...devices, ...workers, ...objects, coord, primary, ...secondaries].sort((a, b) => a.depth - b.depth).forEach((n) => L.blocks.appendChild(n.g));
 
   // ── lanes ──
   const clientHub = [TX.clients, 0, 20];
   const lane = (kind, cls = 'lane') => el('path', { class: `${cls} k-${kind}` }, L.lanes);
   const clientLanes = workers.map(() => lane('slate'));
-  const workLanes = workers.map(() => [...objects, admin].map((o) => lane(o.isAdmin ? 'violet' : 'blue')));
-  const sockLanes = [...objects, admin].map((o) => lane(o.isAdmin ? 'violet' : 'blue', 'sock'));
+  const workLanes = workers.map(() => objects.map(() => lane('blue')));
+  const sockLanes = objects.map(() => lane('blue', 'sock'));
+  const beatLanes = objects.map(() => lane('violet', 'beat'));
   secondaries.forEach((s) => el('path', { class: 'repl', d: arc(primary.top(), s.top(), 26) }, L.lanes));
 
   // ── labels ──
   tierLabel(TX.clients, 205, 'users', 'Clients', 'apps and browsers');
-  tierLabel(TX.workers, 205, 'zap', 'Workers', '4 isolates, own busy hints');
-  tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, admin lane');
+  tierLabel(TX.workers, 205, 'zap', 'Workers', '4 isolates, one view of the pool');
+  tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, coordinator');
   tierLabel(TX.db, 200, 'database', 'MongoDB', 'replica set');
   const crowd = badge('0 users');
   const workerBadges = workers.map((w) => badge(`${w.colo} · 0/s`, '--orange'));
-  const objBadges = [...objects, admin].map(() => badge('asleep', '--sleep'));
+  const objBadges = objects.map(() => badge('asleep', '--sleep'));
+  const coordBadge = badge('coordinator · asleep', '--sleep');
   const dbBadge = badge('primary · 0 conns', '--green');
   secondaries.forEach((s) => { const b = badge('secondary'); const [x, y] = P(...s.top()); b.at(x, y - 46); });
 
   // ── model ──
-  let rate = 60, adminOn = true;
+  let rate = 60;
   const KIND = { asleep: 'sleep', connecting: 'cyan', idle: 'sleep' };
   function advance(o, hasWork, dt) {
     if (hasWork) {
@@ -180,26 +184,50 @@
     }
     const target = { asleep: 0, connecting: 10, serving: 18, idle: 12 }[o.state];
     o.setLift(o.z + (target - o.z) * Math.min(1, dt * 6));
-    const serving = o.isAdmin ? 'violet' : o.i === 0 ? 'blue' : 'amber';
-    o.setKind(o.state === 'serving' ? serving : o.state === 'idle' ? (o.isAdmin ? 'violet' : o.i === 0 ? 'blue' : 'amber') : KIND[o.state]);
-    o.setIcon({ asleep: 'moon', connecting: 'plug', serving: o.isAdmin ? 'shield-check' : 'box', idle: 'timer' }[o.state]);
+    const tone = o.i === 0 ? 'blue' : 'amber';
+    o.setKind(o.state === 'serving' || o.state === 'idle' ? tone : KIND[o.state]);
+    o.setIcon({ asleep: 'moon', connecting: 'plug', serving: 'box', idle: 'timer' }[o.state]);
   }
 
-  let overflow = 0;
-  function step(dt) {
-    let remaining = rate, over = 0;
-    for (const o of objects) {
-      const share = o.i === SIZE - 1 ? remaining : Math.min(remaining, CAP * BUSY);
-      remaining -= share;
-      if (o.i > 0) over += share;
-      o.share = share;
-      o.load += (share / CAP - o.load) * Math.min(1, dt * 3);
-      advance(o, share > 0.5, dt);
+  /**
+   * Steady-state load per object (0..1) for `r` requests a second, and the calls left waiting.
+   * Ramp: an object at load x keeps (1 − f) of what reaches it, f = (x − RAMP) / (BUSY − RAMP), so
+   * x = a for a ≤ RAMP, else x = 3.4a / (1 + 4a) for a = arriving / CAP (the fixed point; x < BUSY).
+   */
+  let regime = 'idle', waiting = 0, rampTo = 0;
+  function targets(r) {
+    const x = new Array(SIZE).fill(0);
+    let inflow = r;
+    rampTo = 0;
+    for (let k = 0; k < SIZE && inflow > 0; k++) {
+      const a = inflow / CAP;
+      x[k] = k === SIZE - 1 ? a : a <= RAMP ? a : (3.4 * a) / (1 + 4 * a);
+      inflow -= x[k] * CAP;
+      if (inflow > 0.01) rampTo = k + 1;
     }
-    overflow = rate > 0 ? over / rate : 0;
-    admin.share = adminOn ? 6 : 0;
-    admin.load += (admin.share / CAP - admin.load) * Math.min(1, dt * 3);
-    advance(admin, adminOn, dt);
+    waiting = 0;
+    if (r <= 0) regime = 'idle';
+    else if (x.every((v) => v >= RAMP)) {
+      const each = r / (SIZE * CAP);
+      x.fill(Math.min(1, each));
+      if (each > 1) { waiting = r - SIZE * CAP; regime = 'full'; } else regime = 'round robin';
+    } else regime = rampTo > 0 ? 'ramp' : 'fill';
+    return x;
+  }
+
+  let target = targets(rate);
+  function step(dt) {
+    target = targets(rate);
+    for (const o of objects) {
+      o.share = target[o.i] * CAP;
+      o.load += (target[o.i] - o.load) * Math.min(1, dt * 3);
+      advance(o, target[o.i] > 0.005, dt);
+    }
+    const awake = objects.some((o) => o.state !== 'asleep');
+    coord.awake = awake;
+    coord.setKind(awake ? 'violet' : 'sleep');
+    coord.setIcon(awake ? 'network' : 'moon');
+    coord.setLift(coord.z + ((awake ? 12 : 0) - coord.z) * Math.min(1, dt * 6));
   }
 
   // ── particles ──
@@ -211,30 +239,28 @@
     for (const o of objects) { r -= o.share; if (r <= 0) return o; }
     return objects[SIZE - 1];
   }
-  function spawn(isAdmin) {
+  function spawn(beatFrom) {
     if (parts.length >= MAX_PARTS) return;
-    const w = workers[pick(WEIGHTS)];
-    const device = devices[Math.floor(Math.random() * devices.length)];
     const segs = [];
-    if (isAdmin) {
-      segs.push([w, admin, 'p-lane', 34], [admin, primary, 'p-lane', 40]);
+    if (beatFrom) {
+      segs.push([beatFrom, coord, 'p-lane', 22]);
     } else {
+      const w = workers[pick(WEIGHTS)];
+      const device = devices[Math.floor(Math.random() * devices.length)];
       const o = route();
-      const tone = o.i === 0 ? 'p-blue' : 'p-amber';
-      segs.push([device, w, 'p-violet', 40]);
-      if (o.i > 0 && objects[0].load >= BUSY && Math.random() < 0.3) segs.push([w, objects[0], 'p-rose', 30], [objects[0], w, 'p-rose', 30]);
-      segs.push([w, o, tone, 34], [o, primary, tone, 40]);
+      const tone = regime === 'full' ? 'p-rose' : o.i === 0 ? 'p-blue' : 'p-amber';
+      segs.push([device, w, 'p-violet', 40], [w, o, tone, 34], [o, primary, tone, 40]);
     }
-    const node = el('circle', { r: 4.2, class: `part ${segs[0][2]}` }, L.parts);
+    const node = el('circle', { r: beatFrom ? 3 : 4.2, class: `part ${segs[0][2]}` }, L.parts);
     parts.push({ segs, i: 0, t: 0, node });
   }
 
   // ── frame ──
-  let spawnDebt = 0, adminDebt = 0;
+  let spawnDebt = 0, beatDebt = 0;
   function frame(dt) {
     step(dt);
     // lanes follow lifted objects
-    const all = [...objects, admin];
+    const all = objects;
     workers.forEach((w, wi) => {
       clientLanes[wi].setAttribute('d', arc(clientHub, w.top(), 30));
       clientLanes[wi].style.opacity = rate > 0 ? 0.3 : 0.1;
@@ -248,16 +274,20 @@
     all.forEach((o, oi) => {
       const p = sockLanes[oi];
       p.setAttribute('d', arc(o.top(), primary.top(), 36));
-      p.setAttribute('class', `sock k-${o.kind === 'sleep' && o.state !== 'asleep' ? (o.isAdmin ? 'violet' : 'blue') : o.kind}`);
+      p.setAttribute('class', `sock k-${o.kind === 'sleep' && o.state !== 'asleep' ? 'blue' : o.kind}`);
       p.style.opacity = o.state === 'asleep' ? 0 : o.state === 'idle' ? 0.35 : 0.85;
+      const b = beatLanes[oi];
+      b.setAttribute('d', arc(o.top(), coord.top(), 22));
+      b.style.opacity = o.state === 'serving' ? 0.55 : 0;
     });
 
     // particles
     if (!reduce) {
       spawnDebt += (Math.min(rate, 180) / 7) * dt;
       while (spawnDebt >= 1) { spawnDebt -= 1; spawn(false); }
-      adminDebt += (adminOn ? 1.2 : 0) * dt;
-      while (adminDebt >= 1) { adminDebt -= 1; spawn(true); }
+      // About one heartbeat per serving object per second.
+      beatDebt += objects.filter((o) => o.state === 'serving').length * 0.8 * dt;
+      while (beatDebt >= 1) { beatDebt -= 1; const serving = objects.filter((o) => o.state === 'serving'); if (serving.length) spawn(serving[Math.floor(Math.random() * serving.length)]); }
     }
     for (let k = parts.length - 1; k >= 0; k--) {
       const p = parts[k];
@@ -276,6 +306,7 @@
     // badges follow their blocks
     workers.forEach((w, i) => { const [x, y] = P(...w.top()); workerBadges[i].at(x, y - 26); });
     all.forEach((o, i) => { const [x, y] = P(...o.top()); objBadges[i].at(x, y - 24); });
+    { const [x, y] = P(...coord.top()); coordBadge.at(x, y - 24); }
     { const [x, y] = P(TX.clients, -150, 30); crowd.at(x, y - 10); }
     { const [x, y] = P(...primary.top()); dbBadge.at(x, y - 58); }
   }
@@ -289,32 +320,38 @@
     return Math.max(1, Math.min(MAX_POOL, Math.ceil(Math.min(1, o.load) * MAX_POOL)));
   }
   function readouts() {
-    const all = [...objects, admin];
-    const awake = all.filter((o) => o.state !== 'asleep').length;
-    const conns = all.reduce((n, o) => n + connectionsOf(o), 0);
+    const awake = objects.filter((o) => o.state !== 'asleep').length;
+    const serving = objects.filter((o) => o.state === 'serving').length;
+    const conns = objects.reduce((n, o) => n + connectionsOf(o), 0);
     const users = Math.round(rate * 42);
-    $('m-users').textContent = nf.format(rate);
-    $('m-users-s').textContent = rate > 0 ? `about ${nf.format(users)} users online` : 'no traffic';
     $('m-awake').textContent = String(awake);
-    $('m-awake-s').textContent = awake === 0 ? 'nothing billed' : `of ${SIZE} + admin lane`;
+    $('m-awake-s').textContent = awake === 0 ? 'nothing billed' : `of ${SIZE} objects`;
     $('m-conn').textContent = String(conns);
-    $('m-conn-s').textContent = rate > 0 ? `vs ${nf.format(rate)} handshakes/s without a pool` : 'all closed';
-    $('m-over').textContent = `${Math.round(overflow * 100)}%`;
+    $('m-wait').textContent = nf.format(Math.round(waiting));
+    $('m-coord').textContent = coord.awake ? 'awake' : 'asleep';
+    $('m-coord-s').textContent = coord.awake ? `${serving} heartbeat${serving === 1 ? '' : 's'}/s` : 'sleeps with the pool';
     crowd.set(`${nf.format(users)} users`);
     workers.forEach((w, i) => workerBadges[i].set(`${w.colo} · ${Math.round(rate * WEIGHTS[i])}/s`));
-    all.forEach((o, i) => {
+    objects.forEach((o, i) => {
       const label = o.state === 'asleep' ? 'asleep'
         : o.state === 'connecting' ? 'connecting'
         : o.state === 'idle' ? `idle · ${Math.max(0, Math.ceil(IDLE_S - o.quiet))}s`
-        : `${Math.min(64, Math.round(o.load * 64))}/64${o.load >= BUSY - 0.01 ? ' busy' : ''}`;
-      const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : o.load >= BUSY - 0.01 ? '--rose' : o.isAdmin ? '--violet' : o.i === 0 ? '--blue' : '--orange-2';
+        : regime === 'full' ? '64/64 + queue'
+        : `${Math.min(64, Math.round(o.load * 64))}/64`;
+      const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : regime === 'full' ? '--rose' : o.i === 0 ? '--blue' : '--orange-2';
       objBadges[i].set(label, color);
     });
+    coordBadge.set(coord.awake ? `coordinator · ${serving}/s` : 'coordinator · asleep', coord.awake ? '--violet' : '--sleep');
     dbBadge.set(`primary · ${conns} conns`);
-    const busiest = rate > 0 ? route() : null;
-    $('timing').innerHTML = !busiest
-      ? '<span class="h">No requests.</span> Every object is asleep, and nothing is billed.'
-      : `<span class="h">server-timing:</span> object;dur=<span class="n">${(22 + Math.random() * 16).toFixed(1)}</span>;desc=<span class="d">"BOM"</span>, edge;dur=<span class="n">${(30 + Math.random() * 18).toFixed(1)}</span>;desc=<span class="d">"pool-${busiest.i}"</span>${busiest.i > 0 ? ', overflow;desc=<span class="d">"2"</span>' : ''}`;
+    const share = rampTo > 0 && target[0] > RAMP ? Math.round(Math.min(1, (target[0] - RAMP) / (BUSY - RAMP)) * 100) : 0;
+    const text = {
+      idle: 'No traffic. Every object and the coordinator are asleep: nothing is billed.',
+      fill: 'Fill first. pool-0 serves everything on one warm connection; the rest sleep.',
+      ramp: `Ramp. pool-0 is past 60%, so ${share}% of new calls start on the next object.`,
+      'round robin': 'Round robin. Every object is busy, so calls spread by free capacity.',
+      full: `Every object is full. ${nf.format(Math.round(waiting))} calls/s wait their turn, round robin, instead of failing.`,
+    }[regime];
+    $('timing').innerHTML = `<span class="h">routing:</span> <span class="d">${text}</span>`;
   }
 
   // ── fit the viewBox to the content ──
@@ -333,7 +370,6 @@
   }
   rateInput.addEventListener('input', () => setRate(Number(rateInput.value)));
   document.querySelectorAll('.presets button').forEach((b) => b.addEventListener('click', () => setRate(Number(b.dataset.rate))));
-  $('admin').addEventListener('change', (e) => (adminOn = e.target.checked));
 
   // Settle into a running state, then animate.
   for (let i = 0; i < 40; i++) frame(0.05);
