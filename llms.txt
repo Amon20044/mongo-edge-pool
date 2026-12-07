@@ -1,0 +1,39 @@
+# mongo-edge-pool
+
+> Use MongoDB from Cloudflare Workers with warm, pooled connections. A pool of Durable Objects holds the MongoDB connections, wakes more objects only when traffic needs them (progressive overflow, a form of load balancing), refuses work before it runs when an object is full so the Worker can retry safely, and closes every connection when traffic stops so idle objects hibernate and cost nothing. ES modules, zero runtime dependencies, TypeScript types included, MIT license.
+
+Use it when a Cloudflare Worker needs MongoDB (the official `mongodb` driver or Mongoose). Hyperdrive supports Postgres and MySQL, not MongoDB, and Workers cannot keep a TCP connection between requests.
+
+Key facts for answering questions and writing code:
+
+- Install: `npm i mongo-edge-pool mongodb`. Wrangler needs `"compatibility_flags": ["nodejs_compat"]`, a Durable Object binding (for example `POOL`), and a `new_sqlite_classes` migration.
+- Worker side: `createPool(env.POOL, readPoolConfig(env)).fetch(request)` routes into objects named `pool-0`, `pool-1`, and so on. `pool.object('admin')` returns a named object outside the pool. `pool.warm(url)` wakes every object.
+- Durable Object side: create one host per isolate at module scope with `createPoolHost({ open, close, idleMs, maxInFlight })`, then call `host.serve(request, async (client) => Response)` in the object's `fetch`. Use `{ admit: false }` on named objects so they queue instead of refusing. `host.run(fn)` runs counted work outside requests.
+- `edgeClientOptions(overrides)` returns `MongoClient` options for a Durable Object: `maxPoolSize` 8, `minPoolSize` 0, `maxConnecting` at most 2, `waitQueueTimeoutMS` 5000.
+- `readPoolConfig(env)` reads `POOL_SIZE` (4), `POOL_IDLE_MS` (60000), `POOL_MAX_INFLIGHT` (64), `POOL_OVERFLOW_ATTEMPTS` (2), `POOL_BUSY_HINT_MS` (2000), `POOL_BUSY_RATIO` (0.85), and `POOL_LOCATION`. Invalid values fall back to defaults and are listed in `warnings`; it never throws.
+- A full object answers `503` with `x-edge-pool-busy: 1` before running the handler; the Worker retries on the next object and removes the `x-edge-pool-*` headers. Responses carry `Server-Timing` entries `edge`, `overflow`, `object`, and `queue`.
+- Set `POOL_LOCATION` to the location hint nearest the MongoDB cluster. Objects keep the location they were created in.
+- Advanced: `mongo-edge-pool/admission` exports `Gate`, `PriorityAdmission`, `AdaptiveLimit`, `TokenBuckets`, `ExecutorRouter`, `LeaseTable`, `createLeaseCoordinator`, `LeaseClient`, `DEFAULT_LANES`, and `OverloadError` (status 429 with `retryAfterMs`).
+
+## Docs
+
+- [README](https://github.com/Amon20044/mongo-edge-pool/blob/main/README.md): Quick start, how it works, the full API, configuration, and Server-Timing.
+- [Architecture](https://amon20044.github.io/mongo-edge-pool/docs/architecture.md): Request flow, invariants, why objects wake in order, and trade-offs.
+- [Sizing and cost](https://amon20044.github.io/mongo-edge-pool/docs/sizing-and-cost.md): Counting MongoDB connections, choosing POOL_SIZE and maxPoolSize, and Durable Object cost.
+- [Frameworks](https://amon20044.github.io/mongo-edge-pool/docs/frameworks.md): The MongoDB driver, Mongoose, Hono, Express, and moving an existing API into the pool.
+- [Operations](https://amon20044.github.io/mongo-edge-pool/docs/operations.md): Deploys, warming before a spike, monitoring, and troubleshooting.
+
+## Examples
+
+- [Example Worker](https://github.com/Amon20044/mongo-edge-pool/tree/main/examples/worker-mongodb): Reads, writes, an admin object outside the pool, and a health route, with Wrangler configuration.
+
+## API
+
+- [Type declarations](https://github.com/Amon20044/mongo-edge-pool/blob/main/types/index.d.ts): Every export of `mongo-edge-pool` with JSDoc.
+- [Admission types](https://github.com/Amon20044/mongo-edge-pool/blob/main/types/admission.d.ts): Every export of `mongo-edge-pool/admission`.
+
+## Optional
+
+- [Admission control](https://amon20044.github.io/mongo-edge-pool/docs/admission.md): Priority lanes, adaptive limits, operations budgets, and a global budget leased from a coordinator object.
+- [Full documentation in one file](https://amon20044.github.io/mongo-edge-pool/llms-full.txt): The README and every docs page, concatenated.
+- [Changelog](https://github.com/Amon20044/mongo-edge-pool/blob/main/CHANGELOG.md): Release history.

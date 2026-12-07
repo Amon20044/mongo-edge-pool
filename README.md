@@ -1,106 +1,400 @@
+<div align="center">
+
+<img src="docs/assets/hero.svg" alt="Isometric diagram: client devices send requests to four Cloudflare Worker isolates, which route them into a pool of Durable Objects. pool-0 serves first, pool-1 and pool-2 take overflow, idle objects sleep, and an admin object has its own lane. Awake objects keep warm connections to a MongoDB replica set." width="100%">
+
 # mongo-edge-pool
 
-MongoDB pooling and admission control for Cloudflare Workers and Durable Objects. Cloudflare
-Hyperdrive does not support MongoDB; this library builds the same benefits from Durable Objects:
-a bounded number of database connections, however far Workers scale, with the important traffic
-always served first.
+**MongoDB connection pooling for Cloudflare Workers.**
+Warm connections in Durable Objects, a pool that scales to zero, and backpressure instead of overload.
 
-No dependencies. Every building block is a small, deterministic class with its own tests.
+[![CI](https://github.com/Amon20044/mongo-edge-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/Amon20044/mongo-edge-pool/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)
+![Types: included](https://img.shields.io/badge/types-included-blue.svg)
 
-```
-Worker request ──► executor Durable Object (1 of N)  ◄── ExecutorRouter: rendezvous hashing / power of two choices
-                     ├─ one MongoClient (edgeClientOptions: small pool, no idle sockets)
-                     └─ Gate
-                         1. TokenBuckets       ops/s budget per lane, unused capacity borrowed
-                         2. PriorityAdmission  in-flight limit, lanes, admin reserve, bounded queues
-                         3. AdaptiveLimit      AIMD on latency and overload errors moves the limit
-                     the limit itself is leased from ──► coordinator Durable Object (LeaseTable)
-```
+[Documentation](https://amon20044.github.io/mongo-edge-pool/) · [Quick start](#quick-start) · [How it works](#how-it-works) · [API](#api) · [Configuration](#configuration) · [Example](examples/worker-mongodb)
+
+</div>
+
+---
 
 ## Why
 
-- **Connections stay bounded.** N executors × `maxPoolSize` connections, whatever the request rate.
-  This matters on shared clusters (Atlas Flex: 500 connections, 500 ops/s).
-- **The admin lane always gets through.** It is `strict` (served first) and has `reserve` slots
-  that background work can never take.
-- **Overload is refused early, not queued forever.** Queues are bounded in length and wait time;
-  past either, callers get an `OverloadError` with `status: 429` and `retryAfterMs`. Memory stays
-  O(waiters) with a hard cap.
-- **The limit follows the database.** Latency well above the baseline, or overload errors (pool
-  checkout timeouts, throttling, "too many connections"), cut the limit multiplicatively. Health
-  grows it by one, after a cooldown, only when the limit was actually used.
-- **A global ceiling without a hop per query.** The coordinator leases blocks of capacity to
-  executors (`LeaseTable`): the sum granted never exceeds the budget, a dead executor's lease is
-  reclaimed after its TTL, and a stale executor's renewal is refused by epoch.
+A Worker cannot keep a TCP connection between requests. Connecting to MongoDB per request costs a
+TLS handshake, authentication and server selection (often 100–300 ms) and floods the cluster with
+connections as Workers scale out. [Hyperdrive](https://developers.cloudflare.com/hyperdrive/) solves
+this for Postgres and MySQL, not MongoDB, and the Atlas Data API has been retired.
 
-## Building blocks
+A **Durable Object** can keep a connection open. `mongo-edge-pool` turns that into a production pool:
 
-| Class | What it does | Cost |
-|---|---|---|
-| `PriorityAdmission` | in-flight limit shared by lanes: strict priority, reserves, deficit round robin over weights, priority aging (no starvation), bounded queues, abort signals | O(lanes) per call |
-| `AdaptiveLimit` | AIMD controller: latency p90 against a decaying baseline, overload errors, cooldown, [min, max] | O(window) |
-| `TokenBuckets` | ops/s budget split by weight; a lane can borrow what idle lanes did not use, never another lane's share | O(lanes), no timers |
-| `ExecutorRouter` | rendezvous hashing for keyed work (only a failed executor's keys move), power of two choices for the rest, a circuit breaker per executor | O(executors) |
-| `CircuitBreaker` | closed / open / half open with a single trial | O(1) |
-| `LeaseTable` | global budget granted in leased blocks with epochs and expiry | O(executors) |
-| `Gate` | buckets → admission → work, feeding the adaptive limit | — |
-| `createLeaseCoordinator`, `LeaseClient` | the coordinator Durable Object (leases persisted in its storage) and the executor side | — |
+| | |
+|---|---|
+| <img src="docs/assets/icons/cable.svg" width="18" height="18" alt=""> **Warm connections** | Each pool object holds one `MongoClient` and shares it with every request it serves. |
+| <img src="docs/assets/icons/moon.svg" width="18" height="18" alt=""> **Scale to zero** | With no traffic, no object is awake: an idle object closes MongoDB and hibernates, so you pay nothing. |
+| <img src="docs/assets/icons/split.svg" width="18" height="18" alt=""> **Progressive overflow** | Traffic wakes `pool-0` first; `pool-1`, `pool-2`, … wake only while the lower objects are busy. |
+| <img src="docs/assets/icons/layers.svg" width="18" height="18" alt=""> **Bounded connections** | Your cluster sees at most `objects × maxPoolSize` sockets, however far Workers scale. |
+| <img src="docs/assets/icons/circle-slash.svg" width="18" height="18" alt=""> **Backpressure** | A full object refuses work *before running it*, so the Worker safely retries elsewhere, even writes. |
+| <img src="docs/assets/icons/shield-check.svg" width="18" height="18" alt=""> **Lanes** | Admin or write-serializing traffic runs on named objects outside the pool, never queued behind users. |
+| <img src="docs/assets/icons/activity.svg" width="18" height="18" alt=""> **Observability** | `Server-Timing` on every response: which object answered, where it runs, queueing, overflow. |
 
-## Usage
+Zero dependencies. Bring your own driver: the official `mongodb` driver, Mongoose, or anything with
+a connect/close pair. Extracted from the API of [Evolve Gamer League](https://github.com/Amon20044),
+an esports platform, where it carries the backend's MongoDB traffic.
+
+## Quick start
+
+```sh
+npm install mongo-edge-pool mongodb
+```
+
+**`wrangler.jsonc`**
+
+```jsonc
+{
+  "name": "my-api",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],          // the MongoDB driver needs Node.js APIs
+  "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "PoolObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
+  "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "weur" } // put objects near your cluster
+}
+```
+
+**`src/index.js`**
 
 ```js
-const { Gate, edgeClientOptions, ExecutorRouter, createLeaseCoordinator, LeaseClient } = require('mongo-edge-pool');
-const { MongoClient } = require('mongodb');
+import { DurableObject } from 'cloudflare:workers';
+import { MongoClient } from 'mongodb';
+import { createPool, createPoolHost, readPoolConfig, edgeClientOptions } from 'mongo-edge-pool';
 
-// The coordinator Durable Object: at most 40 operations in flight over every executor.
-export const DbCoordinator = createLeaseCoordinator({ budget: 40, ttlMs: 30000, maxBlock: 8 });
+// One host per isolate (module scope): one MongoClient, idle shutdown and admission.
+let host;
+const hostFor = (env) =>
+  (host ??= createPoolHost({
+    open: async () => {
+      const client = new MongoClient(env.MONGODB_URI, edgeClientOptions({ appName: 'my-api' }));
+      await client.connect();
+      return client;
+    },
+    close: (client) => client.close(),
+    ...readPoolConfig(env), // idleMs, maxInFlight from POOL_* vars
+  }));
 
-// An executor Durable Object: one client, one gate.
-export class DbExecutor {
-  constructor(state, env) {
-    this.client = new MongoClient(env.MONGODB_URL, edgeClientOptions({ maxPoolSize: 8, appName: 'api' }));
-    this.gate = new Gate({
-      lanes: [
-        { name: 'admin', weight: 8, reserve: 2, strict: true, maxQueue: 200, maxWaitMs: 10000 },
-        { name: 'user', weight: 6, maxQueue: 1000, maxWaitMs: 5000 },
-        { name: 'background', weight: 1, maxQueue: 100, maxWaitMs: 60000 },
-      ],
-      limit: { initial: 4, min: 1, max: 8 },
-      opsPerSec: 100, // this executor's share of the cluster's ops budget
+export class PoolObject extends DurableObject {
+  fetch(request) {
+    return hostFor(this.env).serve(request, async (client) => {
+      const items = await client.db('shop').collection('items').find().limit(20).toArray();
+      return Response.json(items);
     });
-    this.lease = new LeaseClient({ coordinator: env.DB_COORDINATOR.get(env.DB_COORDINATOR.idFromName('global')), executor: state.id.toString(), want: 8, gate: this.gate });
-  }
-
-  async find(lane, collection, filter) {
-    await this.lease.ensure();
-    return this.gate.run(lane, () => this.client.db().collection(collection).find(filter).limit(50).toArray());
   }
 }
 
-// In the Worker: pick an executor, keyed (sticky) or by load.
-const router = new ExecutorRouter({ executors: ['db-0', 'db-1', 'db-2'] });
-const id = router.forKey(teamId);
+export default {
+  fetch: (request, env) => createPool(env.POOL, readPoolConfig(env)).fetch(request),
+};
 ```
 
-Map `OverloadError` to `429` with a `Retry-After` header (`Math.ceil(error.retryAfterMs / 1000)`).
+```sh
+npx wrangler secret put MONGODB_URI
+npx wrangler deploy
+```
 
-## Sizing
+A complete example with writes, an admin lane and a health check is in
+[`examples/worker-mongodb`](examples/worker-mongodb).
 
-- `maxPoolSize` per executor equals the gate's maximum limit: queue in the gate (bounded,
-  prioritized, measured), not in the driver's pool (FIFO, unbounded).
-- Executors × `maxPoolSize` plus every other client must stay under the cluster's connection
-  limit, with headroom for deploys (old and new objects overlap for a few minutes).
-- Cloudflare Workers can open only a few outbound connections at once per request:
-  `edgeClientOptions` sets `maxConnecting` to at most 2.
-- An open MongoDB socket keeps a Durable Object in memory (and billed) while it is open:
-  `minPoolSize: 0` and `maxIdleTimeMS` let idle objects be evicted.
+## How it works
 
-## Tests
+### The topology
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "ui-sans-serif, system-ui", "lineColor": "#64748b", "primaryTextColor": "#0f172a"}}}%%
+flowchart LR
+    C([Clients]):::client --> W
+
+    subgraph CF [Cloudflare]
+        W["Worker<br/><code>createPool()</code><br/>stateless router"]:::worker
+        subgraph P [Pool: wakes on demand, sleeps when idle]
+            P0["pool-0<br/>MongoClient"]:::hot
+            P1["pool-1<br/>MongoClient"]:::warm
+            PN["pool-N<br/>asleep"]:::sleep
+        end
+        A["admin<br/>named object"]:::admin
+    end
+
+    W -- "1st choice" --> P0
+    W -. "overflow while pool-0 is busy" .-> P1
+    W -. "only under heavy load" .-> PN
+    W -- "/admin/*" --> A
+
+    P0 <== "warm sockets" ==> DB[("MongoDB<br/>Atlas or self-hosted")]:::db
+    P1 <== "warm sockets" ==> DB
+    A <== "warm sockets" ==> DB
+
+    classDef client fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef worker fill:#ffedd5,stroke:#f97316,stroke-width:2px,color:#7c2d12
+    classDef hot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef warm fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    classDef sleep fill:#f1f5f9,stroke:#94a3b8,stroke-width:2px,color:#64748b,stroke-dasharray: 5 4
+    classDef admin fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef db fill:#d1fae5,stroke:#059669,stroke-width:3px,color:#064e3b
+    style CF fill:#fff7ed,stroke:#fb923c,stroke-width:1px,color:#9a3412
+    style P fill:#f0fdf4,stroke:#4ade80,stroke-width:1px,color:#166534
+```
+
+- The **Worker** is stateless. It routes each request into the pool and strips the pool's internal
+  headers before answering.
+- Each **pool object** is a Durable Object that opens one `MongoClient` on its first request and
+  reuses it for every request after that.
+- **Named objects** (`pool.object('admin')`) sit outside the pool. Use them for traffic that must
+  never wait behind users, or for writes that must go through a single writer.
+
+### A request's path
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "ui-sans-serif, system-ui", "actorBkg": "#ffedd5", "actorBorder": "#f97316", "actorTextColor": "#7c2d12", "signalColor": "#334155", "signalTextColor": "#0f172a", "noteBkgColor": "#ede9fe", "noteBorderColor": "#7c3aed", "noteTextColor": "#4c1d95", "activationBkgColor": "#dcfce7", "sequenceNumberColor": "#ffffff"}}}%%
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant P0 as pool-0
+    participant P1 as pool-1
+    participant DB as MongoDB
+
+    W->>P0: request (pool-0 is always tried first)
+    alt pool-0 has room
+        rect rgb(220, 252, 231)
+        P0->>DB: query on the warm client
+        DB-->>P0: result
+        P0-->>W: 200 · x-edge-pool-load: 12/64
+        end
+    else pool-0 is at maxInFlight
+        rect rgb(254, 226, 226)
+        P0-->>W: 503 · x-edge-pool-busy: 1 (nothing ran)
+        Note over W: skip pool-0 for 2 s in this isolate
+        end
+        rect rgb(254, 249, 195)
+        W->>P1: the same request, body intact
+        P1->>DB: query
+        DB-->>P1: result
+        P1-->>W: 200 · x-edge-pool-load: 3/64
+        end
+    end
+    Note over W: strip x-edge-pool-* headers<br/>add Server-Timing: edge;desc="pool-1", overflow;desc="2"
+```
+
+An object reports its load on every response. When it nears its limit (`busyRatio`, 85 % by
+default) or refuses a request, the Worker isolate skips it for `hintTtlMs` and new requests overflow
+to the next object. The hints are per isolate and cost nothing to share. A stale hint costs at most one
+refused attempt, because **the object always makes the final admission decision, before running any
+work**. That is what makes retrying a write on another object safe.
+
+### An object's life: scale to zero
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "ui-sans-serif, system-ui", "lineColor": "#64748b"}}}%%
+stateDiagram-v2
+    direction LR
+    [*] --> Asleep
+    Asleep --> Connecting: first request
+    Connecting --> Serving: MongoClient connected
+    Serving --> Serving: requests (shared client)
+    Serving --> IdleTimer: last request ends
+    IdleTimer --> Serving: new request (timer cancelled)
+    IdleTimer --> Closing: idleMs with no work
+    Closing --> Asleep: client closed, no sockets or timers left
+    note right of Asleep
+        hibernated: not billed
+    end note
+    note right of Closing
+        a request arriving now waits for
+        the close, then reconnects
+    end note
+
+    classDef asleep fill:#e2e8f0,stroke:#64748b,stroke-width:2px,color:#334155
+    classDef connecting fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef serving fill:#dcfce7,stroke:#16a34a,stroke-width:3px,color:#14532d
+    classDef idle fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    classDef closing fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#881337
+    class Asleep asleep
+    class Connecting connecting
+    class Serving serving
+    class IdleTimer idle
+    class Closing closing
+```
+
+Cloudflare bills a Durable Object while it is
+[running or kept in memory](https://developers.cloudflare.com/durable-objects/platform/pricing/),
+and an open socket or a pending timer keeps it there. A `MongoClient` holds both: sockets and
+monitoring heartbeats. Left open, every object that ever woke would stay awake around the clock.
+`createPoolHost` counts the work in flight and closes the client after `idleMs` of quiet (with up
+to 20 % jitter, so objects woken together close apart). With nothing left open, the object
+hibernates. A request that arrives during a close waits for it to finish, then reconnects, so no
+request ever runs on a connection that is being torn down.
+
+## API
+
+Everything is exported from `mongo-edge-pool`. Types are included.
+
+### `createPool(namespace, options?)`: Worker side
+
+| Option | Default | |
+|---|---|---|
+| `size` | `4` | Most objects that may wake. A ceiling, not a number of always-on servers. |
+| `maxAttempts` | `2` | Objects one request may try before the caller gets the last `503`. |
+| `busyRatio` | `0.85` | Load (`active / limit`) at which the router starts skipping an object. |
+| `hintTtlMs` | `2000` | How long a busy hint is trusted. |
+| `location` | none | [Location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) for new objects. Use the one nearest your cluster. |
+| `prefix` | `'pool'` | Object names: `pool-0`, `pool-1`, … |
+
+Returns `{ fetch(request), object(name), stub(index), strip(response), warm(url?), size }`:
+
+- `fetch` routes into the pool.
+- `object(name)` returns a named object outside the pool. Pass its responses through `strip()`.
+- `warm()` wakes every pool object and opens its connection, for example before a known traffic spike.
+
+### `createPoolHost(options)`: Durable Object side
+
+Create **one per isolate** (module scope). Several objects can share an isolate, and they then share
+one client. An idle close never cuts another object's work.
+
+| Option | Default | |
+|---|---|---|
+| `open` | required | `() => Promise<client>`, for example `new MongoClient(...)` plus `connect()`. |
+| `close` | required | `(client) => Promise<void>`, for example `client.close()` or `mongoose.disconnect()`. |
+| `idleMs` | `60000` | Quiet time before closing so the object can hibernate. |
+| `maxInFlight` | `64` | Requests run at once. The next one is refused with `503` before it runs. |
+| `busyBody` | generic | `({ active, limit, request }) => body`: the refusal in your API's error format. |
+| `timing` | `true` | Add `object;dur` and `queue;dur` to `Server-Timing`. |
+| `onEvent` | no-op | `'closed'` after an idle close, `'close-failed'` with `{ error }`. |
+
+Returns:
+
+- `serve(request, handler, { admit })` serves one request. Pass `admit: false` for named objects that
+  should queue rather than refuse.
+- `run(fn)` runs counted work (alarms, RPC methods) with the client.
+- `client()` returns the open client.
+- `close()` closes it now.
+- `stats()` reports the current state.
+
+### `readPoolConfig(env, { prefix = 'POOL_', defaults })`
+
+Reads and validates the [settings](#configuration) from Worker vars. An invalid value falls back to
+its default and is listed in `warnings`; it never throws, because a typo in a var must not take
+production down.
+
+### `edgeClientOptions(overrides?)`
+
+`MongoClient` options for a client owned by a Durable Object. Any of them can be overridden.
+
+| Option | Value | Why |
+|---|---|---|
+| `minPoolSize` | `0` | Idle sockets would keep the object awake. |
+| `maxPoolSize` | `8` | Small: objects × pool is your cluster budget. |
+| `maxConnecting` | `≤ 2` | Avoids connection storms when an object wakes under load. |
+| `waitQueueTimeoutMS` | `5000` | Fail fast instead of piling up. |
+
+### Building blocks
+
+For custom setups the pieces are exported too:
+
+- `createOverflowRouter`, `routeWithOverflow`, `busyResponse`, `withLoad`, `stripPoolHeaders`, `parseLoad`
+- `createIdleShutdown`
+- `createConnection`
+- `withServerTiming`, `objectLocation`
+
+The optional [`mongo-edge-pool/admission`](docs/admission.md) entry point adds:
+
+- priority lanes with reserved capacity
+- an adaptive (AIMD) in-flight limit
+- ops-per-second budgets
+- a global budget leased from a coordinator object
+
+## Configuration
+
+All settings are optional Worker vars, read by `readPoolConfig(env)`:
+
+| Var | Default | Range | Meaning |
+|---|---|---|---|
+| `POOL_SIZE` | `4` | 1–64 | Most objects that may wake. |
+| `POOL_IDLE_MS` | `60000` | 1 s – 15 min | Quiet time before an object closes MongoDB and hibernates. |
+| `POOL_MAX_INFLIGHT` | `64` | 1–4096 | Requests one object runs at once. |
+| `POOL_OVERFLOW_ATTEMPTS` | `2` | 1–64 | Objects one request may try (capped at `POOL_SIZE`). |
+| `POOL_BUSY_HINT_MS` | `2000` | 100 ms – 60 s | How long a busy object is skipped. |
+| `POOL_BUSY_RATIO` | `0.85` | 0.1–1 | Load at which an object counts as busy. |
+| `POOL_LOCATION` | none | a location hint | Where new objects are created. |
+
+## Server-Timing
+
+Every response carries timings you can read in browser dev tools or your logs:
+
+```
+Server-Timing: object;dur=41.2;desc="SIN", edge;dur=58.9;desc="pool-1", overflow;desc="2"
+```
+
+| Entry | Meaning |
+|---|---|
+| `edge` | The whole request inside the Worker, and the object that answered it. |
+| `overflow` | A busy object refused the request; this is how many objects were tried. |
+| `object` | Time inside the Durable Object, and the Cloudflare location it runs in. |
+| `queue` | Time spent waiting for an idle close to finish. |
+
+## Using Mongoose, Hono, or Express
+
+The handler can be anything that returns a `Response`. With Mongoose:
+
+```js
+import mongoose from 'mongoose';
+
+host ??= createPoolHost({
+  open: () => mongoose.connect(env.MONGODB_URI, edgeClientOptions({ autoIndex: false })),
+  close: () => mongoose.disconnect(),
+  ...readPoolConfig(env),
+});
+```
+
+More in [docs/frameworks.md](docs/frameworks.md): Hono, Express through `httpServerHandler`, and
+running a whole existing API inside the pool.
+
+## Production notes
+
+- **Location matters most.** A query pays the distance between the object and your cluster.
+  Set `POOL_LOCATION` to the region nearest your cluster, and check `object;desc` in `Server-Timing`.
+- **Size the cluster budget.** Total sockets ≈ `POOL_SIZE × maxPoolSize` plus every named object,
+  scripts and other services. Leave headroom for deploys. See [sizing and cost](docs/sizing-and-cost.md).
+- **After a deploy**, warm objects can keep serving the previous code for a few minutes while
+  Cloudflare restarts them. Make changes backward compatible across one deploy.
+- **CPU-heavy work** blocks the object's single thread for every request it serves. Keep handlers
+  I/O bound, or give heavy work its own named object.
+- **Indexes and migrations** belong in a deploy step, not in an object's startup. Turn off Mongoose
+  `autoIndex` in objects.
+
+More in [docs/operations.md](docs/operations.md): warming before a traffic spike, monitoring, and
+troubleshooting.
+
+## Documentation
+
+| | |
+|---|---|
+| [Website](https://amon20044.github.io/mongo-edge-pool/) | An overview with a live model of the pool. |
+| [Architecture](docs/architecture.md) | Design decisions, invariants and trade-offs. |
+| [Sizing and cost](docs/sizing-and-cost.md) | Connections, objects, the Atlas tier, and what scale to zero saves. |
+| [Frameworks](docs/frameworks.md) | Mongoose, Hono, Express, an existing app. |
+| [Operations](docs/operations.md) | Deploys, warm-up, monitoring, troubleshooting. |
+| [Admission (advanced)](docs/admission.md) | Lanes, adaptive limits, budgets, leases. |
+| [`llms.txt`](llms.txt) | This project for AI assistants. The website also serves [`llms-full.txt`](https://amon20044.github.io/mongo-edge-pool/llms-full.txt). |
+
+## Contributing
+
+Issues and pull requests are welcome; read [CONTRIBUTING.md](CONTRIBUTING.md) first. Report security
+issues privately, as described in [SECURITY.md](SECURITY.md).
 
 ```sh
-npm test
+npm install
+npm test                  # unit tests (no network)
+npm run test:integration  # against a real MongoDB (mongodb-memory-server)
+npm run typecheck
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE). Icons from [Lucide](https://lucide.dev) ([ISC](https://github.com/lucide-icons/lucide/blob/main/LICENSE)).
