@@ -59,6 +59,16 @@ To try the example Worker against your own cluster, follow
 A maintainer reviews pull requests as soon as possible. Small, focused pull requests are reviewed
 faster.
 
+## Release (maintainers)
+
+1. Move the **Unreleased** entries in `CHANGELOG.md` under a new version heading.
+2. Run `npm version <major|minor|patch>`. It updates `package.json` and creates a `v*` tag.
+3. Push the commit and the tag: `git push --follow-tags`.
+
+The release workflow runs the tests and publishes to npm with
+[provenance](https://docs.npmjs.com/generating-provenance-statements). It needs an `NPM_TOKEN`
+repository secret with publish access. Then it creates the GitHub release.
+
 ## Code of conduct
 
 This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). By taking part, you agree to
