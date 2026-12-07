@@ -108,9 +108,9 @@ export interface OverflowRouter {
   /** Adopts busy hints learned by other isolates (the later expiry wins). O(entries). */
   merge(entries: ReadonlyArray<[number, number]>): void;
   /**
-   * Adopts other objects' load as one object read it from the pool board: [index, ratio, ageMs].
-   * A report replaces this isolate's own only when it is newer; a loaded object is marked busy for
-   * what is left of its hint. Never clears a busy hint. O(entries).
+   * Adopts other objects' load as relayed by the coordinator: [index, ratio, ageMs]. A report
+   * replaces this isolate's own only when it is newer. It steers the ramp and the round robin
+   * weights; it never sets or clears a busy hint. O(entries).
    */
   observePeers(peers: ReadonlyArray<readonly [number, number, number]>): void;
 }
@@ -234,10 +234,9 @@ export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000,
         if (at <= (seenAt[i] as number)) continue;
         ratioOf[i] = Math.min(1, ratio);
         seenAt[i] = at;
-        if (ratio >= busyRatio && ageMs < hintTtlMs) {
-          const until = at + hintTtlMs;
-          if (until > (busyUntil.get(i) ?? 0)) busyUntil.set(i, until);
-        }
+        // Relayed loads steer the ramp and the weights only. They are up to a few seconds old, so
+        // marking an object busy from one would keep calls away after it has drained; only the
+        // object's own reply (or refusal) sets a busy hint.
       }
     },
   };

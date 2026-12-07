@@ -117,20 +117,35 @@ test('snapshot and merge share busy hints; the later expiry wins; junk is ignore
   assert.deepEqual(b.router.order(), [0, 1, 2, 3], 'hints expire');
 });
 
-test('observePeers: fresh peer load is adopted, stale or older reports are not, busy is never cleared', () => {
-  const { router, clock } = routerAt(3, { freshMs: 5000, hintTtlMs: 2000 });
-  router.observePeers([[1, 0.95, 100]]); // loaded, 100 ms old: busy for 1900 ms more
-  assert.equal(router.order().at(-1), 1);
-  router.observePeers([[1, 0.1, 50]]); // newer and light: adopted, but the busy hint stays
-  assert.equal(router.order().at(-1), 1);
+test('observePeers: a relayed load never sets a busy hint (the object may have drained)', () => {
+  const { router } = routerAt(3);
+  router.observePeers([[1, 0.95, 100]]);
+  assert.deepEqual(router.order(), [0, 1, 2]);
+});
+
+test('observePeers: a newer relay updates the load but never clears a busy hint from a reply', () => {
+  const { router, clock } = routerAt(3, { hintTtlMs: 2000 });
+  router.observeLoad(2, load(0.9), false);
+  clock.advance(10);
+  router.observePeers([[2, 0.1, 0]]);
+  assert.equal(router.order().at(-1), 2, 'still busy until its own hint expires');
   clock.advance(2000);
   assert.deepEqual(router.order(), [0, 1, 2]);
+});
+
+test('observePeers: stale, older, out-of-range and NaN reports are ignored', () => {
+  const { router } = routerAt(3, { freshMs: 5000 });
+  router.observeLoad(0, load(0.7), false);
+  router.observeLoad(1, load(0.2), false);
   router.observePeers([
-    [2, 0.99, 6000], // stale
+    [1, 0.7, 6000], // stale
     [9, 0.99, 0], // out of range
-    [0, Number.NaN, 0],
+    [2, Number.NaN, 0],
   ]);
-  assert.deepEqual(router.order(), [0, 1, 2]);
+  router.observePeers([[1, 0.9, 1]]); // older than pool-1's own reply (age 1 ms > 0): ignored
+  const c = firsts(router, 100);
+  assert.equal((c.get(0) ?? 0) + (c.get(1) ?? 0), 100, 'not saturated: the ramp uses only the first two');
+  assert.ok((c.get(1) ?? 0) > 0 && (c.get(1) ?? 0) < 50, 'pool-0 at 0.7 spills a minority');
 });
 
 test('peers make saturation visible to an isolate that only talked to one object', () => {
