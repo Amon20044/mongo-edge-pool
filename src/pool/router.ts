@@ -60,6 +60,14 @@ export interface OverflowRouterOptions {
   warmTtlMs?: number | undefined;
   /** Retry budget for overflow attempts; false turns it off. Default: 10% of requests plus 10 per second. */
   retryBudget?: RetryBudgetOptions | false | undefined;
+  /**
+   * From this load up to `busyRatio`, a growing share of new requests already goes to the next object
+   * (0 at `rampRatio`, 100% at `busyRatio`), so load moves before an object is full. Default 0.6;
+   * 1 or more turns it off.
+   */
+  rampRatio?: number | undefined;
+  /** Load reports older than this are not used to balance, in ms. Default 5000. */
+  freshMs?: number | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
 }
@@ -95,20 +103,41 @@ export interface OverflowRouter {
   onRequest(): void;
   /** Takes a retry from the budget; false means do not retry. O(1). */
   allowRetry(): boolean;
+  /** Busy hints to share with other isolates: [index, busyUntil] pairs still in force. O(size). */
+  snapshot(): Array<[number, number]>;
+  /** Adopts busy hints learned by other isolates (the later expiry wins). O(entries). */
+  merge(entries: ReadonlyArray<[number, number]>): void;
+  /**
+   * Adopts other objects' load as one object read it from the pool board: [index, ratio, ageMs].
+   * A report replaces this isolate's own only when it is newer; a loaded object is marked busy for
+   * what is left of its hint. Never clears a busy hint. O(entries).
+   */
+  observePeers(peers: ReadonlyArray<readonly [number, number, number]>): void;
 }
 
 /**
  * Remembers, per Worker isolate, which objects said they are busy. Memory O(size).
  */
-export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000, queueTargetMs = 25, warmRatio = 0.6, warmTtlMs = 10_000, retryBudget = {}, now = () => Date.now() }: OverflowRouterOptions): OverflowRouter {
+export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000, queueTargetMs = 25, warmRatio = 0.6, warmTtlMs = 10_000, retryBudget = {}, rampRatio = 0.6, freshMs = 5000, now = () => Date.now() }: OverflowRouterOptions): OverflowRouter {
   if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
   const busyUntil = new Map<number, number>(); // object index → time its busy hint expires
   const warmedAt = new Map<number, number>(); // object index → when a warm-up was last suggested
   const budget = retryBudget === false ? null : new RetryBudget({ ...retryBudget, now });
+  // Last load report per object, and balancing state: ramp credit and smooth-WRR current weight.
+  const ratioOf = new Float64Array(size);
+  const seenAt = new Float64Array(size).fill(-Infinity);
+  const credit = new Float64Array(size);
+  const current = new Float64Array(size);
+  let rotation = 0;
+  const rampSpan = Math.max(1e-9, busyRatio - rampRatio);
 
   function observeLoad(index: number, load: Load | null, refused: boolean): Observation {
     const t = now();
     const ratio = load ? load.active / load.limit : 0;
+    if (index >= 0 && index < size) {
+      ratioOf[index] = refused ? 1 : ratio;
+      seenAt[index] = t;
+    }
     const queued = load?.queueMs !== undefined && load.queueMs > queueTargetMs;
     if (refused || ratio >= busyRatio || queued) busyUntil.set(index, t + hintTtlMs);
     else busyUntil.delete(index);
@@ -121,19 +150,60 @@ export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000,
     return { refused, warm };
   }
 
+  /**
+   * Three regimes, all O(size):
+   *   fill first   free objects by index: pool-0 takes everything while it is lightly loaded;
+   *   ramp         the first free object is between rampRatio and busyRatio: a share of requests
+   *                proportional to how far it is into that band goes to the next object (spread
+   *                evenly with a credit counter, not at random), so load moves before it is full;
+   *   saturation   every object reported load at or above rampRatio recently: smooth weighted round
+   *                robin (as in nginx) over the free objects, weighted by free capacity.
+   * Busy objects come last; when every object is busy they rotate, so retries spread out.
+   */
+  function order(): number[] {
+    const t = now();
+    const free: number[] = [];
+    const busy: number[] = [];
+    for (let i = 0; i < size; i += 1) {
+      if ((busyUntil.get(i) ?? 0) > t) busy.push(i);
+      else free.push(i);
+    }
+    busy.sort((a, b) => (busyUntil.get(a) ?? 0) - (busyUntil.get(b) ?? 0));
+    if (free.length === 0) {
+      rotation = (rotation + 1) % busy.length;
+      return busy.slice(rotation).concat(busy.slice(0, rotation));
+    }
+    let saturated = free.length > 1;
+    for (let i = 0; i < size && saturated; i += 1) if (t - (seenAt[i] as number) > freshMs || (ratioOf[i] as number) < rampRatio) saturated = false;
+    if (saturated) {
+      let total = 0;
+      let best = -1;
+      for (const i of free) {
+        const w = Math.max(1, Math.round((1 - Math.min(1, ratioOf[i] as number)) * 100));
+        total += w;
+        current[i] = (current[i] as number) + w;
+        if (best < 0 || (current[i] as number) > (current[best] as number)) best = i;
+      }
+      current[best] = (current[best] as number) - total;
+      const rest = free.filter((i) => i !== best).sort((a, b) => (ratioOf[a] as number) - (ratioOf[b] as number));
+      return [best, ...rest, ...busy];
+    }
+    const first = free[0] as number;
+    const r = t - (seenAt[first] as number) <= freshMs ? (ratioOf[first] as number) : 0;
+    if (free.length > 1 && r >= rampRatio && r < busyRatio) {
+      credit[first] = (credit[first] as number) + (r - rampRatio) / rampSpan;
+      if ((credit[first] as number) >= 1) {
+        credit[first] = (credit[first] as number) - 1;
+        const second = free[1] as number;
+        return [second, first, ...free.slice(2), ...busy];
+      }
+    }
+    return free.concat(busy);
+  }
+
   return {
     size,
-    order() {
-      const t = now();
-      const free: number[] = [];
-      const busy: number[] = [];
-      for (let i = 0; i < size; i += 1) {
-        if ((busyUntil.get(i) ?? 0) > t) busy.push(i);
-        else free.push(i);
-      }
-      busy.sort((a, b) => (busyUntil.get(a) ?? 0) - (busyUntil.get(b) ?? 0));
-      return free.concat(busy);
-    },
+    order,
     observe(index, response) {
       return observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), response.headers.get(BUSY_HEADER) === '1').refused;
     },
@@ -143,6 +213,32 @@ export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000,
     },
     allowRetry() {
       return budget ? budget.tryRetry() : true;
+    },
+    snapshot() {
+      const t = now();
+      const out: Array<[number, number]> = [];
+      for (const [i, until] of busyUntil) if (until > t) out.push([i, until]);
+      return out;
+    },
+    merge(entries) {
+      for (const [i, until] of entries) {
+        if (!Number.isInteger(i) || i < 0 || i >= size || !(until > 0)) continue;
+        if (until > (busyUntil.get(i) ?? 0)) busyUntil.set(i, until);
+      }
+    },
+    observePeers(peers) {
+      const t = now();
+      for (const [i, ratio, ageMs] of peers) {
+        if (!Number.isInteger(i) || i < 0 || i >= size || !(ratio >= 0) || !(ageMs >= 0) || ageMs > freshMs) continue;
+        const at = t - ageMs;
+        if (at <= (seenAt[i] as number)) continue;
+        ratioOf[i] = Math.min(1, ratio);
+        seenAt[i] = at;
+        if (ratio >= busyRatio && ageMs < hintTtlMs) {
+          const until = at + hintTtlMs;
+          if (until > (busyUntil.get(i) ?? 0)) busyUntil.set(i, until);
+        }
+      }
     },
   };
 }
