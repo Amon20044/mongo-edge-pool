@@ -170,6 +170,48 @@
     dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
   }
 
+  // ── info tooltips: one floating bubble, kept inside the window and above any scroll container ──
+  const tips = $$('.tip[data-tip]');
+  if (tips.length) {
+    document.documentElement.classList.add('js-tips');
+    const pop = document.createElement('div');
+    pop.className = 'tip-pop';
+    pop.setAttribute('role', 'tooltip');
+    pop.id = 'tip-pop';
+    document.body.append(pop);
+    let current = null;
+    const place = (el) => {
+      const r = el.getBoundingClientRect();
+      const w = pop.offsetWidth;
+      const h = pop.offsetHeight;
+      const left = Math.min(Math.max(12, r.left + r.width / 2 - w / 2), innerWidth - w - 12);
+      const above = r.top - h - 10;
+      const top = above > 8 ? above : r.bottom + 10;
+      pop.style.transform = `translate(${Math.round(left)}px, ${Math.round(top + scrollY)}px)`;
+    };
+    const show = (el) => {
+      current = el;
+      pop.textContent = el.dataset.tip;
+      pop.classList.add('on');
+      el.setAttribute('aria-describedby', 'tip-pop');
+      place(el);
+    };
+    const hide = () => {
+      if (current) current.removeAttribute('aria-describedby');
+      current = null;
+      pop.classList.remove('on');
+    };
+    tips.forEach((el) => {
+      el.addEventListener('mouseenter', () => show(el));
+      el.addEventListener('mouseleave', hide);
+      el.addEventListener('focus', () => show(el));
+      el.addEventListener('blur', hide);
+      el.addEventListener('click', (e) => { e.preventDefault(); current === el ? hide() : show(el); });
+    });
+    addEventListener('scroll', () => current && place(current), { passive: true });
+    addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
+  }
+
   // ── on this page ──
   const tocLinks = $$('.toc a');
   if (tocLinks.length && 'IntersectionObserver' in window) {

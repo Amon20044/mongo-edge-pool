@@ -2,10 +2,14 @@
 
 <img src="docs/assets/hero.svg" alt="Isometric diagram: client devices send requests to four Cloudflare Worker isolates, which route them into a pool of Durable Objects. pool-0 serves first, pool-1 and pool-2 take overflow, idle objects sleep, and an admin object has its own lane. Awake objects keep warm connections to a MongoDB replica set." width="100%">
 
-# mongo-edge-pool
+<img src="docs/assets/mark.svg" alt="" width="72" height="72">
 
-**MongoDB connection pooling for Cloudflare Workers.**
+# MEP: Mongo Edge Pool
+
+**Hyperdrive-style connection pooling for MongoDB on Cloudflare Workers.**
 Warm connections in Durable Objects, a pool that scales to zero, and backpressure instead of overload.
+
+[Website](https://mep.heyamon.com) · [Docs](https://mep.heyamon.com/docs/) · [Give the docs to your AI](https://mep.heyamon.com/llms-full.txt)
 
 [![CI](https://github.com/Amon20044/mongo-edge-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/Amon20044/mongo-edge-pool/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

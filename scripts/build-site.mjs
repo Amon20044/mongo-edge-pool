@@ -33,7 +33,7 @@ const DOC_GROUPS = [
   ['Start here', ['get-started', 'benchmarks']],
   ['Concepts', ['architecture', 'sizing-and-cost']],
   ['How-to', ['frameworks', 'operations', 'performance', 'custom-domains']],
-  ['Reference', ['admission', 'api']],
+  ['Reference', ['configuration', 'admission', 'api']],
 ];
 const AUDIENCES = [
   ['beginner', 'New to this'],
@@ -70,7 +70,7 @@ const sprite = readdirSync(join(root, 'site/icons'))
 const icon = (name) => `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
 // The mark: a pool of three objects, the first one awake.
-const MARK = `<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#141414"/><rect x="0.5" y="0.5" width="31" height="31" rx="8.5" fill="none" stroke="#fff" stroke-opacity=".12"/><circle cx="9.5" cy="16" r="3.6" fill="#2fd68b"/><circle cx="16" cy="16" r="3.6" fill="#fff" fill-opacity=".55"/><circle cx="22.5" cy="16" r="3.6" fill="#fff" fill-opacity=".22"/></svg>`;
+const MARK = `<svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="mep-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#26292d"/><stop offset="1" stop-color="#0c0d0e"/></linearGradient><linearGradient id="mep-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffc07a"/><stop offset="1" stop-color="#f6821f"/></linearGradient></defs><rect width="32" height="32" rx="8.5" fill="url(#mep-bg)"/><rect x=".5" y=".5" width="31" height="31" rx="8" fill="none" stroke="#fff" stroke-opacity=".08"/><path d="M7 21.3L16 25.55L16 28.15L7 23.9Z" fill="#24282c"/><path d="M16 25.55L25 21.3L25 23.9L16 28.15Z" fill="#1c1f22"/><path d="M16 17.05L25 21.3L16 25.55L7 21.3Z" fill="#3a3f45"/><path d="M7 14.7L16 18.95L16 21.55L7 17.3Z" fill="#4d5359"/><path d="M16 18.95L25 14.7L25 17.3L16 21.55Z" fill="#3c4146"/><path d="M16 10.45L25 14.7L16 18.95L7 14.7Z" fill="#7d858d"/><path d="M7 14.7L16 10.45L25 14.7" fill="none" stroke="#a9b1b8" stroke-width=".55" stroke-linejoin="round"/><path d="M7 8.1L16 12.35L16 14.95L7 10.7Z" fill="#d9660b"/><path d="M16 12.35L25 8.1L25 10.7L16 14.95Z" fill="#b45309"/><path d="M16 3.85L25 8.1L16 12.35L7 8.1Z" fill="url(#mep-g)"/><path d="M7 8.1L16 3.85L25 8.1" fill="none" stroke="#ffe0bd" stroke-width=".55" stroke-linejoin="round"/></svg>`;
 
 // ── markdown ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -303,6 +303,7 @@ function page({ path, title, description, type = 'website', jsonLd, current, bod
 <meta name="description" content="${escapeHtml(description)}">
 ${noindex ? '<meta name="robots" content="noindex">\n' : ''}<link rel="canonical" href="${url}">
 <link rel="icon" href="${base}favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="${base}apple-touch-icon.png">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="${type}">
@@ -497,8 +498,8 @@ function faqPage() {
 }
 
 const landing = {
-  title: 'MEP: Connection pooling for MongoDB on Cloudflare Workers',
-  description: 'Use MongoDB from Cloudflare Workers with warm, pooled connections. MEP keeps connections open in Durable Objects, wakes more only under load, and sleeps when idle. Free, MIT, zero dependencies.',
+  title: 'MEP: Hyperdrive-style connection pooling for MongoDB on Cloudflare Workers',
+  description: 'The Hyperdrive-style pool for MongoDB on Cloudflare Workers. MEP keeps warm, pooled MongoDB connections in Durable Objects, wakes more only under load, and sleeps when idle. Free, MIT, zero dependencies.',
 };
 
 function landingBody(base) {
@@ -523,7 +524,7 @@ function landingPage() {
   const jsonLd = {
     '@context': 'https://schema.org',
     '@graph': [
-      { '@type': 'SoftwareSourceCode', name: FULL_NAME, alternateName: ['mongo-edge-pool', 'MEP Cloudflare'], description: landing.description, url: SITE, codeRepository: REPO, programmingLanguage: ['JavaScript', 'TypeScript'], runtimePlatform: 'Cloudflare Workers', license: 'https://opensource.org/licenses/MIT', version: pkg.version, keywords: pkg.keywords.join(', '), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' } },
+      { '@type': 'SoftwareSourceCode', name: FULL_NAME, alternateName: ['mongo-edge-pool', 'MEP Cloudflare', 'Mongo Edge Pool', 'Hyperdrive alternative for MongoDB', 'MongoDB connection pooler for Cloudflare Workers'], description: landing.description, url: SITE, codeRepository: REPO, programmingLanguage: ['JavaScript', 'TypeScript'], runtimePlatform: 'Cloudflare Workers', license: 'https://opensource.org/licenses/MIT', version: pkg.version, keywords: pkg.keywords.join(', '), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' } },
       { '@type': 'SoftwareApplication', name: FULL_NAME, applicationCategory: 'DeveloperApplication', operatingSystem: 'Cloudflare Workers', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }, url: SITE, downloadUrl: 'https://www.npmjs.com/package/mongo-edge-pool', softwareVersion: pkg.version },
       { '@type': 'WebSite', name: FULL_NAME, url: SITE, description: landing.description },
     ],
@@ -628,6 +629,7 @@ if (artifactAt !== -1) {
   write('robots.txt', `User-agent: *\nAllow: /\n\nSitemap: ${SITE}sitemap.xml\n`);
   write('.nojekyll', '');
   copyFileSync(join(root, 'site/favicon.svg'), join(out, 'favicon.svg'));
+  copyFileSync(join(root, 'site/apple-touch-icon.png'), join(out, 'apple-touch-icon.png'));
   mkdirSync(join(out, 'assets'), { recursive: true });
   for (const file of readdirSync(join(root, 'site/assets'))) copyFileSync(join(root, 'site/assets', file), join(out, 'assets', file));
   console.log(`site written to ${out}: ${pages} pages, ${searchIndex.length} search entries`);

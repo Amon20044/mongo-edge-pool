@@ -16,6 +16,14 @@ MEP (Mongo Edge Pool, npm package `mongo-edge-pool`) is an open-source library t
 
 MEP removes the per-request MongoDB connection cost on Workers, and caps how many connections your cluster sees. A plain Worker cannot reuse sockets across requests, so each request pays a TCP, TLS, and authentication handshake, which Cloudflare measures at about 300 ms. Under load, those per-request connections can also exhaust your cluster's connection limit. MEP keeps a small, fixed set of warm clients instead.
 
+## Is there a Hyperdrive for MongoDB?
+
+Not from Cloudflare: [Hyperdrive](https://developers.cloudflare.com/hyperdrive/) supports only PostgreSQL and MySQL. MEP does the same job for MongoDB on Cloudflare Workers. It keeps warm, pooled MongoDB connections in Durable Objects, caps the number of connections, and closes them when traffic stops. See [Hyperdrive for MongoDB](/guides/hyperdrive-for-mongodb).
+
+## Is MEP an alternative to Prisma Accelerate for MongoDB?
+
+On Cloudflare Workers, yes. Prisma's [docs](https://www.prisma.io/docs/accelerate) say Accelerate retires on December 1, 2026 for databases outside Prisma Postgres, and suggest connecting directly for MongoDB. MEP pools that direct connection in Durable Objects, with no hosted proxy in between.
+
 ## What is connection pooling?
 
 Connection pooling means opening a few database connections once and reusing them for many requests. Reuse skips the slow setup step, and the pool's size limits how many connections the database must handle. Read [What is connection pooling?](/guides/what-is-connection-pooling) for a beginner's walkthrough.

@@ -143,6 +143,7 @@ slower. The next ones reuse it.
 ## Next steps
 
 - Choose `POOL_SIZE` and estimate the cost in [Sizing and cost](sizing-and-cost.md).
+- See every setting and its battle-tested default in [Configuration](configuration.md). All of them can be changed.
 - Move an existing Mongoose, Hono or Express API into the pool with [Frameworks](frameworks.md).
 - Warm the pool before a launch and monitor it with [Operations](operations.md).
 - Give admin traffic its own lane with [Admission control](admission.md).

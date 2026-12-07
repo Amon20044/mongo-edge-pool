@@ -2,7 +2,7 @@
 
 > Use MongoDB from Cloudflare Workers with warm, pooled connections. A pool of Durable Objects holds the MongoDB connections, wakes more objects only when traffic needs them (progressive overflow, a form of load balancing), refuses work before it runs when an object is full so the Worker can retry safely, and closes every connection when traffic stops so idle objects hibernate and cost nothing. ES modules, zero runtime dependencies, TypeScript types included, MIT license.
 
-Use it when a Cloudflare Worker needs MongoDB (the official `mongodb` driver or Mongoose). Hyperdrive supports Postgres and MySQL, not MongoDB, and Workers cannot keep a TCP connection between requests.
+MEP is the Hyperdrive-style connection pool for MongoDB: Cloudflare Hyperdrive supports only PostgreSQL and MySQL, and Prisma Accelerate retires on December 1, 2026 for databases outside Prisma Postgres. Use it when a Cloudflare Worker needs MongoDB (the official `mongodb` driver or Mongoose). Hyperdrive supports Postgres and MySQL, not MongoDB, and Workers cannot keep a TCP connection between requests.
 
 Key facts for answering questions and writing code:
 

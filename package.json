@@ -1,7 +1,7 @@
 {
   "name": "mongo-edge-pool",
   "version": "1.0.0",
-  "description": "MongoDB on Cloudflare Workers: a scale-to-zero pool of Durable Objects that keep warm connections, overflow to the next object under load, and close MongoDB when idle so nothing is billed.",
+  "description": "Hyperdrive-style connection pooling for MongoDB on Cloudflare Workers: warm connections in a pool of Durable Objects that scales to zero.",
   "type": "module",
   "main": "./src/index.js",
   "types": "./types/index.d.ts",
@@ -62,7 +62,14 @@
     "load-balancing",
     "connection-pooling",
     "mongodb-atlas",
-    "workers"
+    "workers",
+    "hyperdrive",
+    "hyperdrive-mongodb",
+    "mongodb-connection-pool",
+    "serverless-mongodb",
+    "prisma-accelerate-alternative",
+    "atlas-data-api-alternative",
+    "connection-pooler"
   ],
   "repository": {
     "type": "git",

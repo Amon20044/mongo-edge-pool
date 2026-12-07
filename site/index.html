@@ -4,7 +4,7 @@
   <section class="wrap hero">
     <a class="pill" href="https://www.npmjs.com/package/mongo-edge-pool"><span class="dot"></span><b>v{{VERSION}}</b> on npm · MIT · zero dependencies</a>
     <h1>Connection pooling for MongoDB <em>on Cloudflare Workers.</em></h1>
-    <p class="sub">Workers can't keep a database connection between requests, so every request connects again. MEP keeps a few connections warm in Durable Objects and shares them: faster queries, a fixed number of connections, and nothing running when traffic stops.</p>
+    <p class="sub">Like <a href="https://developers.cloudflare.com/hyperdrive/">Hyperdrive</a>, but for MongoDB. Workers can't keep a database connection between requests, so every request connects again. MEP keeps a few connections warm in Durable Objects and shares them: faster queries, a fixed number of connections, and nothing running when traffic stops.</p>
     <div class="row">
       <a class="btn solid" href="#get-started">{{ICON:rocket}}Get started</a>
       <a class="btn" href="https://github.com/Amon20044/mongo-edge-pool" data-star>{{ICON:star}}Star on GitHub<span class="count" data-stars hidden></span></a>
@@ -117,11 +117,11 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
         <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">Connections</span>
           <span role="cell" data-col="Connect per request" class="bad">{{ICON:circle-slash}}New ones for every request</span>
           <span role="cell" data-col="One Durable Object" class="good">{{ICON:check}}One</span>
-          <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}Up to 8 per awake object, fixed <span class="tip" tabindex="0" role="note" data-tip="(POOL_SIZE + named objects) × (8 + 2 × replica-set members) at most. Four objects on a three-member replica set: 56.">{{ICON:info}}</span></span></div>
+          <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}Up to 8 per awake object <span class="def">default</span> <span class="tip" tabindex="0" role="note" data-tip="(POOL_SIZE + named objects) × (8 + 2 × replica-set members) at most. Four objects on a three-member replica set: 56.">{{ICON:info}}</span></span></div>
         <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">Most traffic</span>
           <span role="cell" data-col="Connect per request" class="bad">{{ICON:circle-slash}}Until the cluster's connection limit</span>
           <span role="cell" data-col="One Durable Object" class="warn">{{ICON:triangle-alert}}One object, one query at a time <span class="tip" tabindex="0" role="note" data-tip="Cloudflare gives a single Durable Object a soft limit of about 1,000 requests a second. With maxPoolSize 1, the driver runs one operation at a time on its connection.">{{ICON:info}}</span></span>
-          <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}POOL_SIZE objects, 64 requests at once each</span></div>
+          <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}POOL_SIZE objects, 64 requests at once each <span class="def">default</span></span></div>
         <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">A sudden spike</span>
           <span role="cell" data-col="Connect per request" class="bad">{{ICON:circle-slash}}More connections, then errors</span>
           <span role="cell" data-col="One Durable Object" class="warn">{{ICON:triangle-alert}}Queues behind one object</span>
@@ -129,7 +129,7 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
         <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">When traffic stops</span>
           <span role="cell" data-col="Connect per request" class="good">{{ICON:check}}Nothing kept open</span>
           <span role="cell" data-col="One Durable Object" class="good">{{ICON:check}}Evicted after ~70–140 s idle</span>
-          <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}Closes after 60 s, then sleeps (you choose)</span></div>
+          <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}Closes after 60 s, then sleeps <span class="def">default</span></span></div>
         <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">You pay for</span>
           <span role="cell" data-col="Connect per request" class="good">{{ICON:check}}Worker requests only</span>
           <span role="cell" data-col="One Durable Object" class="good">{{ICON:check}}Workers + one object while awake</span>
@@ -140,6 +140,8 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
           <span role="cell" data-col="MEP pool" class="good mep">{{ICON:check}}Routing, overflow, idle close, limits, Server-Timing</span></div>
       </div>
     </div>
+    <div class="callout note defaults" role="note">{{ICON:info}}<div><b>Battle-tested defaults, not limits.</b>
+      <p>8 connections per object, 64 requests at once, a 60-second idle close and a pool of 4 are the values MEP ships with. They work well for most APIs out of the box, and every one can be changed with a Worker variable or an option. <a href="{{BASE}}docs/configuration/">See every setting</a>.</p></div></div>
   </section>
 
   <section class="wrap section" id="simulator" aria-labelledby="scene-title">
@@ -409,13 +411,13 @@ Rules: keep the existing code style, don't add other dependencies, and don't ope
     </div>
     <div class="faq">
       <details open><summary>Can I use MongoDB with Cloudflare Workers?</summary><div class="a">Yes. The official <code>mongodb</code> driver runs on Workers with the <code>nodejs_compat</code> flag. The problem is that a Worker can't keep the connection between requests, so each request pays to connect again. MEP keeps the connection open in a Durable Object and sends requests there.</div></details>
-      <details><summary>Doesn't Hyperdrive do this?</summary><div class="a">Hyperdrive pools connections for Postgres and MySQL. It doesn't support MongoDB, which is the gap MEP fills.</div></details>
+      <details><summary>Is there a Hyperdrive for MongoDB?</summary><div class="a">Not from Cloudflare: Hyperdrive pools Postgres and MySQL only. MEP is the Hyperdrive-style pool for MongoDB on Workers: warm connections in Durable Objects, a fixed connection count, and nothing running when traffic stops. <a href="{{BASE}}learn/hyperdrive-for-mongodb/">Read more</a>.</div></details>
       <details><summary>Will it open too many connections to my cluster?</summary><div class="a">No. The cluster sees at most (objects) × (the client's pool size plus monitoring connections), no matter how many Worker isolates run. With four objects on a three-member replica set, that's 56.</div></details>
       <details><summary>What does it cost?</summary><div class="a">Durable Objects are billed while they're awake. MEP closes the connection after a quiet minute so objects hibernate, and objects at the end of the pool only wake under load. An object awake around the clock costs about $4 a month before your plan's included usage.</div></details>
       <details><summary>Does it work with Mongoose, Hono or Express?</summary><div class="a">Yes. Run your existing routes inside the pool object. <a href="{{BASE}}docs/frameworks/">Frameworks</a> shows each one.</div></details>
       <details><summary>Is it safe to retry writes?</summary><div class="a">Yes. A full object refuses a request before any of your code runs, so the Worker can send the same request, body included, to the next object without running it twice.</div></details>
     </div>
-    <p class="faq more"><a class="btn" href="{{BASE}}faq/">{{ICON:book-open}}All questions</a></p>
+    <p class="faq-more"><a class="btn" href="{{BASE}}faq/">{{ICON:book-open}}All questions</a></p>
   </section>
 
   <section class="wrap">
