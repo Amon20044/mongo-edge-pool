@@ -31,14 +31,16 @@
     "test:all": "npm test && npm run test:integration",
     "typecheck": "tsc -p tsconfig.json",
     "check": "npm run typecheck && npm run test:all",
-    "site": "node scripts/build-site.mjs"
+    "site": "node scripts/build-site.mjs",
+    "site:dev": "node scripts/dev-site.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260702.1",
     "marked": "^18.2.0",
     "mongodb": "^7.10.0",
     "mongodb-memory-server": "^11.4.0",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "yaml": "^2.9.1"
   },
   "keywords": [
     "mongodb",

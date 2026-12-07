@@ -1,29 +1,58 @@
-// Builds the documentation site for GitHub Pages into _site/.
+// Builds the MEP website into _site/ (served at https://mep.heyamon.com and on GitHub Pages).
 //
 //   node scripts/build-site.mjs                    the site
 //   node scripts/build-site.mjs --artifact <file>  the landing page as one self-contained HTML fragment
+//   BASE_PATH=/mongo-edge-pool/ node ...           absolute base for 404.html when served from a subpath
 //
-// Sources: site/index.html (landing page), site/assets/style.css, site/icons/*.svg (Lucide, ISC),
-// docs/*.md (docs pages), README.md and llms.txt. Every page is static HTML with no runtime
-// dependencies besides Google Fonts.
+// Sources
+//   site/index.html            landing page body ({{BASE}}, {{ICON:name}}, {{VERSION}}, <!--CHROME-->, <!--FOOTER-->)
+//   site/assets/*              stylesheet, scripts and images, copied as is
+//   site/icons/*.svg           Lucide icons (ISC), inlined as one sprite
+//   docs/*.md                  reference docs        -> /docs/<slug>/
+//   content/guides/*.md        guides (frontmatter)  -> /learn/<slug>/
+//   content/faq.md             FAQ (## Question?)    -> /faq/
+//   llms.txt                   the llms.txt index; guide links are added at build time
+//
+// Every page links with relative URLs, so the same build works at a domain root and under a subpath.
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, copyFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Marked } from 'marked';
+import { parse as parseYaml } from 'yaml';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path) => readFileSync(join(root, path), 'utf8');
-const SITE = 'https://amon20044.github.io/mongo-edge-pool/';
+const SITE = 'https://mep.heyamon.com/';
 const REPO = 'https://github.com/Amon20044/mongo-edge-pool';
-const NAME = 'mongo-edge-pool';
+const NAME = 'MEP';
+const FULL_NAME = 'MEP: Mongo Edge Pool';
+const pkg = JSON.parse(read('package.json'));
 
-const DOC_ORDER = ['architecture', 'sizing-and-cost', 'frameworks', 'operations', 'admission'];
+const DOC_GROUPS = [
+  ['Start here', ['get-started', 'benchmarks']],
+  ['Concepts', ['architecture', 'sizing-and-cost']],
+  ['How-to', ['frameworks', 'operations', 'performance', 'custom-domains']],
+  ['Reference', ['admission', 'api']],
+];
+const AUDIENCES = [
+  ['beginner', 'New to this'],
+  ['intermediate', 'Building an app'],
+  ['advanced', 'Running in production'],
+];
 
 const escapeHtml = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const stripTags = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&[a-z#0-9]+;/g, ' ').replace(/\s+/g, ' ').trim();
 const slugify = (text) => text.toLowerCase().replace(/<[^>]+>/g, '').replace(/&[a-z]+;/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+const plain = (md) => md.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*_]/g, '').replace(/\s*\n\s*/g, ' ').trim();
 
-// ── shared pieces ──────────────────────────────────────────────────────────────────────────────────
+function frontmatter(source) {
+  const m = source.match(/^---\n([\s\S]*?)\n---\n?/);
+  if (!m) return { data: {}, body: source };
+  return { data: parseYaml(m[1]) || {}, body: source.slice(m[0].length) };
+}
+
+// ── icons and brand ────────────────────────────────────────────────────────────────────────────────
 
 const sprite = readdirSync(join(root, 'site/icons'))
   .filter((file) => file.endsWith('.svg'))
@@ -40,32 +69,220 @@ const sprite = readdirSync(join(root, 'site/icons'))
 
 const icon = (name) => `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
-function chrome(base, current) {
-  const link = (href, label, key, cls = '') =>
-    `<a href="${href}"${cls ? ` class="${cls}"` : ''}${current === key ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>${sprite}</defs></svg>
-<a class="skip" href="#content">Skip to content</a>
-<div class="topbar">
-  <div class="wrap">
-    <a class="brand" href="${base}"><span class="mark">${icon('boxes')}</span>${NAME}</a>
-    <span class="spacer"></span>
-    <nav aria-label="Site">
-      ${link(`${base}docs/architecture.html`, 'Docs', 'docs', 'hide-sm')}
-      ${link(`${base}#get-started`, 'Get started', 'start', 'hide-sm')}
-      ${link(`${base}llms.txt`, 'llms.txt', 'llms', 'hide-sm')}
-      <a href="${REPO}">${icon('code')}GitHub</a>
-    </nav>
-  </div>
-</div>`;
+// The mark: a pool of three objects, the first one awake.
+const MARK = `<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#141414"/><rect x="0.5" y="0.5" width="31" height="31" rx="8.5" fill="none" stroke="#fff" stroke-opacity=".12"/><circle cx="9.5" cy="16" r="3.6" fill="#2fd68b"/><circle cx="16" cy="16" r="3.6" fill="#fff" fill-opacity=".55"/><circle cx="22.5" cy="16" r="3.6" fill="#fff" fill-opacity=".22"/></svg>`;
+
+// ── markdown ───────────────────────────────────────────────────────────────────────────────────────
+
+let toc = [];
+let linkBase = './';
+let linkFrom = 'docs';
+
+function rewriteHref(href) {
+  if (/^(https?:|mailto:|#)/.test(href)) return href;
+  if (href.startsWith('/') && !href.startsWith('//')) {
+    const [raw, hash = ''] = href.slice(1).split('#');
+    const path = raw.replace(/^guides\//, 'learn/').replace(/^guides$/, 'learn');
+    const clean = path.replace(/\.md$/, '').replace(/\/?$/, path ? '/' : '');
+    return `${linkBase}${clean}${hash ? `#${hash}` : ''}`;
+  }
+  const md = href.match(/^(?:\.\/)?([a-z0-9-]+)\.md(#.*)?$/);
+  if (md) return `${linkBase}${linkFrom}/${md[1]}/${md[2] || ''}`;
+  const docMd = href.match(/^(?:\.\.\/)?docs\/([a-z0-9-]+)\.md(#.*)?$/);
+  if (docMd) return `${linkBase}docs/${docMd[1]}/${docMd[2] || ''}`;
+  if (href === '../README.md#quick-start') return `${linkBase}docs/get-started/`;
+  if (href.startsWith('../README.md') || href.startsWith('README.md')) return `${REPO}#readme`;
+  // Any other path into the repository: a file opens as a blob, a folder as a tree.
+  if (href.startsWith('../')) {
+    const repoPath = href.slice(3).replace(/\/$/, '');
+    return `${REPO}/${/\.[a-z0-9]+(#.*)?$/i.test(repoPath) ? 'blob' : 'tree'}/main/${repoPath}`;
+  }
+  return href;
 }
 
-const footer = `<footer><div class="wrap"><span>${NAME} is released under the MIT license. Works with the <code>mongodb</code> driver, Mongoose, Hono and Express.</span><a href="${REPO}">github.com/Amon20044/mongo-edge-pool</a></div></footer>`;
+const marked = new Marked({
+  gfm: true,
+  renderer: {
+    heading({ tokens, depth }) {
+      const html = this.parser.parseInline(tokens);
+      if (depth === 1) return `<h1>${html}</h1>\n`;
+      const id = slugify(html);
+      if (depth <= 3) toc.push({ depth, id, text: stripTags(html) });
+      return `<h${depth} id="${id}">${html}<a class="h-anchor" href="#${id}" aria-label="Link to this section">#</a></h${depth}>\n`;
+    },
+    link({ href, title, tokens }) {
+      const text = this.parser.parseInline(tokens);
+      const target = rewriteHref(href);
+      const external = /^https?:/.test(target) && !target.startsWith(SITE);
+      return `<a href="${escapeHtml(target)}"${title ? ` title="${escapeHtml(title)}"` : ''}${external ? ' rel="noopener"' : ''}>${text}</a>`;
+    },
+    table(token) {
+      const cell = (c, tag) => `<${tag}${c.align ? ` style="text-align:${c.align}"` : ''}>${this.parser.parseInline(c.tokens)}</${tag}>`;
+      const headRow = `<tr>${token.header.map((c) => cell(c, 'th')).join('')}</tr>`;
+      const rows = token.rows.map((r) => `<tr>${r.map((c) => cell(c, 'td')).join('')}</tr>`).join('\n');
+      return `<div class="table-wrap"><table><thead>${headRow}</thead><tbody>${rows}</tbody></table></div>\n`;
+    },
+  },
+});
 
-const fonts = `<link rel="preconnect" href="https://fonts.googleapis.com">
+function render(markdown, base, from) {
+  toc = [];
+  linkBase = base;
+  linkFrom = from;
+  const html = marked.parse(markdown);
+  return { html, toc: toc.slice() };
+}
+
+// ── content ────────────────────────────────────────────────────────────────────────────────────────
+
+function loadDoc(slug) {
+  const { data, body } = frontmatter(read(`docs/${slug}.md`));
+  const title = data.title || body.match(/^# (.+)$/m)[1].trim();
+  const rest = body.replace(/^# .+$/m, '').trim();
+  const description = data.description || plain(rest.split(/\n\s*\n/)[0]);
+  return { kind: 'doc', slug, title, navTitle: data.navTitle || title, description, markdown: body, path: `docs/${slug}/`, source: `docs/${slug}.md` };
+}
+
+const docGroups = DOC_GROUPS.map(([label, slugs]) => [label, slugs.filter((s) => existsSync(join(root, `docs/${s}.md`))).map(loadDoc)]).filter(([, list]) => list.length);
+const docs = docGroups.flatMap(([, list]) => list);
+
+const guideDir = join(root, 'content/guides');
+const guides = (existsSync(guideDir) ? readdirSync(guideDir) : [])
+  .filter((f) => f.endsWith('.md'))
+  .map((file) => {
+    const { data, body } = frontmatter(read(`content/guides/${file}`));
+    const slug = data.slug || file.replace(/\.md$/, '');
+    const h1 = (body.match(/^# (.+)$/m) || [])[1]?.trim() || data.title;
+    return {
+      kind: 'guide',
+      slug,
+      title: data.title || h1,
+      h1,
+      description: data.description || '',
+      audience: ['beginner', 'intermediate', 'advanced'].includes(data.audience) ? data.audience : 'intermediate',
+      keywords: data.keywords || [],
+      updated: data.updated ? String(data.updated instanceof Date ? data.updated.toISOString().slice(0, 10) : data.updated) : null,
+      minutes: data.readingMinutes || Math.max(2, Math.round(body.split(/\s+/).length / 220)),
+      faq: Array.isArray(data.faq) ? data.faq : [],
+      markdown: body,
+      path: `learn/${slug}/`,
+      source: `content/guides/${file}`,
+    };
+  })
+  .sort((a, b) => AUDIENCES.findIndex(([k]) => k === a.audience) - AUDIENCES.findIndex(([k]) => k === b.audience) || a.h1.localeCompare(b.h1));
+
+function loadFaq() {
+  if (existsSync(join(root, 'content/faq.md'))) {
+    const { data, body } = frontmatter(read('content/faq.md'));
+    const items = [];
+    const groups = [];
+    let group = null;
+    for (const block of body.split(/^(?=##? )/m)) {
+      const h = block.match(/^(##?) (.+)\n?([\s\S]*)$/);
+      if (!h) continue;
+      if (h[1] === '#') {
+        group = { title: h[2].trim(), items: [] };
+        groups.push(group);
+        if (h[3].trim()) group.intro = h[3].trim();
+        continue;
+      }
+      const item = { question: h[2].trim(), answerMd: h[3].trim() };
+      items.push(item);
+      if (!group) { group = { title: '', items: [] }; groups.push(group); }
+      group.items.push(item);
+    }
+    return { title: data.title || 'Frequently asked questions', description: data.description || 'Answers to common questions about MongoDB on Cloudflare Workers, connection pooling, Durable Objects and MEP.', groups: groups.filter((g) => g.items.length), items };
+  }
+  const items = guides.flatMap((g) => g.faq.map((f) => ({ question: f.question, answerMd: f.answer })));
+  return { title: 'Frequently asked questions', description: 'Answers to common questions about MongoDB on Cloudflare Workers, connection pooling, Durable Objects and MEP.', groups: [{ title: '', items }], items };
+}
+const faq = loadFaq();
+
+// ── page chrome ────────────────────────────────────────────────────────────────────────────────────
+
+const baseFor = (path) => {
+  const depth = path.split('/').filter(Boolean).length - (path.endsWith('.html') ? 1 : 0);
+  return depth ? '../'.repeat(depth) : './';
+};
+
+function header(base, current) {
+  const link = (href, label, key) => `<a href="${href}"${current === key ? ' aria-current="page"' : ''}>${label}</a>`;
+  return `<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>${sprite}</defs></svg>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="${base}" aria-label="${FULL_NAME}, home">${MARK}<span>MEP</span><small class="hide-sm">Mongo Edge Pool</small></a>
+    <nav class="nav" id="site-nav" aria-label="Site">
+      ${link(`${base}docs/get-started/`, 'Get started', 'start')}
+      ${link(`${base}docs/`, 'Docs', 'docs')}
+      ${link(`${base}learn/`, 'Learn', 'learn')}
+      ${link(`${base}faq/`, 'FAQ', 'faq')}
+      ${docs.some((d) => d.slug === 'benchmarks') ? link(`${base}docs/benchmarks/`, 'Benchmarks', 'bench') : ''}
+    </nav>
+    <div class="header-actions">
+      <button type="button" class="search-btn" data-search-open aria-label="Search the site">${icon('search')}<span>Search</span><kbd>⌘K</kbd></button>
+      <button type="button" class="icon-btn" data-theme-toggle aria-label="Switch between light and dark">${icon('contrast')}</button>
+      <a class="btn sm hide-sm" href="${REPO}" data-star>${icon('star')}Star<span class="count" data-stars hidden></span></a>
+      <button type="button" class="icon-btn menu-btn" data-menu aria-controls="site-nav" aria-expanded="false" aria-label="Menu">${icon('menu')}</button>
+    </div>
+  </div>
+</header>`;
+}
+
+function footer(base) {
+  const learnLinks = guides.slice(0, 7).map((g) => `<li><a href="${base}${g.path}">${escapeHtml(g.h1)}</a></li>`).join('');
+  return `<footer class="site-footer">
+  <div class="wrap cols">
+    <div class="about">
+      <a class="brand" href="${base}">${MARK}<span>MEP</span><small>Mongo Edge Pool</small></a>
+      <p>Warm MongoDB connections for Cloudflare Workers, pooled in Durable Objects. Free and open source under the MIT license.</p>
+    </div>
+    <div><h4>Product</h4><ul>
+      <li><a href="${base}docs/get-started/">Get started</a></li>
+      <li><a href="${base}docs/">Documentation</a></li>
+      ${docs.some((d) => d.slug === 'benchmarks') ? `<li><a href="${base}docs/benchmarks/">Benchmarks</a></li>` : ''}
+      <li><a href="${base}#calculator">Pool calculator</a></li>
+      <li><a href="https://www.npmjs.com/package/mongo-edge-pool">npm package</a></li>
+      <li><a href="${REPO}/blob/main/CHANGELOG.md">Changelog</a></li>
+    </ul></div>
+    <div><h4>Learn</h4><ul>${learnLinks}<li><a href="${base}faq/">FAQ</a></li></ul></div>
+    <div><h4>Cloudflare and MongoDB</h4><ul>
+      <li><a href="https://developers.cloudflare.com/durable-objects/">Durable Objects docs</a></li>
+      <li><a href="https://developers.cloudflare.com/workers/">Workers docs</a></li>
+      <li><a href="https://developers.cloudflare.com/hyperdrive/">Hyperdrive</a></li>
+      <li><a href="https://developers.cloudflare.com/durable-objects/platform/pricing/">Durable Objects pricing</a></li>
+      <li><a href="https://www.mongodb.com/docs/drivers/node/current/">MongoDB Node.js driver</a></li>
+      <li><a href="https://www.mongodb.com/docs/atlas/reference/atlas-limits/">Atlas connection limits</a></li>
+    </ul></div>
+    <div><h4>Open source</h4><ul>
+      <li><a href="${REPO}">GitHub</a></li>
+      <li><a href="${REPO}/issues">Issues</a></li>
+      <li><a href="${REPO}/discussions">Discussions</a></li>
+      <li><a href="https://layerscache.com">Lazy Layers cache</a></li>
+      <li><a href="https://www.npmjs.com/package/lazy-layers-cache">lazy-layers-cache on npm</a></li>
+      <li><a href="https://heyamon.com">heyamon.com</a></li>
+      <li><a href="${base}llms.txt">llms.txt</a></li>
+    </ul></div>
+  </div>
+  <div class="wrap legal">
+    <span>© ${new Date().getFullYear()} MEP contributors · MIT license · Icons by <a href="https://lucide.dev">Lucide</a></span>
+    <span>Made by <a href="https://heyamon.com">Amon</a> · Not affiliated with Cloudflare or MongoDB</span>
+  </div>
+</footer>
+<dialog class="search-dialog" data-search aria-label="Search">
+  <form method="dialog" role="search">${icon('search')}<input type="search" placeholder="Search docs, guides and questions" aria-label="Search" autocomplete="off" spellcheck="false" data-search-input><kbd>esc</kbd></form>
+  <ul class="search-results" data-search-results role="listbox"></ul>
+</dialog>
+<script src="${base}assets/site.js" defer></script>`;
+}
+
+const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap">`;
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700&family=Geist+Mono:wght@400;500;600&display=swap">`;
 
-function head({ title, description, path, base, type = 'website', jsonLd, markdown }) {
+const THEME_INIT = `<script>try{var t=localStorage.getItem('mep-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>`;
+
+function page({ path, title, description, type = 'website', jsonLd, current, body, markdown, noindex = false, base = baseFor(path), extraHead = '' }) {
   const url = SITE + path;
   const image = `${SITE}assets/og.png`;
   return `<!doctype html>
@@ -75,11 +292,12 @@ function head({ title, description, path, base, type = 'website', jsonLd, markdo
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${escapeHtml(description)}">
-<link rel="canonical" href="${url}">
+${noindex ? '<meta name="robots" content="noindex">\n' : ''}<link rel="canonical" href="${url}">
 <link rel="icon" href="${base}favicon.svg" type="image/svg+xml">
-<meta name="theme-color" content="#f6821f">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="${type}">
-<meta property="og:site_name" content="${NAME}">
+<meta property="og:site_name" content="${FULL_NAME}">
 <meta property="og:title" content="${escapeHtml(title)}">
 <meta property="og:description" content="${escapeHtml(description)}">
 <meta property="og:url" content="${url}">
@@ -91,170 +309,252 @@ function head({ title, description, path, base, type = 'website', jsonLd, markdo
 <meta name="twitter:description" content="${escapeHtml(description)}">
 <meta name="twitter:image" content="${image}">
 ${markdown ? `<link rel="alternate" type="text/markdown" href="${markdown}">\n` : ''}<link rel="alternate" type="text/plain" title="llms.txt" href="${base}llms.txt">
-${fonts}
+${FONTS}
 <link rel="stylesheet" href="${base}assets/style.css">
-<script type="application/ld+json">${JSON.stringify(jsonLd)}</script>
-</head>
-<body>`;
+${THEME_INIT}
+<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}</script>
+${extraHead}</head>
+<body data-base="${base}">
+${header(base, current)}
+${body}
+${footer(base)}
+</body>
+</html>
+`;
 }
 
-// ── markdown ───────────────────────────────────────────────────────────────────────────────────────
-
-function rewriteHref(href) {
-  if (/^[a-z0-9-]+\.md(#.*)?$/.test(href)) return href.replace(/\.md/, '.html');
-  if (href === '../README.md#quick-start') return '../#get-started';
-  if (href.startsWith('../README.md')) return `${REPO}#readme`;
-  if (href.startsWith('../examples/')) return `${REPO}/tree/main/${href.slice(3)}`;
-  return href;
-}
-
-const marked = new Marked({
-  gfm: true,
-  renderer: {
-    heading({ tokens, depth }) {
-      const html = this.parser.parseInline(tokens);
-      if (depth === 1) return `<h1>${html}</h1>\n`;
-      const id = slugify(html);
-      return `<h${depth} id="${id}">${html}<a class="h-anchor" href="#${id}" aria-label="Link to this section">#</a></h${depth}>\n`;
-    },
-    link({ href, title, tokens }) {
-      const text = this.parser.parseInline(tokens);
-      const target = rewriteHref(href);
-      const external = /^https?:/.test(target) && !target.startsWith(SITE);
-      return `<a href="${escapeHtml(target)}"${title ? ` title="${escapeHtml(title)}"` : ''}${external ? ' rel="noopener"' : ''}>${text}</a>`;
-    },
-  },
+const breadcrumbs = (items) => ({
+  '@type': 'BreadcrumbList',
+  itemListElement: items.map(([name, path], i) => ({ '@type': 'ListItem', position: i + 1, name, item: SITE + path })),
 });
-
-function docMeta(markdown) {
-  const title = markdown.match(/^# (.+)$/m)[1].trim();
-  const body = markdown.replace(/^# .+$/m, '').trim();
-  const firstParagraph = body.split(/\n\s*\n/)[0].replace(/\s*\n\s*/g, ' ');
-  const description = firstParagraph.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*]/g, '');
-  return { title, description };
-}
+const crumbsHtml = (base, items) =>
+  `<nav class="crumbs" aria-label="Breadcrumb">${items.map(([name, path], i) => (i < items.length - 1 ? `<a href="${base}${path}">${escapeHtml(name)}</a><span aria-hidden="true">/</span>` : `<span>${escapeHtml(name)}</span>`)).join('')}</nav>`;
+const tocHtml = (list) =>
+  list.length > 1
+    ? `<nav class="toc" aria-label="On this page"><span class="label">On this page</span>${list.map((t) => `<a href="#${t.id}"${t.depth === 3 ? ' class="l3"' : ''}>${escapeHtml(t.text)}</a>`).join('')}</nav>`
+    : '<div></div>';
+const answerFaq = (items) => items.map((f) => ({ '@type': 'Question', name: f.question, acceptedAnswer: { '@type': 'Answer', text: f.answerText } }));
 
 // ── pages ──────────────────────────────────────────────────────────────────────────────────────────
 
-const docs = DOC_ORDER.map((slug) => {
-  const markdown = read(`docs/${slug}.md`);
-  return { slug, markdown, ...docMeta(markdown) };
-});
+const searchIndex = [];
+function indexPage(entry, html, tocList) {
+  searchIndex.push({ t: entry.title, u: entry.path, s: entry.section, x: entry.description });
+  // One entry per h2 section, so a search lands on the right part of a long page.
+  const parts = html.split(/<h2 id="/).slice(1);
+  for (const part of parts) {
+    const id = part.slice(0, part.indexOf('"'));
+    const heading = tocList.find((t) => t.id === id);
+    if (!heading) continue;
+    const text = stripTags(part.slice(part.indexOf('</h2>') + 5)).slice(0, 220);
+    searchIndex.push({ t: `${heading.text}`, p: entry.title, u: `${entry.path}#${id}`, s: entry.section, x: text });
+  }
+}
+
+function sidebarDocs(base, currentSlug) {
+  return `<nav class="sidebar" aria-label="Documentation">${docGroups
+    .map(([label, list]) => `<div class="group"><span class="label">${label}</span>${list.map((d) => `<a href="${base}${d.path}"${d.slug === currentSlug ? ' aria-current="page"' : ''}>${escapeHtml(d.navTitle)}</a>`).join('')}</div>`)
+    .join('')}<div class="group"><span class="label">Learn</span><a href="${base}learn/">All guides</a><a href="${base}faq/">FAQ</a></div></nav>`;
+}
+
+function sidebarGuides(base, currentSlug) {
+  return `<nav class="sidebar" aria-label="Guides">${AUDIENCES.map(([key, label]) => {
+    const list = guides.filter((g) => g.audience === key);
+    return list.length ? `<div class="group"><span class="label">${label}</span>${list.map((g) => `<a href="${base}${g.path}"${g.slug === currentSlug ? ' aria-current="page"' : ''}>${escapeHtml(g.h1)}</a>`).join('')}</div>` : '';
+  }).join('')}<div class="group"><span class="label">Reference</span><a href="${base}docs/">Documentation</a><a href="${base}faq/">FAQ</a></div></nav>`;
+}
+
+function docPage(doc) {
+  const base = baseFor(doc.path);
+  const { html, toc: list } = render(doc.markdown, base, 'docs');
+  indexPage({ ...doc, section: 'Docs' }, html, list);
+  const i = docs.indexOf(doc);
+  const prev = docs[i - 1];
+  const next = docs[i + 1];
+  const group = docGroups.find(([, l]) => l.includes(doc))[0];
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      { '@type': 'TechArticle', headline: doc.title, description: doc.description, url: SITE + doc.path, inLanguage: 'en', dateModified: new Date().toISOString().slice(0, 10), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' }, isPartOf: { '@type': 'WebSite', name: FULL_NAME, url: SITE }, about: ['MongoDB', 'Cloudflare Workers', 'Durable Objects', 'Connection pooling'] },
+      breadcrumbs([[FULL_NAME, ''], ['Docs', 'docs/'], [doc.title, doc.path]]),
+    ],
+  };
+  const body = `<main id="main" class="wrap doc-layout">
+  ${sidebarDocs(base, doc.slug)}
+  <article class="article">
+    ${crumbsHtml(base, [['Docs', 'docs/'], [group, 'docs/'], [doc.navTitle, doc.path]])}
+    <div class="prose">
+${html}
+    </div>
+    <div class="pager">${prev ? `<a href="${base}${prev.path}"><small>Previous</small>${escapeHtml(prev.navTitle)}</a>` : ''}${next ? `<a class="next" href="${base}${next.path}"><small>Next</small>${escapeHtml(next.navTitle)}</a>` : ''}</div>
+    <div class="page-tools">
+      <a href="${REPO}/edit/main/${doc.source}">${icon('file-code')}Edit this page on GitHub</a>
+      <a href="../${doc.slug}.md">${icon('file-text')}View as Markdown</a>
+    </div>
+  </article>
+  ${tocHtml(list)}
+</main>`;
+  return page({ path: doc.path, title: `${doc.title} · ${FULL_NAME}`, description: doc.description, type: 'article', jsonLd, current: doc.slug === 'get-started' ? 'start' : doc.slug === 'benchmarks' ? 'bench' : 'docs', body, markdown: `../${doc.slug}.md` });
+}
+
+function guidePage(g) {
+  const base = baseFor(g.path);
+  let md = g.markdown.replace(/^# .+$/m, '').trim();
+  // The first paragraph is the short answer: shown in a box, the way answer engines quote it.
+  const first = md.split(/\n\s*\n/)[0];
+  const answer = !/^[#|`>-]/.test(first) ? first : null;
+  if (answer) md = md.slice(first.length).trim();
+  const { html, toc: list } = render(md, base, 'docs');
+  const answerHtml = answer ? render(answer, base, 'docs').html : '';
+  indexPage({ title: g.h1, path: g.path, description: g.description, section: 'Learn' }, html, list);
+  const faqItems = g.faq.map((f) => ({ question: f.question, answerText: f.answer }));
+  const related = guides.filter((o) => o !== g && (o.audience === g.audience || o.keywords.some((k) => g.keywords.includes(k)))).slice(0, 4);
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      { '@type': 'TechArticle', headline: g.title, description: g.description, url: SITE + g.path, inLanguage: 'en', keywords: g.keywords.join(', '), proficiencyLevel: g.audience === 'beginner' ? 'Beginner' : g.audience === 'advanced' ? 'Expert' : 'Intermediate', ...(g.updated ? { dateModified: g.updated, datePublished: g.updated } : {}), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' }, publisher: { '@type': 'Organization', name: FULL_NAME, url: SITE }, isPartOf: { '@type': 'WebSite', name: FULL_NAME, url: SITE } },
+      breadcrumbs([[FULL_NAME, ''], ['Learn', 'learn/'], [g.h1, g.path]]),
+      ...(faqItems.length ? [{ '@type': 'FAQPage', mainEntity: answerFaq(faqItems) }] : []),
+    ],
+  };
+  const level = AUDIENCES.find(([k]) => k === g.audience)[1];
+  const body = `<main id="main" class="wrap doc-layout">
+  ${sidebarGuides(base, g.slug)}
+  <article class="article">
+    ${crumbsHtml(base, [['Learn', 'learn/'], [g.h1, g.path]])}
+    <div class="prose"><h1>${escapeHtml(g.h1)}</h1></div>
+    <div class="article-meta"><span class="lvl ${g.audience}">${level}</span><span class="pill">${icon('timer')}${g.minutes} min read</span>${g.updated ? `<span class="pill">Updated ${g.updated}</span>` : ''}</div>
+    ${answerHtml ? `<div class="answer">${answerHtml.replace(/^<p>|<\/p>\s*$/g, '')}</div>` : ''}
+    <div class="prose">
+${html}
+${faqItems.length ? `<h2 id="faq">Questions and answers<a class="h-anchor" href="#faq" aria-label="Link to this section">#</a></h2>\n<div class="faq">${g.faq.map((f) => `<details><summary>${escapeHtml(f.question)}</summary><div class="a">${escapeHtml(f.answer)}</div></details>`).join('')}</div>` : ''}
+    </div>
+    ${related.length ? `<section class="related"><h2>Read next</h2><div class="cards">${related.map((o) => `<a class="card-link" href="${base}${o.path}"><small>${AUDIENCES.find(([k]) => k === o.audience)[1]}</small><b>${escapeHtml(o.h1)}</b><span>${escapeHtml(o.description)}</span></a>`).join('')}</div></section>` : ''}
+    <div class="page-tools">
+      <a href="${REPO}/edit/main/${g.source}">${icon('file-code')}Edit this page on GitHub</a>
+      <a href="../${g.slug}.md">${icon('file-text')}View as Markdown</a>
+    </div>
+  </article>
+  ${tocHtml(faqItems.length ? [...list, { depth: 2, id: 'faq', text: 'Questions and answers' }] : list)}
+</main>`;
+  return page({ path: g.path, title: `${g.title} · MEP`, description: g.description, type: 'article', jsonLd, current: 'learn', body, markdown: `../${g.slug}.md` });
+}
+
+function docsIndexPage() {
+  const path = 'docs/';
+  const base = baseFor(path);
+  searchIndex.push({ t: 'Documentation', u: path, s: 'Docs', x: 'Every MEP docs page: setup, architecture, sizing, operations and reference.' });
+  const body = `<main id="main" class="wrap">
+  <header class="index-head"><span class="eyebrow">Documentation</span><h1>MEP docs</h1><p>Set up the pool, understand how it routes traffic, size it for your load, and run it in production.</p></header>
+  ${docGroups.map(([label, list]) => `<section class="section" style="padding-top:28px"><h2 class="eyebrow" style="margin-bottom:12px">${label}</h2><div class="index-grid">${list.map((d) => `<a class="card-link" href="${base}${d.path}"><b>${escapeHtml(d.navTitle)}</b><span>${escapeHtml(d.description)}</span></a>`).join('')}</div></section>`).join('')}
+</main>`;
+  const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'CollectionPage', name: 'MEP documentation', url: SITE + path, hasPart: docs.map((d) => ({ '@type': 'TechArticle', headline: d.title, url: SITE + d.path })) }, breadcrumbs([[FULL_NAME, ''], ['Docs', path]])] };
+  return page({ path, title: `Documentation · ${FULL_NAME}`, description: 'MEP documentation: get started, architecture, sizing and cost, frameworks, operations and admission control for MongoDB on Cloudflare Workers.', jsonLd, current: 'docs', body });
+}
+
+function learnIndexPage() {
+  const path = 'learn/';
+  const base = baseFor(path);
+  searchIndex.push({ t: 'Learn', u: path, s: 'Learn', x: 'Guides from what load balancing is to running MongoDB on Cloudflare Workers in production.' });
+  const body = `<main id="main" class="wrap">
+  <header class="index-head"><span class="eyebrow">Learn</span><h1>Guides, from the basics up.</h1><p>Start with what a load balancer or a connection pool is, then build and run MongoDB on Cloudflare Workers.</p></header>
+  ${AUDIENCES.map(([key, label]) => {
+    const list = guides.filter((g) => g.audience === key);
+    return list.length ? `<section class="section" style="padding-top:28px"><h2 class="eyebrow" style="margin-bottom:12px">${label}</h2><div class="index-grid">${list.map((g) => `<a class="card-link" href="${base}${g.path}"><small>${g.minutes} min read</small><b>${escapeHtml(g.h1)}</b><span>${escapeHtml(g.description)}</span></a>`).join('')}</div></section>` : '';
+  }).join('')}
+</main>`;
+  const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'CollectionPage', name: 'MEP guides', url: SITE + path, hasPart: guides.map((g) => ({ '@type': 'TechArticle', headline: g.title, url: SITE + g.path })) }, breadcrumbs([[FULL_NAME, ''], ['Learn', path]])] };
+  return page({ path, title: `Learn: load balancing, connection pooling and MongoDB on Workers · MEP`, description: 'Plain-language guides: what load balancing and connection pooling are, how to connect MongoDB to Cloudflare Workers, and how to fix too many connections.', jsonLd, current: 'learn', body });
+}
+
+function faqPage() {
+  const path = 'faq/';
+  const base = baseFor(path);
+  const items = faq.items.map((f) => {
+    const html = render(f.answerMd, base, 'docs').html;
+    return { ...f, html, answerText: stripTags(html), id: slugify(f.question) };
+  });
+  const byQ = new Map(items.map((i) => [i.question, i]));
+  for (const i of items) searchIndex.push({ t: i.question, p: 'FAQ', u: `${path}#${i.id}`, s: 'FAQ', x: i.answerText.slice(0, 220) });
+  const groupsHtml = faq.groups
+    .map((g) => `${g.title ? `<h2 id="${slugify(g.title)}" style="font-size:20px;margin:36px 0 12px">${escapeHtml(g.title)}</h2>` : ''}<div class="faq" style="margin:0">${g.items.map((it) => { const i = byQ.get(it.question); return `<details id="${i.id}"><summary>${escapeHtml(i.question)}</summary><div class="a prose">${i.html}</div></details>`; }).join('')}</div>`)
+    .join('');
+  const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'FAQPage', url: SITE + path, mainEntity: answerFaq(items) }, breadcrumbs([[FULL_NAME, ''], ['FAQ', path]])] };
+  const body = `<main id="main" class="wrap" style="max-width:860px">
+  <header class="index-head"><span class="eyebrow">FAQ</span><h1>${escapeHtml(faq.title)}</h1><p>${escapeHtml(faq.description)}</p></header>
+  ${groupsHtml}
+</main>`;
+  return page({ path, title: `FAQ: MongoDB on Cloudflare Workers · MEP`, description: faq.description, jsonLd, current: 'faq', body });
+}
 
 const landing = {
-  title: `${NAME}: MongoDB connection pooling for Cloudflare Workers`,
-  description:
-    'Use MongoDB from Cloudflare Workers with warm, pooled connections. A scale-to-zero pool of Durable Objects with progressive overflow, safe backpressure and Server-Timing. Zero dependencies, MIT license.',
+  title: 'MEP: MongoDB connection pooling for Cloudflare Workers',
+  description: 'Use MongoDB from Cloudflare Workers with warm, pooled connections. MEP keeps connections open in Durable Objects, wakes more only under load, and sleeps when idle. Free, MIT, zero dependencies.',
 };
 
 function landingBody(base) {
   return read('site/index.html')
-    .replace('<!--CHROME-->', chrome(base, 'home'))
-    .replace('<main class="wrap">', '<main class="wrap" id="content">')
+    .replace('<!--CHROME-->', '')
+    .replace('<!--FOOTER-->', '')
     .replaceAll('{{BASE}}', base)
-    .replace(/<footer>[\s\S]*?<\/footer>/, footer);
-}
-
-function docPage(doc) {
-  const base = '../';
-  const nav = [`<a href="../">Overview</a>`, ...docs.map((d) => `<a href="${d.slug}.html"${d.slug === doc.slug ? ' aria-current="page"' : ''}>${escapeHtml(d.title)}</a>`)].join('\n    ');
-  const index = docs.indexOf(doc);
-  const prev = docs[index - 1];
-  const next = docs[index + 1];
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@graph': [
-      { '@type': 'TechArticle', headline: doc.title, description: doc.description, url: `${SITE}docs/${doc.slug}.html`, inLanguage: 'en', isPartOf: { '@type': 'WebSite', name: NAME, url: SITE } },
-      {
-        '@type': 'BreadcrumbList',
-        itemListElement: [
-          { '@type': 'ListItem', position: 1, name: NAME, item: SITE },
-          { '@type': 'ListItem', position: 2, name: doc.title, item: `${SITE}docs/${doc.slug}.html` },
-        ],
-      },
-    ],
-  };
-  return `${head({ title: `${doc.title} · ${NAME}`, description: doc.description, path: `docs/${doc.slug}.html`, base, type: 'article', jsonLd, markdown: `${doc.slug}.md` })}
-${chrome(base, 'docs')}
-<main id="content" class="wrap docs">
-  <nav class="side" aria-label="Documentation">
-    <span class="label">Documentation</span>
-    ${nav}
-  </nav>
-  <article class="prose">
-${marked.parse(doc.markdown)}
-    <div class="page-foot">
-      <span>${prev ? `<a href="${prev.slug}.html">← ${escapeHtml(prev.title)}</a>` : '<a href="../">← Overview</a>'}</span>
-      <span>${next ? `<a href="${next.slug}.html">${escapeHtml(next.title)} →</a>` : ''}</span>
-    </div>
-    <div class="page-foot">
-      <a href="${REPO}/edit/main/docs/${doc.slug}.md">${icon('file-code')}Edit this page on GitHub</a>
-      <a href="${doc.slug}.md">View as Markdown</a>
-    </div>
-  </article>
-</main>
-${footer}
-</body>
-</html>
-`;
+    .replaceAll('{{VERSION}}', pkg.version)
+    .replace(/\{\{ICON:([a-z0-9-]+)\}\}/g, (_, n) => icon(n));
 }
 
 function landingPage() {
+  const path = '';
   const base = './';
-  const pkg = JSON.parse(read('package.json'));
+  searchIndex.push({ t: 'MEP: Mongo Edge Pool', u: './', s: 'Home', x: landing.description });
+  searchIndex.push({ t: 'Pool calculator', u: '#calculator', s: 'Home', x: 'How many objects, which POOL_SIZE, how many MongoDB connections and what it costs for your traffic.' });
+  searchIndex.push({ t: 'Set it up with your AI', u: '#ai-setup', s: 'Home', x: 'One copyable prompt for Claude Code, Cursor, Copilot or Codex that installs and wires MEP.' });
   const jsonLd = {
     '@context': 'https://schema.org',
     '@graph': [
-      {
-        '@type': 'SoftwareSourceCode',
-        name: NAME,
-        description: landing.description,
-        url: SITE,
-        codeRepository: REPO,
-        programmingLanguage: ['JavaScript', 'TypeScript'],
-        runtimePlatform: 'Cloudflare Workers',
-        license: 'https://opensource.org/licenses/MIT',
-        version: pkg.version,
-        keywords: pkg.keywords.join(', '),
-      },
-      { '@type': 'WebSite', name: NAME, url: SITE, description: landing.description },
+      { '@type': 'SoftwareSourceCode', name: FULL_NAME, alternateName: ['mongo-edge-pool', 'MEP Cloudflare'], description: landing.description, url: SITE, codeRepository: REPO, programmingLanguage: ['JavaScript', 'TypeScript'], runtimePlatform: 'Cloudflare Workers', license: 'https://opensource.org/licenses/MIT', version: pkg.version, keywords: pkg.keywords.join(', '), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' } },
+      { '@type': 'SoftwareApplication', name: FULL_NAME, applicationCategory: 'DeveloperApplication', operatingSystem: 'Cloudflare Workers', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }, url: SITE, downloadUrl: 'https://www.npmjs.com/package/mongo-edge-pool', softwareVersion: pkg.version },
+      { '@type': 'WebSite', name: FULL_NAME, url: SITE, description: landing.description },
     ],
   };
-  return `${head({ ...landing, path: '', base, jsonLd })}
-${landingBody(base)}
-</body>
-</html>
-`;
+  return page({ path, base, title: landing.title, description: landing.description, jsonLd, current: 'home', body: landingBody(base), extraHead: `<script src="${base}assets/scene.js" defer></script>\n` });
 }
 
 function notFoundPage() {
-  const base = SITE;
-  return `${head({ title: `Page not found · ${NAME}`, description: landing.description, path: '404.html', base, jsonLd: { '@context': 'https://schema.org', '@type': 'WebPage', name: 'Page not found' } }).replace('<meta name="description"', '<meta name="robots" content="noindex">\n<meta name="description"')}
-${chrome(base, '')}
-<main id="content" class="wrap notfound">
-  <h1>Page not found</h1>
-  <p class="lead">This page does not exist. It may have moved when the documentation was reorganized.</p>
-  <a class="btn primary" href="${base}">${icon('arrow-right')}Go to the overview</a>
-</main>
-${footer}
-</body>
-</html>
-`;
+  const base = process.env.BASE_PATH || '/';
+  const body = `<main id="main" class="wrap notfound">
+  <span class="eyebrow">404</span>
+  <h1 style="font-size:40px">This page doesn't exist.</h1>
+  <p style="color:var(--fg-muted)">It may have moved when the docs were reorganized. Try search, or start from the docs.</p>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center"><a class="btn solid" href="${base}docs/">${icon('book-open')}Documentation</a><button type="button" class="btn" data-search-open>${icon('search')}Search</button></div>
+</main>`;
+  return page({ path: '404.html', base, title: `Page not found · ${FULL_NAME}`, description: landing.description, noindex: true, jsonLd: { '@context': 'https://schema.org', '@type': 'WebPage', name: 'Page not found' }, current: '', body });
+}
+
+// Old URLs (docs/<slug>.html) keep working.
+const redirect = (to) => `<!doctype html><meta charset="utf-8"><title>Moved</title><link rel="canonical" href="${SITE}${to.replace(/^\.\.?\//, 'docs/')}"><meta name="robots" content="noindex"><meta http-equiv="refresh" content="0; url=${to}"><a href="${to}">This page moved.</a>\n`;
+
+// ── llms.txt, sitemap ──────────────────────────────────────────────────────────────────────────────
+
+function llmsTxt() {
+  const src = read('llms.txt');
+  if (!guides.length) return src;
+  const section = `## Guides\n\n${guides.map((g) => `- [${g.h1}](${SITE}learn/${g.slug}.md): ${g.description}`).join('\n')}\n- [FAQ](${SITE}faq/): ${faq.description}\n\n`;
+  return src.includes('## Optional') ? src.replace('## Optional', `${section}## Optional`) : `${src.trim()}\n\n${section}`;
 }
 
 function llmsFull() {
   const readme = read('README.md').replace(/^<div align="center">[\s\S]*?<\/div>\s*---\s*/, '');
   const parts = [read('llms.txt').split('\n## ')[0].trim(), '', '---', '', '# README', '', readme.trim()];
-  for (const doc of docs) parts.push('', '---', '', `<!-- ${SITE}docs/${doc.slug}.html -->`, '', doc.markdown.trim());
+  for (const d of docs) parts.push('', '---', '', `<!-- ${SITE}${d.path} -->`, '', d.markdown.trim());
+  for (const g of guides) parts.push('', '---', '', `<!-- ${SITE}${g.path} -->`, '', g.markdown.trim());
   return `${parts.join('\n')}\n`;
 }
 
 function sitemap() {
   const today = new Date().toISOString().slice(0, 10);
-  const urls = ['', ...docs.map((d) => `docs/${d.slug}.html`)];
+  const urls = [['', '1.0'], ['docs/', '0.8'], ['learn/', '0.8'], ['faq/', '0.7'], ...docs.map((d) => [d.path, '0.8']), ...guides.map((g) => [g.path, '0.7', g.updated])];
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${urls.map((u) => `  <url><loc>${SITE}${u}</loc><lastmod>${today}</lastmod></url>`).join('\n')}
+${urls.map(([u, p, mod]) => `  <url><loc>${SITE}${u}</loc><lastmod>${mod || today}</lastmod><priority>${p}</priority></url>`).join('\n')}
 </urlset>
 `;
 }
@@ -264,11 +564,14 @@ ${urls.map((u) => `  <url><loc>${SITE}${u}</loc><lastmod>${today}</lastmod></url
 function artifactFragment() {
   return `<title>Mongo Edge Pool</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-${fonts}
+${FONTS}
 <style>
 ${read('site/assets/style.css')}
 </style>
-${landingBody(SITE)}`;
+${header(SITE, 'home')}
+${landingBody(SITE)}
+<script>${read('site/assets/scene.js')}</script>
+<script>${read('site/assets/site.js')}</script>`;
 }
 
 // ── write ──────────────────────────────────────────────────────────────────────────────────────────
@@ -280,22 +583,35 @@ if (artifactAt !== -1) {
 } else {
   const out = join(root, '_site');
   rmSync(out, { recursive: true, force: true });
-  mkdirSync(join(out, 'docs'), { recursive: true });
-  mkdirSync(join(out, 'assets'), { recursive: true });
-  const write = (path, content) => writeFileSync(join(out, path), content);
-  write('index.html', landingPage());
-  for (const doc of docs) {
-    write(`docs/${doc.slug}.html`, docPage(doc));
-    write(`docs/${doc.slug}.md`, doc.markdown);
+  const write = (path, content) => {
+    mkdirSync(dirname(join(out, path)), { recursive: true });
+    writeFileSync(join(out, path), content);
+  };
+  let pages = 0;
+  write('index.html', landingPage()); pages++;
+  write('docs/index.html', docsIndexPage()); pages++;
+  for (const d of docs) {
+    write(`${d.path}index.html`, docPage(d)); pages++;
+    write(`docs/${d.slug}.md`, d.markdown);
+    write(`docs/${d.slug}.html`, redirect(`./${d.slug}/`));
   }
+  if (guides.length) {
+    write('learn/index.html', learnIndexPage()); pages++;
+    for (const g of guides) {
+      write(`${g.path}index.html`, guidePage(g)); pages++;
+      write(`learn/${g.slug}.md`, g.markdown);
+    }
+  }
+  if (faq.items.length) { write('faq/index.html', faqPage()); pages++; }
   write('404.html', notFoundPage());
-  write('llms.txt', read('llms.txt'));
+  write('search.json', JSON.stringify(searchIndex));
+  write('llms.txt', llmsTxt());
   write('llms-full.txt', llmsFull());
   write('sitemap.xml', sitemap());
   write('robots.txt', `User-agent: *\nAllow: /\n\nSitemap: ${SITE}sitemap.xml\n`);
   write('.nojekyll', '');
   copyFileSync(join(root, 'site/favicon.svg'), join(out, 'favicon.svg'));
-  copyFileSync(join(root, 'site/assets/style.css'), join(out, 'assets/style.css'));
-  if (existsSync(join(root, 'site/assets/og.png'))) copyFileSync(join(root, 'site/assets/og.png'), join(out, 'assets/og.png'));
-  console.log(`site written to ${out}: ${2 + docs.length * 2} pages, llms.txt, llms-full.txt, sitemap.xml`);
+  mkdirSync(join(out, 'assets'), { recursive: true });
+  for (const file of readdirSync(join(root, 'site/assets'))) copyFileSync(join(root, 'site/assets', file), join(out, 'assets', file));
+  console.log(`site written to ${out}: ${pages} pages, ${searchIndex.length} search entries`);
 }
