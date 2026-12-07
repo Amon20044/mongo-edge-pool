@@ -600,3 +600,16 @@ pre { margin: 0; padding: 16px 18px; overflow-x: auto; font: 13px/1.7 var(--mono
   .cmp-row > span:not(.cmp-k):has(> .ic) { padding-left: 14px; }
   .cmp-row > span:not(.cmp-k):has(> .ic) > .ic { margin-left: 0; }
 }
+
+/* hero: learn it with your AI */
+.ask-ai { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px 14px; margin-top: 4px; }
+.ask-label { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: var(--fg-muted); }
+.ask-label > .ic { width: 16px; height: 16px; color: var(--violet); }
+.seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 12px; background: var(--shell); box-shadow: var(--shadow-hair); flex-wrap: wrap; justify-content: center; }
+.seg > a, .seg > button { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0; border-radius: 9px; background: transparent; color: var(--fg); font: 500 13.5px var(--font); text-decoration: none; cursor: pointer; white-space: nowrap; }
+.seg > a:hover, .seg > button:hover { background: var(--panel); box-shadow: var(--shadow-button); }
+.seg .ic { width: 15px; height: 15px; color: var(--fg-subtle); }
+.seg > button { background: var(--panel); box-shadow: var(--shadow-button); }
+.seg > button.copied .ic, .seg > button.copied { color: var(--green); }
+.seg > a:last-child { font-family: var(--mono); font-size: 12.5px; color: var(--fg-muted); }
+@media (max-width: 560px) { .seg > a:last-child { display: none; } }

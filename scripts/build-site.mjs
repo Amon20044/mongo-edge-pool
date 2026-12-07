@@ -502,7 +502,10 @@ const landing = {
 };
 
 function landingBody(base) {
-  return read('site/index.html')
+  const html = read('site/index.html');
+  const learn = (html.match(/<script type="text\/plain" id="ai-learn">([\s\S]*?)<\/script>/) || [])[1] || '';
+  return html
+    .replaceAll('{{LEARN_Q}}', encodeURIComponent(learn.trim()))
     .replace('<!--CHROME-->', '')
     .replace('<!--FOOTER-->', '')
     .replaceAll('{{BASE}}', base)
@@ -555,6 +558,11 @@ function llmsFull() {
   const parts = [read('llms.txt').split('\n## ')[0].trim(), '', '---', '', '# README', '', readme.trim()];
   for (const d of docs) parts.push('', '---', '', `<!-- ${SITE}${d.path} -->`, '', d.markdown.trim());
   for (const g of guides) parts.push('', '---', '', `<!-- ${SITE}${g.path} -->`, '', g.markdown.trim());
+  if (existsSync(join(root, 'content/faq.md'))) parts.push('', '---', '', `<!-- ${SITE}faq/ -->`, '', frontmatter(read('content/faq.md')).body.trim());
+  // The exact API, so an assistant writes code against real signatures.
+  for (const file of ['types/index.d.ts', 'types/admission.d.ts']) {
+    if (existsSync(join(root, file))) parts.push('', '---', '', `# API: ${file}`, '', '```ts', read(file).trim(), '```');
+  }
   return `${parts.join('\n')}\n`;
 }
 

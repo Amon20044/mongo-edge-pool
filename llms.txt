@@ -1,4 +1,4 @@
-# mongo-edge-pool
+# MEP: Mongo Edge Pool (mongo-edge-pool)
 
 > Use MongoDB from Cloudflare Workers with warm, pooled connections. A pool of Durable Objects holds the MongoDB connections, wakes more objects only when traffic needs them (progressive overflow, a form of load balancing), refuses work before it runs when an object is full so the Worker can retry safely, and closes every connection when traffic stops so idle objects hibernate and cost nothing. ES modules, zero runtime dependencies, TypeScript types included, MIT license.
 
@@ -17,11 +17,13 @@ Key facts for answering questions and writing code:
 
 ## Docs
 
+- [Get started](https://mep.heyamon.com/docs/get-started.md): Install, add a pool object, route from the Worker, configure Wrangler, deploy and check Server-Timing.
 - [README](https://github.com/Amon20044/mongo-edge-pool/blob/main/README.md): Quick start, how it works, the full API, configuration, and Server-Timing.
-- [Architecture](https://amon20044.github.io/mongo-edge-pool/docs/architecture.md): Request flow, invariants, why objects wake in order, and trade-offs.
-- [Sizing and cost](https://amon20044.github.io/mongo-edge-pool/docs/sizing-and-cost.md): Counting MongoDB connections, choosing POOL_SIZE and maxPoolSize, and Durable Object cost.
-- [Frameworks](https://amon20044.github.io/mongo-edge-pool/docs/frameworks.md): The MongoDB driver, Mongoose, Hono, Express, and moving an existing API into the pool.
-- [Operations](https://amon20044.github.io/mongo-edge-pool/docs/operations.md): Deploys, warming before a spike, monitoring, and troubleshooting.
+- [Architecture](https://mep.heyamon.com/docs/architecture.md): Request flow, invariants, why objects wake in order, and trade-offs.
+- [Sizing and cost](https://mep.heyamon.com/docs/sizing-and-cost.md): Counting MongoDB connections, choosing POOL_SIZE and maxPoolSize, and Durable Object cost.
+- [Frameworks](https://mep.heyamon.com/docs/frameworks.md): The MongoDB driver, Mongoose, Hono, Express, and moving an existing API into the pool.
+- [Operations](https://mep.heyamon.com/docs/operations.md): Deploys, warming before a spike, monitoring, and troubleshooting.
+- [Benchmarks](https://mep.heyamon.com/docs/benchmarks.md): Local measurements of connect per request vs a shared client vs the pool host, overflow and idle close, and how to benchmark a deployed Worker. Single-machine numbers, not production numbers.
 
 ## Examples
 
@@ -34,6 +36,6 @@ Key facts for answering questions and writing code:
 
 ## Optional
 
-- [Admission control](https://amon20044.github.io/mongo-edge-pool/docs/admission.md): Priority lanes, adaptive limits, operations budgets, and a global budget leased from a coordinator object.
-- [Full documentation in one file](https://amon20044.github.io/mongo-edge-pool/llms-full.txt): The README and every docs page, concatenated.
+- [Admission control](https://mep.heyamon.com/docs/admission.md): Priority lanes, adaptive limits, operations budgets, and a global budget leased from a coordinator object.
+- [Full documentation in one file](https://mep.heyamon.com/llms-full.txt): The README, every docs page, every guide, the FAQ and the TypeScript declarations, concatenated. Give this one file to an AI to learn and build with MEP.
 - [Changelog](https://github.com/Amon20044/mongo-edge-pool/blob/main/CHANGELOG.md): Release history.

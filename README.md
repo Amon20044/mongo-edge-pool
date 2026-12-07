@@ -12,7 +12,7 @@ Warm connections in Durable Objects, a pool that scales to zero, and backpressur
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)
 ![Types: included](https://img.shields.io/badge/types-included-blue.svg)
 
-[Documentation](https://amon20044.github.io/mongo-edge-pool/) · [Quick start](#quick-start) · [How it works](#how-it-works) · [API](#api) · [Configuration](#configuration) · [Example](examples/worker-mongodb)
+[Documentation](https://mep.heyamon.com/) · [Quick start](#quick-start) · [How it works](#how-it-works) · [API](#api) · [Configuration](#configuration) · [Example](examples/worker-mongodb)
 
 </div>
 
@@ -375,13 +375,13 @@ troubleshooting.
 
 | | |
 |---|---|
-| [Website](https://amon20044.github.io/mongo-edge-pool/) | An overview with a live model of the pool. |
+| [Website](https://mep.heyamon.com/) | An overview with a live model of the pool. |
 | [Architecture](docs/architecture.md) | Design decisions, invariants and trade-offs. |
 | [Sizing and cost](docs/sizing-and-cost.md) | Connections, objects, the Atlas tier, and what scale to zero saves. |
 | [Frameworks](docs/frameworks.md) | Mongoose, Hono, Express, an existing app. |
 | [Operations](docs/operations.md) | Deploys, warm-up, monitoring, troubleshooting. |
 | [Admission (advanced)](docs/admission.md) | Lanes, adaptive limits, budgets, leases. |
-| [`llms.txt`](llms.txt) | This project for AI assistants. The website also serves [`llms-full.txt`](https://amon20044.github.io/mongo-edge-pool/llms-full.txt). |
+| [`llms.txt`](llms.txt) | This project for AI assistants. The website also serves [`llms-full.txt`](https://mep.heyamon.com/llms-full.txt). |
 
 ## Contributing
 

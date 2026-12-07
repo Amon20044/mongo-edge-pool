@@ -10,6 +10,23 @@
       <a class="btn" href="https://github.com/Amon20044/mongo-edge-pool" data-star>{{ICON:star}}Star on GitHub<span class="count" data-stars hidden></span></a>
     </div>
     <div class="cmd"><span><span class="p">$</span>npm i mongo-edge-pool mongodb</span><button type="button" class="copy" data-copy-text="npm i mongo-edge-pool mongodb" aria-label="Copy the install command">{{ICON:copy}}</button></div>
+    <div class="ask-ai">
+      <span class="ask-label">{{ICON:sparkles}}Learn it with your AI <span class="tip" tabindex="0" role="note" data-tip="The prompt points your AI at llms-full.txt: every docs page, guide, FAQ answer and the TypeScript API in one Markdown file. It can answer questions, teach the ideas and write code from it.">{{ICON:info}}</span></span>
+      <div class="seg" role="group" aria-label="Give the docs to an AI">
+        <button type="button" data-copy-target="ai-learn">{{ICON:copy}}<span>Copy prompt</span></button>
+        <a href="https://chatgpt.com/?q={{LEARN_Q}}" target="_blank" rel="noopener">ChatGPT{{ICON:arrow-up-right}}</a>
+        <a href="https://claude.ai/new?q={{LEARN_Q}}" target="_blank" rel="noopener">Claude{{ICON:arrow-up-right}}</a>
+        <a href="{{BASE}}llms-full.txt">{{ICON:file-text}}llms-full.txt</a>
+      </div>
+      <script type="text/plain" id="ai-learn">I want to learn and build with MEP (mongo-edge-pool), a library for MongoDB connection pooling on Cloudflare Workers using Durable Objects.
+
+Read its complete documentation first, in Markdown: https://mep.heyamon.com/llms-full.txt
+It holds every docs page, guide and FAQ answer, plus the TypeScript API. The index is https://mep.heyamon.com/llms.txt, and every page also has a .md version, for example https://mep.heyamon.com/docs/get-started.md
+
+Treat those docs as the source of truth. Then help me: answer my questions, explain the ideas at my level, and write code for my project that follows the docs exactly, with the real function names and options. If something isn't in the docs, say so instead of guessing.
+
+Start with what MEP does in three sentences, then ask me what I'm building.</script>
+    </div>
   </section>
 
   <section class="wrap section" id="problem" aria-labelledby="problem-title">
