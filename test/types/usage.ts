@@ -68,3 +68,54 @@ declare abstract class DurableObjectBase {
 export const DbCoordinator = createLeaseCoordinator({ base: DurableObjectBase, budget: 40, ttlMs: 30000, maxBlock: 8 });
 declare const coordinator: LeaseCoordinatorStub;
 export const lease = new LeaseClient({ coordinator, executor: 'pool-0', want: 8, gate });
+
+// ── mongo-edge-pool/db: the dependency-injected client ──────────────────────────────────────────
+import { DurableObject } from 'cloudflare:workers';
+import { mongoEdge, defineMongoObject, MongoEdgeBusyError, type MongoClientLike, type MongoObject } from 'mongo-edge-pool/db';
+
+declare class AnyMongoClient implements MongoClientLike {
+  constructor(uri: string, options?: Record<string, unknown>);
+  connect(): Promise<this>;
+  close(): Promise<void>;
+  db(name: string): { collection(name: string): Record<string, unknown> };
+}
+
+// Durable Object side: everything injected, declared as a real class (custom RPC methods allowed).
+export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient: AnyMongoClient, batch: { windowMs: 2 } }) {
+  async ping(): Promise<string> {
+    return 'pong';
+  }
+}
+export type MongoPoolInstance = MongoObject;
+
+interface DbEnv {
+  MONGO_POOL: DurableObjectNamespace<MongoPool>; // typed binding: the class keeps the DurableObject brand
+  UNTYPED_POOL: DurableObjectNamespace; // an untyped binding works too
+  MONGODB_URI: string;
+}
+
+interface Item {
+  _id: string;
+  sku: string;
+  qty: number;
+}
+
+// Worker side: one line to create the db, then driver-shaped calls with typed results.
+export async function handler(env: DbEnv, ctx: ExecutionContext): Promise<Response> {
+  const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db('shop');
+  const items = db.collection<Item>('items');
+  const one: Item | null = await items.findOne({ sku: 'pen' });
+  const pong: string = await env.MONGO_POOL.get(env.MONGO_POOL.idFromName('x')).ping();
+  void pong;
+  void mongoEdge({ pool: env.UNTYPED_POOL }).db('shop');
+  const many: Item[] = await items.find({ qty: { $gt: 0 } }, { limit: 20, sort: { qty: -1 } });
+  const n: number = await items.countDocuments();
+  await items.updateOne({ _id: 'pen' }, { $inc: { qty: -1 } });
+  const results: unknown[] = await db.batch([db.call('orders', 'insertOne', { sku: 'pen' }), db.call('items', 'updateOne', { _id: 'pen' }, { $inc: { qty: -1 } })], { transaction: true });
+  try {
+    return Response.json({ one, many, n, results });
+  } catch (error) {
+    if (error instanceof MongoEdgeBusyError) return new Response('busy', { status: 503, headers: { 'retry-after': String(Math.ceil(error.retryAfterMs / 1000)) } });
+    throw error;
+  }
+}

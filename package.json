@@ -14,6 +14,10 @@
       "types": "./dist/admission/index.d.ts",
       "default": "./dist/admission/index.js"
     },
+    "./db": {
+      "types": "./dist/db/index.d.ts",
+      "default": "./dist/db/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -89,5 +93,13 @@
   "license": "MIT",
   "engines": {
     "node": ">=20"
+  },
+  "peerDependencies": {
+    "bson": ">=6.0.0"
+  },
+  "peerDependenciesMeta": {
+    "bson": {
+      "optional": true
+    }
   }
 }

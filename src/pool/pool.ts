@@ -10,13 +10,13 @@ import { createOverflowRouter, routeWithOverflow, stripPoolHeaders, type FetchTa
  * `@cloudflare/workers-types` or from `wrangler types` fits it, and so does a test double. The stub
  * type flows through, so RPC methods on `pool.object('admin')` keep their types.
  */
-export interface NamespaceLike<Stub extends FetchTarget = FetchTarget> {
+export interface NamespaceLike<Stub = FetchTarget> {
   idFromName(name: string): unknown;
   get(id: never, options?: { locationHint?: string }): Stub;
 }
 
 /** The stub type a namespace returns. */
-export type StubOf<N extends NamespaceLike> = ReturnType<N['get']>;
+export type StubOf<N extends NamespaceLike<unknown>> = ReturnType<N['get']>;
 
 export interface CreatePoolOptions {
   /** Most objects that may wake (the pool ceiling). Default 4. */
@@ -71,7 +71,7 @@ const routers = new WeakMap<object, OverflowRouter>(); // namespace binding → 
  * };
  * ```
  */
-export function createPool<N extends NamespaceLike>(namespace: N, { size = 4, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool' }: CreatePoolOptions = {}): Pool<StubOf<N>> {
+export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, { size = 4, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool' }: CreatePoolOptions = {}): Pool<StubOf<N> & FetchTarget> {
   if (!namespace || typeof namespace.idFromName !== 'function') throw new TypeError('createPool needs a Durable Object namespace binding');
   let router = routers.get(namespace);
   if (!router || router.size !== size) {
@@ -80,8 +80,8 @@ export function createPool<N extends NamespaceLike>(namespace: N, { size = 4, ma
   }
   const routing = router;
   const options = location ? { locationHint: location } : undefined;
-  const byName = (name: string): StubOf<N> => namespace.get(namespace.idFromName(name) as never, options) as StubOf<N>;
-  const stub = (index: number): StubOf<N> => byName(`${prefix}-${index}`);
+  const byName = (name: string): StubOf<N> & FetchTarget => namespace.get(namespace.idFromName(name) as never, options) as StubOf<N> & FetchTarget;
+  const stub = (index: number): StubOf<N> & FetchTarget => byName(`${prefix}-${index}`);
 
   return {
     size,

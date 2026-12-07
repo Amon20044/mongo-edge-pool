@@ -1,0 +1,307 @@
+// The edge client and the pool object end to end, in process: a fake namespace creates one pool
+// object per name (each in its own simulated isolate), every request and reply crosses a
+// structuredClone (as Workers RPC does), and an in-memory MongoClient counts what reached it.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ObjectId, EJSON } from 'bson';
+import { mongoEdge, defineMongoObject, MongoEdgeError, MongoEdgeBusyError, MongoEdgeTimeoutError, PROTOCOL_VERSION } from '../dist/db/index.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const same = (a, b) => EJSON.stringify(a) === EJSON.stringify(b);
+/** A deep copy that keeps BSON types (structuredClone would turn an ObjectId into a plain object). */
+const copy = (x) => EJSON.parse(EJSON.stringify(x, { relaxed: true }), { relaxed: true });
+
+/** An in-memory cluster: db → collection → documents. */
+function cluster() {
+  const data = new Map();
+  const stats = { findOne: 0, find: 0, insertOne: 0, insertMany: 0, updateOne: 0, sessions: 0, clients: 0 };
+  const coll = (db, name) => {
+    const key = `${db}.${name}`;
+    if (!data.has(key)) data.set(key, []);
+    return data.get(key);
+  };
+  return { data, stats, coll };
+}
+
+function matches(doc, filter = {}) {
+  return Object.entries(filter).every(([k, v]) => {
+    if (v && typeof v === 'object' && '$in' in v) return v.$in.some((x) => same(doc[k], x));
+    return same(doc[k], v);
+  });
+}
+
+/** A MongoClient class over a cluster; `delayMs` slows every call, `slowOnly` limits it to one collection. */
+function fakeMongoClient(c, { delayMs: baseDelay = 0, slowOnly = null } = {}) {
+  return class FakeMongoClient {
+    constructor(uri, options) {
+      this.uri = uri;
+      this.options = options;
+      c.stats.clients += 1;
+    }
+    async connect() {}
+    async close() {}
+    startSession() {
+      c.stats.sessions += 1;
+      return { withTransaction: async (fn) => fn(), endSession: async () => {} };
+    }
+    db(dbName) {
+      return {
+        collection: (name) => {
+          const docs = c.coll(dbName, name);
+          const delayMs = slowOnly && slowOnly !== name ? 0 : baseDelay;
+          return {
+            async findOne(filter, options) {
+              c.stats.findOne += 1;
+              await sleep(delayMs);
+              const d = docs.find((x) => matches(x, filter));
+              return d ? copy(d) : null;
+            },
+            find(filter, options = {}) {
+              c.stats.find += 1;
+              const all = docs.filter((x) => matches(x, filter)).slice(0, options.limit ?? Infinity);
+              return {
+                async *[Symbol.asyncIterator]() {
+                  await sleep(delayMs);
+                  for (const d of all) yield copy(d);
+                },
+                async toArray() {
+                  await sleep(delayMs);
+                  return all.map((d) => copy(d));
+                },
+                async close() {},
+              };
+            },
+            async insertOne(doc) {
+              c.stats.insertOne += 1;
+              await sleep(delayMs);
+              doc._id ??= new ObjectId();
+              if (docs.some((d) => same(d._id, doc._id))) throw Object.assign(new Error('E11000 duplicate key'), { name: 'MongoServerError', code: 11000, keyValue: { _id: doc._id } });
+              docs.push(copy(doc));
+              return { acknowledged: true, insertedId: doc._id };
+            },
+            async insertMany(list) {
+              c.stats.insertMany += 1;
+              await sleep(delayMs);
+              const writeErrors = [];
+              list.forEach((doc, index) => {
+                doc._id ??= new ObjectId();
+                if (docs.some((d) => same(d._id, doc._id))) writeErrors.push({ index, code: 11000, errmsg: 'E11000 duplicate key' });
+                else docs.push(copy(doc));
+              });
+              if (writeErrors.length) throw Object.assign(new Error('bulk write'), { name: 'MongoBulkWriteError', writeErrors });
+              return { acknowledged: true, insertedCount: list.length, insertedIds: Object.fromEntries(list.map((d, i) => [i, d._id])) };
+            },
+            async updateOne(filter, update) {
+              c.stats.updateOne += 1;
+              await sleep(delayMs);
+              const d = docs.find((x) => matches(x, filter));
+              if (d) Object.assign(d, update.$set ?? {});
+              return { acknowledged: true, matchedCount: d ? 1 : 0, modifiedCount: d ? 1 : 0, upsertedCount: 0, upsertedId: null };
+            },
+            async countDocuments(filter) {
+              await sleep(delayMs);
+              return docs.filter((x) => matches(x, filter)).length;
+            },
+          };
+        },
+      };
+    }
+  };
+}
+
+/**
+ * A Durable Object namespace whose objects are pool objects, each defined separately (its own
+ * isolate), reached through structuredClone like Workers RPC. `perObject(name)` customizes one.
+ */
+function rpcNamespace({ c, env = { MONGODB_URI: 'mongodb://env-cluster' }, objectOptions = {}, perObject = () => ({}) }) {
+  const instances = new Map();
+  const log = { gets: [], warms: [] };
+  return {
+    log,
+    instances,
+    idFromName: (name) => name,
+    get(id) {
+      log.gets.push(id);
+      if (!instances.has(id)) {
+        const extra = perObject(id);
+        const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c, extra), ...objectOptions });
+        instances.set(id, new Pool({}, env));
+      }
+      const obj = instances.get(id);
+      return {
+        execute: async (req) => structuredClone(await obj.execute(structuredClone(req))),
+        warm: async (uri) => {
+          log.warms.push(id);
+          return obj.warm(uri);
+        },
+      };
+    },
+  };
+}
+
+test('CRUD round trip: ObjectId and Date survive the trip both ways', async () => {
+  const c = cluster();
+  const pool = rpcNamespace({ c });
+  const db = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop');
+  const items = db.collection('items');
+  const at = new Date('2026-01-02T03:04:05Z');
+  const { insertedId } = await items.insertOne({ name: 'pen', at, price: 2.5 });
+  assert.ok(insertedId instanceof ObjectId, 'insertedId arrives as an ObjectId');
+  const found = await items.findOne({ _id: insertedId });
+  assert.ok(found._id instanceof ObjectId && found._id.equals(insertedId));
+  assert.ok(found.at instanceof Date && found.at.getTime() === at.getTime());
+  assert.equal(found.price, 2.5);
+  const upd = await items.updateOne({ _id: insertedId }, { $set: { price: 3 } });
+  assert.equal(upd.modifiedCount, 1);
+  assert.equal((await items.findOne({ name: 'pen' })).price, 3);
+  assert.equal(await items.countDocuments({}), 1);
+  assert.deepEqual(await items.find({ name: 'nothing' }), []);
+  assert.equal(await items.findOne({ name: 'nothing' }), null);
+});
+
+test('find resolves to an array, honours limit, and refuses more than maxDocuments', async () => {
+  const c = cluster();
+  for (let i = 0; i < 30; i += 1) c.coll('shop', 'items').push({ _id: i, n: i });
+  const pool = rpcNamespace({ c, objectOptions: { maxDocuments: 20 } });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  assert.equal((await items.find({}, { limit: 5 })).length, 5);
+  assert.equal((await items.find({}, { limit: 20 })).length, 20);
+  await assert.rejects(items.find({}), (e) => e instanceof MongoEdgeError && e.name === 'MongoEdgeResultTooLarge');
+});
+
+test('consolidation: 50 identical concurrent reads reach the database once', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1, sku: 'A' });
+  const pool = rpcNamespace({ c, perObject: () => ({ delayMs: 10 }) });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  const results = await Promise.all(Array.from({ length: 50 }, () => items.findOne({ sku: 'A' })));
+  assert.ok(results.every((r) => r.sku === 'A'));
+  assert.equal(c.stats.findOne, 1);
+});
+
+test('micro-batching: concurrent findOne({ _id }) calls become one $in query; each caller gets its own document', async () => {
+  const c = cluster();
+  for (let i = 0; i < 40; i += 1) c.coll('shop', 'items').push({ _id: i, n: i * 10 });
+  const pool = rpcNamespace({ c, objectOptions: { batch: { windowMs: 5 } } });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  const ids = [3, 7, 7, 11, 99, 0, 39]; // a duplicate and a missing id
+  const docs = await Promise.all(ids.map((_id) => items.findOne({ _id })));
+  assert.deepEqual(docs.map((d) => d?.n ?? null), [30, 70, 70, 110, null, 0, 390]);
+  assert.equal(c.stats.find, 1, 'one $in query');
+  assert.equal(c.stats.findOne, 0);
+});
+
+test('insert coalescing: one insertMany for many insertOne calls; a duplicate fails only its own caller', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 'taken' });
+  const pool = rpcNamespace({ c, objectOptions: { batch: { windowMs: 5, inserts: true } } });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  const settled = await Promise.allSettled([items.insertOne({ _id: 'a' }), items.insertOne({ _id: 'taken' }), items.insertOne({ v: 1 })]);
+  assert.equal(c.stats.insertMany, 1);
+  assert.equal(settled[0].status, 'fulfilled');
+  assert.equal(settled[0].value.insertedId, 'a');
+  assert.equal(settled[1].status, 'rejected');
+  assert.equal(settled[1].reason.code, 11000);
+  assert.ok(settled[2].value.insertedId instanceof ObjectId);
+});
+
+test('overflow: a full pool-0 refuses before running, and the query runs on pool-1', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
+  const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 30 }) });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 3 }).db('shop').collection('items');
+  const [a, b] = await Promise.all([items.updateOne({ _id: 1 }, { $set: { a: 1 } }), items.updateOne({ _id: 1 }, { $set: { b: 1 } })]);
+  assert.equal(a.matchedCount + b.matchedCount, 2);
+  const names = [...pool.instances.keys()];
+  assert.ok(names.some((n) => n.endsWith('-0')) && names.some((n) => n.endsWith('-1')), `objects used: ${names}`);
+  assert.equal(c.stats.updateOne, 2, 'each write ran exactly once');
+});
+
+test('every object busy and the retry budget spent: MongoEdgeBusyError, and nothing ran twice', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
+  const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 40 }) });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, retryBudget: { ratio: 0, minPerSecond: 0, maxTokens: 1 } }).db('shop').collection('items');
+  const settled = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
+  const busy = settled.filter((s) => s.status === 'rejected');
+  assert.ok(busy.length >= 3, `${busy.length} refused`);
+  assert.ok(busy.every((s) => s.reason instanceof MongoEdgeBusyError && s.reason.retryAfterMs >= 0));
+  assert.equal(c.stats.updateOne, settled.length - busy.length, 'refused writes never ran');
+});
+
+test('deadline: a slow answer becomes MongoEdgeTimeoutError after timeoutMs', async () => {
+  const c = cluster();
+  const pool = rpcNamespace({ c, perObject: () => ({ delayMs: 300 }) });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, timeoutMs: 50 }).db('shop').collection('items');
+  const t0 = Date.now();
+  await assert.rejects(items.findOne({ x: 1 }), MongoEdgeTimeoutError);
+  assert.ok(Date.now() - t0 < 250);
+});
+
+test('hedged reads: when pool-0 is slow, a hedge to pool-1 answers first', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1, v: 'x' });
+  const pool = rpcNamespace({ c, perObject: (name) => ({ delayMs: name.endsWith('-0') ? 400 : 1, slowOnly: 'items' }) });
+  const edge = mongoEdge({ pool, uri: 'mongodb://h', size: 2, hedge: { warmupSamples: 3, minMs: 1, quantile: 0.5, ratio: 1 } });
+  const items = edge.db('shop').collection('items');
+  // Warm the latency estimate with fast reads (only the 'items' collection is slow on pool-0).
+  for (let i = 0; i < 5; i += 1) await edge.db('shop').collection('fast').countDocuments({ i });
+  const t0 = Date.now();
+  const doc = await items.findOne({ v: 'x' });
+  assert.equal(doc.v, 'x');
+  assert.ok(Date.now() - t0 < 350, `took ${Date.now() - t0} ms: the hedge should win`);
+});
+
+test('batch: several calls in one round trip, in one transaction', async () => {
+  const c = cluster();
+  c.coll('shop', 'stock').push({ _id: 'pen', qty: 5 });
+  const pool = rpcNamespace({ c });
+  const db = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop');
+  const results = await db.batch([db.call('orders', 'insertOne', { _id: 'o1', sku: 'pen' }), db.call('stock', 'updateOne', { _id: 'pen' }, { $set: { qty: 4 } })], { transaction: true });
+  assert.equal(results.length, 2);
+  assert.equal(results[0].insertedId, 'o1');
+  assert.equal(results[1].modifiedCount, 1);
+  assert.equal(c.stats.sessions, 1, 'ran in a session');
+});
+
+test('the object rejects bad requests before they reach the driver', async () => {
+  const c = cluster();
+  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
+  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x' });
+  const wrongVersion = await obj.execute({ v: 999, db: 'shop', calls: [] });
+  assert.equal(wrongVersion.ok, false);
+  assert.equal(wrongVersion.error.name, 'MongoEdgeProtocolError');
+  const unknownOp = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'items', op: 'drop', args: '[]' }] });
+  assert.equal(unknownOp.error.name, 'MongoEdgeInvalidRequest');
+  const noCalls = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [] });
+  assert.equal(noCalls.error.name, 'MongoEdgeInvalidRequest');
+  const expired = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }], budgetMs: 0 });
+  assert.equal(expired.busy, true, 'past its deadline: not started');
+  assert.equal(c.stats.clients, 0, 'invalid requests never opened a connection');
+  const noUri = await new Pool({}, {}).execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }] });
+  assert.equal(noUri.error.name, 'MongoEdgeConfigError');
+});
+
+test('different connection strings use different objects; without one, objects read MONGODB_URI', async () => {
+  const c = cluster();
+  const pool = rpcNamespace({ c });
+  await mongoEdge({ pool, uri: 'mongodb://one', hedge: false }).db('d').collection('c').countDocuments();
+  await mongoEdge({ pool, uri: 'mongodb://two', hedge: false }).db('d').collection('c').countDocuments();
+  await mongoEdge({ pool, hedge: false }).db('d').collection('c').countDocuments();
+  const names = [...new Set(pool.log.gets)];
+  assert.equal(names.length, 3, names.join(', '));
+  assert.ok(names.some((n) => n.startsWith('mongo-env-')));
+});
+
+test('warm-ahead: a busy pool-0 wakes pool-1 before it is needed', async () => {
+  const c = cluster();
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '4' };
+  const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 30 }) });
+  const waits = [];
+  const items = mongoEdge({ pool, uri: 'mongodb://w', hedge: false, size: 3, waitUntil: (p) => waits.push(p) }).db('d').collection('c');
+  await Promise.all(Array.from({ length: 4 }, (_, i) => items.countDocuments({ i })));
+  await Promise.all(waits);
+  assert.ok(pool.log.warms.some((n) => n.endsWith('-1')), `warmed: ${pool.log.warms}`);
+});
