@@ -144,6 +144,47 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
       <p>8 connections per object, 64 requests at once, a 60-second idle close and a pool of 4 are the values MEP ships with. They work well for most APIs out of the box, and every one can be changed with a Worker variable or an option. <a href="{{BASE}}docs/configuration/">See every setting</a>.</p></div></div>
   </section>
 
+  <section class="wrap section" id="layers" aria-labelledby="layers-title">
+    <div class="section-head">
+      <h2 id="layers-title">Two layers, no central service.</h2>
+      <p class="lead">MEP runs inside your own Worker and Durable Objects. Each layer does one job, and neither waits on the other to decide.</p>
+    </div>
+    <div class="layers">
+      <article class="panel layer">
+        <div class="layer-head"><span class="adv-ic">{{ICON:zap}}</span><div><span class="ap-tag">Layer 1 · your Worker</span><h3>Routes each request</h3></div></div>
+<pre class="layer-code"><span class="tk">export default</span> {
+  <span class="tf">fetch</span>: (req, env) =&gt;
+    <span class="tf">createPool</span>(env.POOL, <span class="tf">readPoolConfig</span>(env)).<span class="tf">fetch</span>(req),
+};</pre>
+        <ul class="facts">
+          <li class="good">{{ICON:check}}<span>Sends to <code>pool-0</code> first, the next object only while it's busy</span></li>
+          <li class="good">{{ICON:check}}<span>Retries a refused request once, body intact</span></li>
+          <li class="good">{{ICON:check}}<span>Learns "busy" from responses: no shared state, no extra calls</span></li>
+        </ul>
+        <span class="layer-cost">O(pool size) per request · never touches MongoDB</span>
+      </article>
+      <article class="panel layer">
+        <div class="layer-head"><span class="adv-ic">{{ICON:boxes}}</span><div><span class="ap-tag">Layer 2 · your Durable Object</span><h3>Holds the connection</h3></div></div>
+<pre class="layer-code"><span class="tk">export class</span> <span class="tn">PoolObject</span> <span class="tk">extends</span> <span class="tn">DurableObject</span> {
+  <span class="tf">fetch</span>(req) {
+    <span class="tk">return</span> <span class="tf">hostFor</span>(<span class="tk">this</span>.env).<span class="tf">serve</span>(req, handle);
+  }
+}</pre>
+        <ul class="facts">
+          <li class="good">{{ICON:check}}<span>Owns one warm <code>MongoClient</code>, shared by every request</span></li>
+          <li class="good">{{ICON:check}}<span>Counts its own work and refuses past the limit, before your code runs</span></li>
+          <li class="good">{{ICON:check}}<span>Closes the connection after a quiet minute, then sleeps</span></li>
+        </ul>
+        <span class="layer-cost">O(1) per request · the only layer that talks to MongoDB</span>
+      </article>
+    </div>
+    <div class="panel layer-opt">
+      <span class="adv-ic">{{ICON:network}}</span>
+      <div><h3>Optional layer 3: one global budget</h3><p>A coordinator Durable Object hands each pool object a renewable lease, so the total across all of them stays under your cluster's limit. Objects talk to it about once per lease, never once per query.</p></div>
+      <a class="btn" href="{{BASE}}docs/architecture/#coordination-layers">{{ICON:book-open}}How the layers work</a>
+    </div>
+  </section>
+
   <section class="wrap section" id="simulator" aria-labelledby="scene-title">
     <div class="shell scene-card">
       <div class="scene-top">

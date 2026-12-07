@@ -767,3 +767,20 @@ main > .section#problem { border-top: 0; margin-top: 0; padding-top: 48px; }
 
 /* never scroll sideways */
 html, body { overflow-x: clip; }
+
+/* coordination layers */
+.layers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.layer { padding: 20px; display: grid; gap: 14px; align-content: start; }
+.layer-head { display: flex; gap: 12px; align-items: center; }
+.layer-head h3 { font-size: 19px; margin-top: 2px; }
+.layer-code { margin: 0; border-radius: 12px; background: var(--code-bg); box-shadow: 0 0 0 1px var(--code-border); font-size: 12.5px; line-height: 1.65; padding: 14px 16px; overflow-x: auto; }
+.layer-cost { font: 500 12px var(--mono); color: var(--fg-subtle); padding-top: 12px; border-top: 1px solid var(--border); }
+.layer-opt { margin-top: 12px; padding: 18px 20px; display: flex; align-items: center; gap: 16px; }
+.layer-opt > div { flex: 1; min-width: 0; }
+.layer-opt h3 { font-size: 16.5px; margin-bottom: 2px; }
+.layer-opt p { font-size: 14.5px; color: var(--fg-muted); }
+@media (max-width: 900px) {
+  .layers { grid-template-columns: minmax(0, 1fr); }
+  .layer-opt { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 12px 14px; }
+  .layer-opt > .btn { grid-column: 1 / -1; width: 100%; }
+}

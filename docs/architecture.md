@@ -3,6 +3,35 @@
 This page explains how mongo-edge-pool is built, the rules it never breaks, and the trade-offs it
 makes. Read it before you change the pool, or when you need to reason about its behavior under load.
 
+## Coordination layers
+
+MEP coordinates work in two layers, both in your own Cloudflare account. Neither calls a central
+service on the request path.
+
+```txt
+Your Worker (stateless, many isolates)          Your Durable Objects (one per pool slot)
+──────────────────────────────────────          ───────────────────────────────────────────
+createPool(env.POOL, config).fetch(request)  ─►  createPoolHost({ open, close }).serve(request, handler)
+  · orders the objects: pool-0 first             · owns the MongoClient: the warm connection
+  · skips objects with a fresh busy hint         · counts work, refuses at maxInFlight (503)
+  · retries a refused request once               · runs your handler with the open client
+  · removes MEP's internal headers               · closes the client after idleMs, then sleeps
+                                                         │
+Optional third layer:                                    ▼
+coordinator Durable Object ◄── lease, ~once per TTL ── each pool object ──► MongoDB
+  (a global budget across every object)
+```
+
+| Layer | Runs in | Knows | Decides | Cost per request |
+|---|---|---|---|---|
+| Routing | Your Worker, one router per isolate | Busy hints it learned from responses, for about 2 seconds | Which object to try first, and whether to retry | O(size) to order the objects, plus at most `maxAttempts` calls |
+| Admission and connection | Your Durable Object, one host per isolate | Exactly how much work it is running | Whether a request runs or is refused, and when to close the connection | O(1) |
+| Global budget (optional) | A coordinator Durable Object | Every object's lease | How many operations each object may run | None: an object renews its lease about once per TTL |
+
+The Worker layer can be wrong for a moment, because its hints are a few seconds old. The Durable
+Object layer is always right, because it counts its own work. That is why a stale hint costs at most
+one refused attempt, never an overloaded object.
+
 ## Components
 
 | Component | Runs in | Responsibility |

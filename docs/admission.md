@@ -99,10 +99,12 @@ Each pool object limits itself. To cap the total across every object, for exampl
 cluster's connection limit, lease capacity from one coordinator object.
 
 ```js
+import { DurableObject } from 'cloudflare:workers';
 import { createLeaseCoordinator, LeaseClient, Gate } from 'mongo-edge-pool/admission';
 
-// A Durable Object class. Bind it in your Wrangler configuration.
-export const DbCoordinator = createLeaseCoordinator({ budget: 40, ttlMs: 30000, maxBlock: 8 });
+// A Durable Object class. Bind it in your Wrangler configuration. Pass `base: DurableObject`:
+// Cloudflare only allows the RPC calls LeaseClient makes on classes that extend it.
+export const DbCoordinator = createLeaseCoordinator({ base: DurableObject, budget: 40, ttlMs: 30000, maxBlock: 8 });
 
 // Inside a pool object:
 const gate = new Gate({ limit: { initial: 8, max: 8 } });
@@ -119,6 +121,15 @@ The coordinator never grants more than `budget` in total. It stores its leases, 
 honoring them until they expire. A lease that is not renewed within `ttlMs` is reclaimed. A stale
 object cannot renew a lease that was granted again to someone else, because each grant has an
 epoch. Set the `DB_GLOBAL_BUDGET` variable to change the budget without a deploy.
+
+A pool object talks to the coordinator about once per lease, not once per operation: `ensure()` is
+free while the lease has more than `renewBeforeMs` left. When a lease is granted, the gate's limit
+and its adaptive ceiling both drop to it, so no later adaptive step can take the object above its
+share.
+
+> [!NOTE]
+> Reserves never take the last slot. If a lease is smaller than the admin lane's reserve, the other
+> lanes still get one slot, so a small grant slows them down instead of stopping them.
 
 ## Executor router
 
