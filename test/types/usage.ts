@@ -21,10 +21,9 @@ interface FakeClient {
 }
 declare function connect(uri: string, options: ReturnType<typeof edgeClientOptions>): Promise<FakeClient>;
 
-// The Durable Object side.
-let host: PoolHost<FakeClient> | undefined;
+// The Durable Object side: one host per Durable Object instance (call this from a class field).
 export function hostFor(env: Env): PoolHost<FakeClient> {
-  host ??= createPoolHost<FakeClient>({
+  const host = createPoolHost<FakeClient>({
     open: () => connect(env.MONGODB_URI, edgeClientOptions({ appName: 'shop', maxPoolSize: 4 })),
     close: (client) => client.close(),
     ...readPoolConfig(env),

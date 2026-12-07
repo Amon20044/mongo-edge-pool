@@ -51,6 +51,19 @@ jobs:
         run: npm run lint:package
       - run: npm pack --dry-run
 
+  workers:
+    name: End to end in workerd (wrangler dev + real MongoDB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run mongo-edge-pool/db inside Cloudflare's runtime
+        run: npm run test:workers
+
   example:
     name: Example Worker builds
     runs-on: ubuntu-latest

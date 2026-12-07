@@ -260,13 +260,14 @@ Returns `{ fetch(request), object(name), stub(index), strip(response), warm(url?
 
 ### `createPoolHost(options)`: Durable Object side
 
-Create **one per isolate** (module scope). Several objects can share an isolate, and they then share
-one client. An idle close never cuts another object's work.
+Create **one per Durable Object instance**, as a field of your class (`host = createPoolHost({...})`),
+never at module scope: Cloudflare ties sockets to the object that opened them, and another object in
+the same isolate may not use them.
 
 | Option | Default | |
 |---|---|---|
 | `open` | required | `() => Promise<client>`, for example `new MongoClient(...)` plus `connect()`. |
-| `close` | required | `(client) => Promise<void>`, for example `client.close()` or `mongoose.disconnect()`. |
+| `close` | required | `(client) => Promise<void>`, for example `client.close()` or `conn.close()` for a Mongoose `createConnection()`. |
 | `idleMs` | `60000` | Quiet time before closing so the object can hibernate. |
 | `maxInFlight` | `64` | Requests run at once. The next one is refused with `503` before it runs. |
 | `busyBody` | generic | `({ active, limit, request }) => body`: the refusal in your API's error format. |

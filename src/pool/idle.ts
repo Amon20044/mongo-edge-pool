@@ -16,8 +16,7 @@
 // The delay gets up to +jitterRatio random jitter so objects woken together close apart. Every
 // operation is O(1) time and the tracker is O(1) memory.
 //
-// Keep one tracker per isolate, next to the connection it closes: several objects can share an
-// isolate, and a close must never cut another object's work.
+// Keep one tracker per Durable Object instance, next to the connection it closes.
 
 export interface IdleShutdownOptions {
   /** Quiet time before closing. */

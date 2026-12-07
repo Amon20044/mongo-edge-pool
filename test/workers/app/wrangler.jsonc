@@ -1,0 +1,16 @@
+{
+  // End-to-end test Worker: runs mongo-edge-pool/db in workerd (wrangler dev) against a real MongoDB.
+  // Started by scripts/test-workers.mjs; not deployed.
+  "name": "mep-workers-e2e",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "MONGO_POOL", "class_name": "MongoPool" },
+      { "name": "MONGO_POOL_NOBSON", "class_name": "MongoPoolNoBson" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoPoolNoBson"] }],
+  "vars": { "POOL_SIZE": "3", "POOL_IDLE_MS": "60000", "POOL_MAX_INFLIGHT": "64" }
+}

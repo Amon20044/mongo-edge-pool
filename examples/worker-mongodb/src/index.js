@@ -13,13 +13,13 @@ import { createPool, createPoolHost, readPoolConfig, edgeClientOptions } from 'm
 
 // ── Durable Object side ──────────────────────────────────────────────────────────────────────────
 
-// Module scope: one host per isolate, shared by every object in it, like the client it holds.
-let host = null;
-function hostFor(env) {
-  if (host) return host;
+// One host per Durable Object instance (a field of the class), never at module scope: Cloudflare
+// ties sockets to the Durable Object that opened them, and another object in the same isolate may
+// not use them.
+function createHost(env) {
   const config = readPoolConfig(env);
   if (config.warnings.length) console.warn(JSON.stringify({ msg: 'pool config', warnings: config.warnings }));
-  host = createPoolHost({
+  return createPoolHost({
     open: async () => {
       const client = new MongoClient(env.MONGODB_URI, edgeClientOptions({ appName: 'edge-pool-example', maxPoolSize: 4 }));
       await client.connect();
@@ -30,13 +30,12 @@ function hostFor(env) {
     maxInFlight: config.maxInFlight,
     onEvent: (event) => console.log(JSON.stringify({ msg: `pool ${event.type}`, error: event.error?.message })),
   });
-  return host;
 }
 
 const json = (body, status = 200) => Response.json(body, { status });
 
-/** The app: any router works here (Hono, itty-router, …); it receives the shared MongoClient. */
-async function handle(request, client, env) {
+/** The app: any router works here (Hono, itty-router, …); it receives this object's MongoClient. */
+async function handle(request, client, env, host) {
   const url = new URL(request.url);
   const items = client.db(env.MONGODB_DB || 'edge_pool_example').collection('items');
 
@@ -56,18 +55,20 @@ async function handle(request, client, env) {
   }
 
   if (url.pathname === '/admin/stats') {
-    return json({ items: await items.estimatedDocumentCount(), host: hostFor(env).stats() });
+    return json({ items: await items.estimatedDocumentCount(), host: host.stats() });
   }
 
   return json({ error: 'not found' }, 404);
 }
 
 export class PoolObject extends DurableObject {
+  host = createHost(this.env);
+
   fetch(request) {
     // Pool objects refuse at their limit so the Worker overflows to the next one; the admin object
     // is outside the pool and queues instead.
     const isAdmin = this.ctx.id.equals(this.env.POOL.idFromName('admin'));
-    return hostFor(this.env).serve(request, (client) => handle(request, client, this.env), { admit: !isAdmin });
+    return this.host.serve(request, (client) => handle(request, client, this.env, this.host), { admit: !isAdmin });
   }
 }
 

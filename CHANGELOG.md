@@ -8,6 +8,12 @@ All notable changes to this project are listed here. The format follows
 
 ## 1.1.0 - 2026-12-07
 
+> **Upgrading from 1.0.0:** create the pool host per Durable Object instance (a class field), not at
+> module scope. Cloudflare ties sockets to the Durable Object that opened them; when two objects
+> shared an isolate, the second one failed with "Cannot perform I/O on behalf of a different Durable
+> Object", and writes could be lost. The 1.0.0 docs and example taught the module-scope pattern. The
+> new `mongo-edge-pool/db` client does the right thing for you.
+
 ### Added
 
 - `mongo-edge-pool/db`: a dependency-injected, driver-shaped client. `defineMongoObject({ base:
@@ -47,6 +53,10 @@ All notable changes to this project are listed here. The format follows
 
 ### Fixed
 
+- Durable Object side: one client per object instance, never per isolate (see the upgrade note).
+  The docs, the example Worker, Mongoose (now `createConnection()`) and Express (now
+  `AsyncLocalStorage`) examples follow it, and a new end-to-end test (`npm run test:workers`) runs
+  the client inside workerd against a real MongoDB in CI.
 - `PriorityAdmission`: a limit at or below the reserves of more important lanes (for example a limit
   of 2 with the default admin reserve of 2) left the other lanes no usable slot, so their requests
   waited out `maxWaitMs` on an idle gate. Reserves now never take the last slot.

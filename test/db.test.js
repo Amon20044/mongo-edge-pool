@@ -305,3 +305,19 @@ test('warm-ahead: a busy pool-0 wakes pool-1 before it is needed', async () => {
   await Promise.all(waits);
   assert.ok(pool.log.warms.some((n) => n.endsWith('-1')), `warmed: ${pool.log.warms}`);
 });
+
+// Regression: Cloudflare ties sockets to the Durable Object that opened them, so two objects in one
+// isolate (two instances of the same class here) must never share a client. Sharing one per isolate
+// failed in workerd with "Cannot perform I/O on behalf of a different Durable Object" and lost writes.
+test('two pool object instances never share a client, even in one isolate', async () => {
+  const c = cluster();
+  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
+  const env = { MONGODB_URI: 'mongodb://same-cluster' };
+  const a = new Pool({}, env);
+  const b = new Pool({}, env);
+  const req = { v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] };
+  assert.equal((await a.execute(req)).ok, true);
+  assert.equal((await b.execute(req)).ok, true);
+  assert.equal(c.stats.clients, 2, 'one client per object instance');
+  assert.equal((await a.stats()).clusters.length, 1);
+});

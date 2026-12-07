@@ -25,7 +25,7 @@ coordinator Durable Object ◄── lease, ~once per TTL ── each pool objec
 | Layer | Runs in | Knows | Decides | Cost per request |
 |---|---|---|---|---|
 | Routing | Your Worker, one router per isolate | Busy hints it learned from responses, for about 2 seconds | Which object to try first, and whether to retry | O(size) to order the objects, plus at most `maxAttempts` calls |
-| Admission and connection | Your Durable Object, one host per isolate | Exactly how much work it is running | Whether a request runs or is refused, and when to close the connection | O(1) |
+| Admission and connection | Your Durable Object, one host per object | Exactly how much work it is running | Whether a request runs or is refused, and when to close the connection | O(1) |
 | Global budget (optional) | A coordinator Durable Object | Every object's lease | How many operations each object may run | None: an object renews its lease about once per TTL |
 
 The Worker layer can be wrong for a moment, because its hints are a few seconds old. The Durable
@@ -38,7 +38,7 @@ one refused attempt, never an overloaded object.
 |---|---|---|
 | `createPool` | Your Worker | Picks a pool object for each request, retries on the next object when one refuses, and removes the pool's internal headers from the response. |
 | Overflow router | Your Worker, one per isolate | Remembers which objects recently reported they were busy, and for how long to skip them. |
-| `createPoolHost` | Your Durable Object, one per isolate | Owns the database client, admits or refuses each request, counts work in flight, and closes the client when the object is idle. |
+| `createPoolHost` | Your Durable Object, one per object instance | Owns the database client, admits or refuses each request, counts work in flight, and closes the client when the object is idle. |
 | Idle shutdown | Inside the host | Arms a timer when the last piece of work ends, cancels it when new work arrives, and closes the client when it fires. |
 | Connection | Inside the host | Opens the client once, even when many requests ask at the same time, and does not cache a failed open. |
 
@@ -70,9 +70,11 @@ These rules hold in every code path. Tests cover each one.
 refused request has had no effect on the database. This is what makes it safe to retry a write on
 the next object.
 
-**One client per isolate.** Create the host at module scope. Several Durable Objects can share an
-isolate, and they then share one client and one in-flight count. An idle close waits until no
-object in the isolate has work running.
+**One client per object, never per isolate.** Create the host as a field of your Durable Object
+class, never at module scope. Several Durable Objects can share an isolate, but Cloudflare ties
+sockets to the object that opened them: an object that used another object's client would fail with
+"Cannot perform I/O on behalf of a different Durable Object". MEP's end-to-end test runs in workerd
+to keep this true.
 
 **No work runs on a closing client.** While an idle close is in progress, `ready()` makes new
 requests wait. When the close finishes, the next request opens a new client.

@@ -45,7 +45,8 @@
     "pretest": "npm run build",
     "pretest:integration": "npm run build",
     "lint:package": "publint --strict && attw --pack . --profile esm-only",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "test:workers": "npm run build && node scripts/test-workers.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",

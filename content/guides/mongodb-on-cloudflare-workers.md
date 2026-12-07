@@ -125,50 +125,36 @@ You need:
      "main": "src/index.js",
      "compatibility_date": "2025-11-01",
      "compatibility_flags": ["nodejs_compat"],
-     "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "PoolObject" }] },
-     "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
+     "durable_objects": { "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }] },
+     "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
      "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "weur" }
    }
    ```
 
    Set `POOL_LOCATION` to the [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) closest to your MongoDB cluster: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr`, or `me`. Every query travels from the object to the database, so this distance matters most.
 
-3. Write the Worker and the pool object:
+3. Write the pool object and the Worker. The pool object is one line; the Worker creates one `db` and queries it with the driver's calls:
 
    ```js
    // src/index.js
    import { DurableObject } from 'cloudflare:workers';
-   import { MongoClient } from 'mongodb';
-   import { createPool, createPoolHost, readPoolConfig, edgeClientOptions } from 'mongo-edge-pool';
+   import { MongoClient, BSON } from 'mongodb';
+   import { readPoolConfig } from 'mongo-edge-pool';
+   import { defineMongoObject, mongoEdge } from 'mongo-edge-pool/db';
 
-   // One host per isolate (module scope): one MongoClient, idle shutdown and admission.
-   let host;
-   const hostFor = (env) =>
-     (host ??= createPoolHost({
-       open: async () => {
-         const client = new MongoClient(env.MONGODB_URI, edgeClientOptions({ appName: 'my-api' }));
-         await client.connect();
-         return client;
-       },
-       close: (client) => client.close(),
-       ...readPoolConfig(env), // idleMs, maxInFlight from POOL_* vars
-     }));
-
-   export class PoolObject extends DurableObject {
-     fetch(request) {
-       return hostFor(this.env).serve(request, async (client) => {
-         const items = await client.db('shop').collection('items').find().limit(20).toArray();
-         return Response.json(items);
-       });
-     }
-   }
+   // The pool object: one warm MongoClient per object, closed after a quiet minute.
+   export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
 
    export default {
-     fetch: (request, env) => createPool(env.POOL, readPoolConfig(env)).fetch(request),
+     async fetch(request, env, ctx) {
+       const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db('shop');
+       const items = await db.collection('items').find({}, { limit: 20 });
+       return Response.json(items);
+     },
    };
    ```
 
-   The Worker side (`createPool`) only routes. The object side (`createPoolHost`) owns the client, admits or refuses each request, and closes the client when the object is idle. `edgeClientOptions()` sets driver options that suit a Durable Object: `maxPoolSize` 8, `minPoolSize` 0, `maxConnecting` at most 2, and `waitQueueTimeoutMS` 5000.
+   The Worker side (`mongoEdge`) routes each query to `pool-0` first and to the next object only while it is busy. The object side (`defineMongoObject`) owns the client, admits or refuses each query before it runs, shares identical reads, and closes the client when the object is idle. `find` and `aggregate` resolve to arrays. See [Database client](/docs/database-client) for the full API, or [Frameworks](/docs/frameworks) to run your own router inside the object.
 
 4. Store the connection string as a [secret](https://developers.cloudflare.com/workers/configuration/secrets/), so it never appears in your code or config:
 

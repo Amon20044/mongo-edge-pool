@@ -1,4 +1,4 @@
-// The Durable Object side: one connection, idle shutdown and admission, per isolate.
+// The Durable Object side: one connection, idle shutdown and admission, per Durable Object instance.
 //
 //   request ─► ready()  (a close in progress finishes first)
 //           ─► admit?   (at maxInFlight: refused with 503 + x-edge-pool-busy before anything runs)
@@ -78,18 +78,23 @@ export interface PoolHost<T> {
 }
 
 /**
- * Creates the per-isolate host that owns the database client.
+ * Creates the host that owns one Durable Object's database client.
  *
- * Create it once per isolate (module scope), not per object or request: objects that share an
- * isolate then share one connection, and an idle close never cuts another object's work.
+ * Create one per Durable Object instance (a field of your class), never at module scope: Cloudflare
+ * ties sockets to the Durable Object that opened them, and another object in the same isolate may
+ * not use them ("Cannot perform I/O on behalf of a different Durable Object").
  *
  * ```ts
- * let host: PoolHost<MongoClient> | undefined;
- * const hostFor = (env: Env) => (host ??= createPoolHost({
- *   open: async () => { const c = new MongoClient(env.MONGODB_URI, edgeClientOptions()); await c.connect(); return c; },
- *   close: (c) => c.close(),
- *   ...readPoolConfig(env),
- * }));
+ * export class PoolObject extends DurableObject<Env> {
+ *   host = createPoolHost({
+ *     open: async () => { const c = new MongoClient(this.env.MONGODB_URI, edgeClientOptions()); await c.connect(); return c; },
+ *     close: (c) => c.close(),
+ *     ...readPoolConfig(this.env),
+ *   });
+ *   fetch(request: Request) {
+ *     return this.host.serve(request, async (client) => Response.json(await client.db('shop').collection('items').findOne()));
+ *   }
+ * }
  * ```
  */
 export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 64, busyBody, timing = true, onEvent = () => {} }: CreatePoolHostOptions<T>): PoolHost<T> {

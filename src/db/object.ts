@@ -158,11 +158,14 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   const { base, MongoClient, uriVar = 'MONGODB_URI', clientOptions = {}, lanes, targetDelayMs = 10, maxDocuments = 10_000, consolidate = true, batch = false, bson } = options;
   const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
   if (typeof MongoClient !== 'function') throw new TypeError('defineMongoObject needs the MongoClient class');
-  // One runtime per cluster per isolate: objects that share an isolate share connections.
-  const runtimes = new Map<string, Runtime>();
   const Base = base as unknown as new (ctx: unknown, env: unknown) => object;
 
-  function runtimeFor(uri: string, env: Env): Runtime {
+  /**
+   * One runtime (client, gate, batchers) per cluster per Durable Object instance, never per isolate:
+   * Cloudflare ties sockets to the Durable Object that opened them, and another object in the same
+   * isolate may not use them ("Cannot perform I/O on behalf of a different Durable Object").
+   */
+  function runtimeFor(runtimes: Map<string, Runtime>, uri: string, env: Env): Runtime {
     const existing = runtimes.get(uri);
     if (existing) return existing;
     const config = readPoolConfig(env);
@@ -278,6 +281,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
 
   const PoolObject = class MongoPoolObject extends Base implements MongoObject {
     private readonly vars: Env;
+    /** This object's clients, one per cluster. Never shared with another object. */
+    private readonly runtimes = new Map<string, Runtime>();
 
     constructor(ctx: unknown, env: Env) {
       super(ctx, env);
@@ -297,7 +302,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       }
       let rt: Runtime;
       try {
-        rt = runtimeFor(this.resolveUri(request.uri), this.vars);
+        rt = runtimeFor(this.runtimes, this.resolveUri(request.uri), this.vars);
       } catch (error) {
         return { ok: false, busy: false, error: toWire(error, codec.encode), load: idle };
       }
@@ -373,7 +378,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     async warm(uri?: string): Promise<{ ok: boolean; ms: number; error?: string }> {
       const started = Date.now();
       try {
-        const rt = runtimeFor(this.resolveUri(uri), this.vars);
+        const rt = runtimeFor(this.runtimes, this.resolveUri(uri), this.vars);
         await rt.host.run(async () => undefined); // run() opens the client
         return { ok: true, ms: Date.now() - started };
       } catch (error) {
@@ -383,7 +388,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
 
     async stats(): Promise<MongoObjectStats> {
       return {
-        clusters: [...runtimes].map(([uri, rt]) => ({
+        clusters: [...this.runtimes].map(([uri, rt]) => ({
           cluster: fnv1a(uri).toString(36),
           active: rt.host.active,
           limit: rt.host.limit,

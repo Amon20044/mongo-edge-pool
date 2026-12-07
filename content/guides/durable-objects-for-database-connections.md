@@ -130,7 +130,7 @@ These rules hold in every code path, and the test suite covers each one:
 | Invariant | Why it matters |
 |---|---|
 | A refusal happens before any work | A refused request had no effect on the database, so retrying a write on the next object is safe. |
-| One client per isolate | Create the host at module scope. Objects that share an isolate share one client and one in-flight count, and an idle close waits until none of them has work. |
+| One client per object | Create the host per Durable Object instance, never at module scope. Cloudflare ties sockets to the object that opened them, so objects that share an isolate must not share a client. |
 | No work runs on a closing client | A request that arrives during a close waits for it to finish, then reconnects. |
 | Nothing keeps a sleeping object awake | After an idle close, no sockets or timers remain, so the object can hibernate. |
 | Configuration never throws | An invalid `POOL_*` value falls back to its default and is reported in `warnings`. |
