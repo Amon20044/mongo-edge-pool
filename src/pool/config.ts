@@ -73,8 +73,9 @@ export function readPoolConfig(env: Record<string, unknown> | object = {}, { pre
   config.location = defaults.location;
   const location = vars?.[`${prefix}LOCATION`];
   if (location) {
-    if (typeof location === 'string' && LOCATION_HINTS.includes(location)) config.location = location;
-    else warnings.push(`${prefix}LOCATION=${JSON.stringify(location)} is not one of ${LOCATION_HINTS.join(', ')}; ignored`);
+    // 'auto' is resolved by the db client (it measures every region once); the HTTP pool needs a hint.
+    if (typeof location === 'string' && (LOCATION_HINTS.includes(location) || location === 'auto')) config.location = location;
+    else warnings.push(`${prefix}LOCATION=${JSON.stringify(location)} is not 'auto' or one of ${LOCATION_HINTS.join(', ')}; ignored`);
   }
 
   // More attempts than objects would only retry the same busy objects.

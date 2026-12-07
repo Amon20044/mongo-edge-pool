@@ -4,7 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ObjectId, EJSON } from 'bson';
-import { mongoEdge, defineMongoObject, MongoEdgeError, MongoEdgeBusyError, MongoEdgeTimeoutError, PROTOCOL_VERSION } from '../dist/db/index.js';
+import { mongoEdge, defineMongoObject, defineMongoCoordinator, MongoEdgeError, MongoEdgeBusyError, MongoEdgeTimeoutError, PROTOCOL_VERSION } from '../dist/db/index.js';
+import { coordinatorNamespace } from './helpers.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const same = (a, b) => EJSON.stringify(a) === EJSON.stringify(b);
@@ -113,7 +114,8 @@ function fakeMongoClient(c, { delayMs: baseDelay = 0, slowOnly = null } = {}) {
  * A Durable Object namespace whose objects are pool objects, each defined separately (its own
  * isolate), reached through structuredClone like Workers RPC. `perObject(name)` customizes one.
  */
-function rpcNamespace({ c, env = { MONGODB_URI: 'mongodb://env-cluster' }, objectOptions = {}, perObject = () => ({}) }) {
+function rpcNamespace({ c, env: envIn = { MONGODB_URI: 'mongodb://env-cluster' }, objectOptions = {}, perObject = () => ({}) }) {
+  const env = { MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator), ...envIn };
   const instances = new Map();
   const log = { gets: [], warms: [] };
   return {
@@ -166,7 +168,7 @@ test('find resolves to an array, honours limit, and refuses more than maxDocumen
   const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
   assert.equal((await items.find({}, { limit: 5 })).length, 5);
   assert.equal((await items.find({}, { limit: 20 })).length, 20);
-  await assert.rejects(items.find({}), (e) => e instanceof MongoEdgeError && e.name === 'MongoEdgeResultTooLarge');
+  await assert.rejects(items.find({}).toArray(), (e) => e instanceof MongoEdgeError && e.name === 'MongoEdgeResultTooLarge');
 });
 
 test('consolidation: 50 identical concurrent reads reach the database once', async () => {
@@ -218,17 +220,53 @@ test('overflow: a full pool-0 refuses before running, and the query runs on pool
   assert.equal(c.stats.updateOne, 2, 'each write ran exactly once');
 });
 
-test('every object busy and the retry budget spent: MongoEdgeBusyError, and nothing ran twice', async () => {
+test('every object full, waiting turned off: MongoEdgeBusyError, and nothing ran twice', async () => {
   const c = cluster();
   c.coll('shop', 'items').push({ _id: 1 });
   const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
   const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 40 }) });
-  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, retryBudget: { ratio: 0, minPerSecond: 0, maxTokens: 1 } }).db('shop').collection('items');
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, waitWhenFull: false, retryBudget: { ratio: 0, minPerSecond: 0, maxTokens: 1 } }).db('shop').collection('items');
   const settled = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
   const busy = settled.filter((s) => s.status === 'rejected');
   assert.ok(busy.length >= 3, `${busy.length} refused`);
   assert.ok(busy.every((s) => s.reason instanceof MongoEdgeBusyError && s.reason.retryAfterMs >= 0));
   assert.equal(c.stats.updateOne, settled.length - busy.length, 'refused writes never ran');
+});
+
+test('every object full (default): calls wait their turn, all run, each exactly once', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
+  const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 20 }) });
+  const edge = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, retryBudget: { ratio: 0, minPerSecond: 0, maxTokens: 1 } });
+  const items = edge.db('shop').collection('items');
+  const settled = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
+  assert.deepEqual(settled.filter((s) => s.status === 'rejected').map((s) => s.reason?.message), []);
+  assert.equal(c.stats.updateOne, 8, 'each write ran once');
+  assert.ok(edge.stats().counters.waits > 0, 'some calls waited in an object queue');
+});
+
+test('the queue is bounded: past maxInFlight × (1 + waitQueue) an object refuses even waiting calls', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
+  const pool = rpcNamespace({ c, env, objectOptions: { waitQueue: 2 }, perObject: () => ({ delayMs: 30 }) });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 1 }).db('shop').collection('items');
+  const settled = await Promise.allSettled(Array.from({ length: 10 }, () => items.findOne({ _id: 1 }, { projection: { _id: 1 }, comment: Math.random() })));
+  const ok = settled.filter((s) => s.status === 'fulfilled').length;
+  assert.ok(ok >= 3 && ok < 10, `${ok} served: 1 running + 2 queued at a time, the rest refused`);
+  assert.ok(settled.filter((s) => s.status === 'rejected').every((s) => s.reason instanceof MongoEdgeBusyError));
+});
+
+test('a missing coordinator binding fails every request with a clear MongoEdgeConfigError', async () => {
+  const c = cluster();
+  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
+  const reply = await new Pool({}, { MONGODB_URI: 'mongodb://x' }).execute({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] });
+  assert.equal(reply.error.name, 'MongoEdgeConfigError');
+  assert.match(reply.error.message, /MONGO_COORDINATOR/);
+  assert.equal(c.stats.clients, 0, 'no connection opened');
+  const optOut = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c), coordinator: false });
+  assert.equal((await new optOut({}, { MONGODB_URI: 'mongodb://x' }).execute({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] })).ok, true, 'coordinator: false opts out');
 });
 
 test('deadline: a slow answer becomes MongoEdgeTimeoutError after timeoutMs', async () => {
@@ -269,18 +307,22 @@ test('batch: several calls in one round trip, in one transaction', async () => {
 test('the object rejects bad requests before they reach the driver', async () => {
   const c = cluster();
   const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
-  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x' });
+  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x', MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) });
   const wrongVersion = await obj.execute({ v: 999, db: 'shop', calls: [] });
   assert.equal(wrongVersion.ok, false);
   assert.equal(wrongVersion.error.name, 'MongoEdgeProtocolError');
-  const unknownOp = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'items', op: 'drop', args: '[]' }] });
-  assert.equal(unknownOp.error.name, 'MongoEdgeInvalidRequest');
+  for (const op of ['watch', '_private', 'constructor']) {
+    const denied = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'items', op, args: '[]' }] });
+    assert.equal(denied.error.name, 'MongoEdgeInvalidRequest', op);
+  }
+  const badChain = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'items', op: 'find', args: '[{}]', chain: [['forEach', '[]']] }] });
+  assert.equal(badChain.error.name, 'MongoEdgeInvalidRequest', 'only cursor methods may be chained');
   const noCalls = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [] });
   assert.equal(noCalls.error.name, 'MongoEdgeInvalidRequest');
   const expired = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }], budgetMs: 0 });
   assert.equal(expired.busy, true, 'past its deadline: not started');
   assert.equal(c.stats.clients, 0, 'invalid requests never opened a connection');
-  const noUri = await new Pool({}, {}).execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }] });
+  const noUri = await new Pool({}, { MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) }).execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }] });
   assert.equal(noUri.error.name, 'MongoEdgeConfigError');
 });
 
@@ -312,7 +354,7 @@ test('warm-ahead: a busy pool-0 wakes pool-1 before it is needed', async () => {
 test('two pool object instances never share a client, even in one isolate', async () => {
   const c = cluster();
   const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
-  const env = { MONGODB_URI: 'mongodb://same-cluster' };
+  const env = { MONGODB_URI: 'mongodb://same-cluster', MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) };
   const a = new Pool({}, env);
   const b = new Pool({}, env);
   const req = { v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] };

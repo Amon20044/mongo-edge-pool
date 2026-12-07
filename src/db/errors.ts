@@ -1,5 +1,5 @@
 /** Errors the edge client throws. All extend {@link MongoEdgeError}, so one `instanceof` catches them. */
-import type { WireError } from './protocol.js';
+import type { Payload, WireError } from './protocol.js';
 
 export class MongoEdgeError extends Error {
   /** The server or driver error code, when there is one (for example 11000 for a duplicate key). */
@@ -25,7 +25,7 @@ export class MongoEdgeError extends Error {
   }
 
   /** Rebuilds an error that crossed from the pool object. */
-  static fromWire(error: WireError, decode: (s: string) => unknown): MongoEdgeError {
+  static fromWire(error: WireError, decode: (p: Payload) => unknown): MongoEdgeError {
     let details: Record<string, unknown> = {};
     try {
       if (error.details) details = decode(error.details) as Record<string, unknown>;
@@ -56,7 +56,7 @@ export class MongoEdgeTimeoutError extends MongoEdgeError {
 }
 
 /** Flattens any thrown value into a {@link WireError}. O(size of the error). */
-export function toWire(error: unknown, encode: (v: unknown) => string): WireError {
+export function toWire(error: unknown, encode: (v: unknown) => Payload): WireError {
   if (!error || typeof error !== 'object') return { name: 'Error', message: String(error) };
   const e = error as Record<string, unknown> & { name?: unknown; message?: unknown; code?: unknown; codeName?: unknown; errorLabels?: unknown; errorLabelSet?: unknown };
   const labels = Array.isArray(e.errorLabels) ? (e.errorLabels as string[]) : e.errorLabelSet instanceof Set ? [...(e.errorLabelSet as Set<string>)] : undefined;
@@ -64,7 +64,7 @@ export function toWire(error: unknown, encode: (v: unknown) => string): WireErro
   for (const key of ['keyValue', 'keyPattern', 'writeErrors', 'writeConcernError', 'result', 'errInfo']) {
     if (key in e && e[key] !== undefined) rest[key] = e[key];
   }
-  let details: string | undefined;
+  let details: Payload | undefined;
   try {
     details = Object.keys(rest).length ? encode(rest) : undefined;
   } catch {

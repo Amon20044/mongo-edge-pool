@@ -1,34 +1,38 @@
 /**
  * The Worker client: a MongoDB-shaped `db` whose queries run in the pool objects.
  *
- *   const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI }).db('shop');
- *   const item = await db.collection<Item>('items').findOne({ _id: id });
+ *   const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON }).db('shop');
+ *   await db.collection<Item>('items').find({ inStock: true }).sort({ price: 1 }).limit(20);
+ *   for await (const doc of db.collection('logs').find({ day })) { ... }     // streamed in pages
+ *   await db.transaction(async (tx) => { ... await tx.collection('a').updateOne(...) ... });
  *
- * Migrating from the driver is a one-line change: `new MongoClient(uri).db('shop')` becomes
- * `mongoEdge({ pool, uri }).db('shop')`. Collection methods keep their names, arguments and results,
- * with one difference: `find` and `aggregate` resolve to arrays (a cursor cannot cross the network),
- * capped at the object's `maxDocuments`.
+ * Every collection and database method of the driver works. The common ones are typed; any other
+ * runs by name with `collection.run('method', ...args)` (or, in JavaScript, `collection.method(...)`).
+ * Moving from the driver is a one-line change in how `db` is created.
  *
- * Per query, the client:
- *   1. orders the pool objects (pool-0 first, busy ones last)                         O(size)
- *   2. sends the query to the first; a busy reply (nothing ran) moves it to the next,
- *      within the retry budget (at most 10% extra load)                              O(attempts)
- *   3. for reads, sends a hedge to another object if no answer came within the
- *      recent p95 latency, within a 5% budget; the first answer wins                 O(B) for p95
- *   4. passes its remaining time budget, so objects never start work it will not wait for
- *   5. learns each object's load from the reply, and wakes the next object ahead of need
+ * Per call, the client:
+ *   1. resolves placement once (POOL_LOCATION, or 'auto': measure every region, keep the fastest)
+ *   2. orders the pool objects: fill first, ramp at medium load, weighted round robin at saturation,
+ *      rotation when every object is busy (see the overflow router)
+ *   3. sends the call; a busy reply (nothing ran) moves it to the next object, within a retry budget
+ *   4. for reads, hedges to another object after the recent p95, within a 5% budget
+ *   5. passes its remaining time budget, so objects never start work the caller will not wait for
+ *   6. learns each object's load from the reply, wakes the next object ahead of need, and shares busy
+ *      hints with other isolates through the Cache API: all of it in the background (waitUntil)
  *
- * Routing state lives per Worker isolate and per binding: no shared state, no extra requests.
+ * Routing state lives per Worker isolate and per binding. Nothing on the request path waits for a
+ * central service.
  */
 import { createOverflowRouter, type OverflowRouter, type Load } from '../pool/router.js';
 import type { NamespaceLike } from '../pool/pool.js';
+import { LOCATION_HINTS } from '../pool/config.js';
 import { LatencyHistogram } from '../core/histogram.js';
 import type { RetryBudgetOptions } from '../core/retry-budget.js';
 import { fnv1a } from '../admission/router.js';
 import { ejsonCodec, bsonCodec, type BsonLike, type Codec } from './codec.js';
 import { MongoEdgeBusyError, MongoEdgeError, MongoEdgeTimeoutError } from './errors.js';
-import { PROTOCOL_VERSION, isReadOnly, type Op, type OpCall, type OpReply, type OpRequest } from './protocol.js';
-import type { MongoObjectRpc } from './object.js';
+import { PROTOCOL_VERSION, isReadOnly, type Busy, type Failed, type Op, type OpCall, type OpRequest, type Payload, type WireLoad } from './protocol.js';
+import type { MongoObjectRpc, Placement, ProbeResult } from './object.js';
 
 /** A document. */
 export type Document = Record<string, unknown>;
@@ -36,8 +40,11 @@ export type Document = Record<string, unknown>;
 export type Filter<T = Document> = { [K in keyof T]?: unknown } & Document;
 /** An update document or pipeline. */
 export type UpdateFilter = Document | Document[];
-/** Driver options for a method (projection, sort, limit, upsert, …). */
-export type Options = Document;
+/**
+ * Driver options for a method (projection, sort, upsert, arrayFilters, …). On a write, add
+ * `idempotencyKey` to run it at most once: a retry with the same key returns the first result.
+ */
+export type Options = Document & { idempotencyKey?: string | undefined };
 
 export interface InsertOneResult {
   acknowledged: boolean;
@@ -74,27 +81,36 @@ export interface HedgeOptions {
   warmupSamples?: number | undefined;
 }
 
+/** A Workers Analytics Engine dataset binding (anything with writeDataPoint). */
+export interface AnalyticsLike {
+  writeDataPoint(point: { blobs?: string[]; doubles?: number[]; indexes?: string[] }): void;
+}
+
 export interface MongoEdgeOptions {
-  /**
-   * The pool object binding, for example `env.MONGO_POOL`. Typed (`DurableObjectNamespace<MongoPool>`)
-   * or not, both work.
-   */
+  /** The pool object binding, for example `env.MONGO_POOL`. Typed or untyped, both work. */
   pool: NamespaceLike<unknown>;
   /** The connection string, for example `env.MONGODB_URI`. Without it, objects read their own variable. */
   uri?: string | undefined;
   /** Most objects that may wake. Default 4. Accepts `...readPoolConfig(env)`. */
   size?: number | undefined;
-  /** Objects one query may try. Default 2. */
+  /** Objects one call may try. Default 2. */
   maxAttempts?: number | undefined;
+  /** Load at which an object counts as busy and is skipped. Default 0.85. */
   busyRatio?: number | undefined;
+  /** How long a busy hint is trusted, in ms. Default 2000. */
   hintTtlMs?: number | undefined;
-  /** Location hint for new objects, near your cluster (for example 'weur'). */
+  /** Load at which new calls start spilling to the next object (ramp). Default 0.6. */
+  rampRatio?: number | undefined;
+  /**
+   * Location hint for new objects, near your cluster (for example 'weur'), or 'auto': the first call
+   * measures every region once (about a second) and the whole deployment keeps the fastest.
+   */
   location?: string | undefined;
   /** Object names are `${prefix}-${cluster}-${i}`. Default 'mongo'. */
   prefix?: string | undefined;
-  /** Time budget per query, in ms. Default 10000. */
+  /** Time budget per call, in ms. Default 10000. */
   timeoutMs?: number | undefined;
-  /** Admission lane for this client's queries. Default 'user'. */
+  /** Admission lane for this client's calls. Default 'user'. */
   lane?: string | undefined;
   /** Share identical concurrent reads in the object. Default true. */
   consolidate?: boolean | undefined;
@@ -102,33 +118,90 @@ export interface MongoEdgeOptions {
   hedge?: HedgeOptions | false | undefined;
   /** Retry budget for overflow attempts. Default 10% of requests plus 10 per second. */
   retryBudget?: RetryBudgetOptions | false | undefined;
-  /** `ctx.waitUntil`, so warm-ups outlive the response. Optional. */
+  /** Share busy hints between isolates in a location through the Cache API. Default true where available. */
+  shareHints?: boolean | undefined;
+  /** `ctx.waitUntil`, so background work (warm-ups, hint sharing, cursor cleanup) outlives the response. */
   waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
-  /**
-   * The driver's BSON (`import { BSON } from 'mongodb'`), so results use the driver's classes and
-   * `instanceof ObjectId` holds in Node.js too. Optional.
-   */
+  /** A Workers Analytics Engine dataset: one data point per call (latency, outcome, object). */
+  analytics?: AnalyticsLike | undefined;
+  /** Documents per page when iterating a cursor with `for await`. Default 100. */
+  batchSize?: number | undefined;
+  /** The driver's BSON (`import { BSON } from 'mongodb'`), so results use the driver's classes. */
   bson?: BsonLike | undefined;
   /** Must match the objects'. Default relaxed Extended JSON. */
   codec?: Codec | undefined;
+  /**
+   * When every object is full, wait in an object's bounded queue (until the deadline) instead of
+   * failing at once. false fails with MongoEdgeBusyError as soon as the objects tried are full.
+   * Default true.
+   */
+  waitWhenFull?: boolean | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
 }
 
+export interface MongoEdgeCounters {
+  /** Calls sent (each hedge, cursor page or transaction step counts in its own counter, not here). */
+  calls: number;
+  /** Extra attempts on another object after a busy reply. */
+  retries: number;
+  /** Hedged reads sent. */
+  hedges: number;
+  /** Calls that failed because every object tried was busy, even after waiting. */
+  busy: number;
+  /** Calls that ran out of time. */
+  timeouts: number;
+  /** Calls that failed with a database or validation error. */
+  errors: number;
+  /** Warm-ups sent ahead of need, or by keepWarm. */
+  warms: number;
+  /** Attempts that queued on a full object instead of failing (every object was busy). */
+  waits: number;
+  /** Interactive transactions retried after a TransientTransactionError. */
+  txRetries: number;
+}
+
 export interface MongoEdgeStats {
   objects: number;
+  /** The location hint in use (with 'auto', null until measured). */
+  location: string | null;
   p50Ms: number;
   p95Ms: number;
   samples: number;
-  retries: { tokens: number };
+  counters: MongoEdgeCounters;
 }
 
+/** A cursor: chain methods, then `await` it (an array), call `toArray()`, or iterate with `for await`. */
+export interface EdgeCursor<T> extends PromiseLike<T[]>, AsyncIterable<T> {
+  sort(sort: Document | string | Array<[string, 1 | -1]>, direction?: 1 | -1): EdgeCursor<T>;
+  limit(n: number): EdgeCursor<T>;
+  skip(n: number): EdgeCursor<T>;
+  project<P = T>(projection: Document): EdgeCursor<P>;
+  hint(hint: Document | string): EdgeCursor<T>;
+  collation(collation: Document): EdgeCursor<T>;
+  comment(comment: unknown): EdgeCursor<T>;
+  maxTimeMS(ms: number): EdgeCursor<T>;
+  /** Documents per page when iterating (also passed to the server). */
+  batchSize(n: number): EdgeCursor<T>;
+  allowDiskUse(allow?: boolean): EdgeCursor<T>;
+  min(min: Document): EdgeCursor<T>;
+  max(max: Document): EdgeCursor<T>;
+  /** Any other cursor method, by name (for example 'returnKey', 'showRecordId', 'readConcern'). */
+  apply(method: string, ...args: unknown[]): EdgeCursor<T>;
+  /** Transforms each document here in the Worker (functions cannot travel to the object). */
+  map<U>(fn: (doc: T) => U): EdgeCursor<U>;
+  /** Every document, in one round trip (capped at the object's maxDocuments). */
+  toArray(): Promise<T[]>;
+  /** The first document, or null (sends limit 1). */
+  next(): Promise<T | null>;
+}
+
+/** Collection methods. Any other driver method runs with `run(name, ...args)`. */
 export interface EdgeCollection<T extends object = Document> {
-  readonly name: string;
+  readonly collectionName: string;
   findOne(filter?: Filter<T>, options?: Options): Promise<T | null>;
-  /** Resolves to an array (capped at the object's maxDocuments): pass limit, sort, skip, projection. */
-  find(filter?: Filter<T>, options?: Options): Promise<T[]>;
-  aggregate<R extends Document = Document>(pipeline: Document[], options?: Options): Promise<R[]>;
+  find(filter?: Filter<T>, options?: Options): EdgeCursor<T>;
+  aggregate<R extends object = Document>(pipeline: Document[], options?: Options): EdgeCursor<R>;
   countDocuments(filter?: Filter<T>, options?: Options): Promise<number>;
   estimatedDocumentCount(options?: Options): Promise<number>;
   distinct<V = unknown>(key: string, filter?: Filter<T>, options?: Options): Promise<V[]>;
@@ -143,42 +216,132 @@ export interface EdgeCollection<T extends object = Document> {
   findOneAndReplace(filter: Filter<T>, replacement: Partial<T> & Document, options?: Options): Promise<T | null>;
   findOneAndDelete(filter: Filter<T>, options?: Options): Promise<T | null>;
   bulkWrite(operations: Document[], options?: Options): Promise<Document>;
+  createIndex(keys: Document | string, options?: Options): Promise<string>;
+  createIndexes(specs: Document[], options?: Options): Promise<string[]>;
+  dropIndex(name: string, options?: Options): Promise<Document>;
+  dropIndexes(options?: Options): Promise<boolean>;
+  listIndexes(options?: Options): EdgeCursor<Document>;
+  indexes(options?: Options): Promise<Document[]>;
+  indexExists(names: string | string[], options?: Options): Promise<boolean>;
+  listSearchIndexes(name?: string, options?: Options): EdgeCursor<Document>;
+  createSearchIndex(spec: Document): Promise<string>;
+  dropSearchIndex(name: string): Promise<void>;
+  rename(newName: string, options?: Options): Promise<{ name: string }>;
+  drop(options?: Options): Promise<boolean>;
+  options(options?: Options): Promise<Document>;
+  /** Any driver collection method, by name. Methods not known to be reads count as writes. */
+  run<R = unknown>(method: string, ...args: unknown[]): Promise<R>;
+}
+
+/** Database methods. Any other driver method runs with `run(name, ...args)`. */
+export interface EdgeDbMethods {
+  /** Runs a database command, for example `{ ping: 1 }` or `{ collStats: 'items' }`. */
+  command(command: Document, options?: Options): Promise<Document>;
+  /** A database-level aggregation (for example `$currentOp` on admin, or `$documents`). */
+  aggregate<R extends object = Document>(pipeline: Document[], options?: Options): EdgeCursor<R>;
+  listCollections(filter?: Document, options?: Options): EdgeCursor<Document>;
+  createCollection(name: string, options?: Options): Promise<{ name: string }>;
+  dropCollection(name: string, options?: Options): Promise<boolean>;
+  renameCollection(from: string, to: string, options?: Options): Promise<{ name: string }>;
+  stats(options?: Options): Promise<Document>;
+  /** Any driver database method, by name. */
+  run<R = unknown>(method: string, ...args: unknown[]): Promise<R>;
+}
+
+/** The collections of an interactive transaction: every call runs inside it, on one pool object. */
+export interface EdgeTransaction extends EdgeDbMethods {
+  collection<T extends object = Document>(name: string): EdgeCollection<T>;
+}
+
+export interface TransactionOptions {
+  /** Retries of the whole callback on TransientTransactionError. Default 3. */
+  maxRetries?: number | undefined;
+  /** Driver transaction options: readConcern, writeConcern, readPreference, maxCommitTimeMS. */
+  options?: Document | undefined;
 }
 
 /** One call for {@link EdgeDb.batch}. Build it with {@link EdgeDb.call}. */
 export type BatchCall = OpCall;
 
-export interface EdgeDb {
-  readonly name: string;
+export interface EdgeDb extends EdgeDbMethods {
+  readonly databaseName: string;
   collection<T extends object = Document>(name: string): EdgeCollection<T>;
-  /** Describes one call for {@link batch}, without running it. */
+  /** Describes one collection call for {@link batch}, without running it. */
   call(collection: string, op: Op, ...args: unknown[]): BatchCall;
-  /**
-   * Runs several calls in order in one round trip, optionally in one transaction. Resolves to their
-   * results in order. Not hedged; retried on another object only if refused before running.
-   */
+  /** Several calls in order in one round trip, optionally in one transaction. */
   batch(calls: BatchCall[], options?: { transaction?: boolean | undefined }): Promise<unknown[]>;
+  /**
+   * An interactive transaction: read, decide and write, pinned to one pool object. The callback is
+   * retried on TransientTransactionError (keep it free of other side effects); the commit is retried
+   * on UnknownTransactionCommitResult.
+   */
+  transaction<R>(fn: (tx: EdgeTransaction) => Promise<R>, options?: TransactionOptions): Promise<R>;
 }
 
 export interface MongoEdge {
   db(name: string): EdgeDb;
-  /** This isolate's view: latency percentiles, retry tokens. O(B). */
+  /** Keeps the first `count` pool objects connected. Call it from a cron trigger (`scheduled`). */
+  keepWarm(count?: number): Promise<Array<{ index: number; ok: boolean; ms: number }>>;
+  /** The location in use. With 'auto', measures every region the first time (once per deployment). */
+  placement(): Promise<string | null>;
+  /** This isolate's view: latency percentiles and counters. O(B). */
   stats(): MongoEdgeStats;
 }
 
 interface ClientState {
   router: OverflowRouter;
   latency: LatencyHistogram;
-  hedges: { tokens: number; at: number };
+  hedgeTokens: number;
+  counters: MongoEdgeCounters;
+  placement: Promise<string | undefined> | undefined;
+  resolvedLocation: string | null;
+  hintsPulledAt: number;
+  hintsPushedAt: number;
+  /** Identifies this client state when claiming the placement measurement. */
+  token: string;
+  /** Round robin position for calls that wait (every object full). */
+  turn: number;
 }
 
-const states = new WeakMap<object, Map<string, ClientState>>(); // binding → cluster → state, per isolate
+/** binding → client key → routing state. Per isolate; holds no I/O objects, so sharing it is legal. */
+const states = new WeakMap<object, Map<string, ClientState>>();
 
-/** Drops trailing undefined arguments, so `find(filter)` and `find(filter, undefined)` encode alike. */
+/** Drops trailing undefined arguments, so `find(f)` and `find(f, undefined)` encode alike. */
 function trim(args: unknown[]): unknown[] {
   let n = args.length;
   while (n > 0 && args[n - 1] === undefined) n -= 1;
   return n === args.length ? args : args.slice(0, n);
+}
+
+/** Takes `idempotencyKey` out of the last options argument, where the driver must not see it. */
+function takeIdempotencyKey(args: unknown[]): { args: unknown[]; key: string | undefined } {
+  const last = args[args.length - 1];
+  if (!last || typeof last !== 'object' || Array.isArray(last) || !('idempotencyKey' in last)) return { args, key: undefined };
+  const { idempotencyKey, ...rest } = last as { idempotencyKey?: unknown };
+  const out = args.slice(0, -1);
+  if (Object.keys(rest).length) out.push(rest);
+  return { args: out, key: typeof idempotencyKey === 'string' && idempotencyKey ? idempotencyKey : undefined };
+}
+
+/** Never treated as a driver method by the dynamic proxies (await, JSON, inspection, frameworks). */
+const NOT_METHODS = new Set(['then', 'catch', 'finally', 'toJSON', 'constructor', 'inspect', 'valueOf', 'toString', 'asymmetricMatch', '$$typeof', 'nodeType']);
+
+/** JavaScript convenience: any other property name calls `call(name, args)`. */
+function dynamic<T extends object>(target: T, call: (method: string, args: unknown[]) => unknown): T {
+  return new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (typeof prop !== 'string' || prop in obj || NOT_METHODS.has(prop)) return Reflect.get(obj, prop, receiver);
+      return (...args: unknown[]) => call(prop, args);
+    },
+  });
+}
+
+/** Methods whose result is a cursor. */
+const CURSOR_OPS = new Set(['find', 'aggregate', 'listIndexes', 'listSearchIndexes', 'listCollections']);
+
+/** A failed reply as an error. */
+function replyError(reply: Busy | Failed, decode: (p: Payload) => unknown): MongoEdgeError {
+  return reply.busy ? new MongoEdgeBusyError(`pool object busy (${reply.reason})`, reply.retryAfterMs, reply.reason) : MongoEdgeError.fromWire(reply.error, decode);
 }
 
 /**
@@ -186,167 +349,588 @@ function trim(args: unknown[]): unknown[] {
  * requests in the same isolate.
  */
 export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
-  const { pool, uri, size = 4, maxAttempts = 2, busyRatio, hintTtlMs, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, bson, now = () => Date.now() } = options;
-  const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
+  const { pool, uri, size = 4, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now() } = options;
+  const waitQueue = waitWhenFull ? true : false;
   if (!pool || typeof pool.idFromName !== 'function') throw new TypeError('mongoEdge needs the pool object binding (for example env.MONGO_POOL)');
+  if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
+  if (location !== undefined && location !== 'auto' && !LOCATION_HINTS.includes(location)) throw new RangeError(`location must be 'auto' or one of ${LOCATION_HINTS.join(', ')}`);
+  const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
+  const cacheApi = (globalThis as unknown as { caches?: { default?: CacheLike } }).caches?.default;
+  const shareHints = (options.shareHints ?? true) && !!cacheApi;
   const cluster = uri ? fnv1a(uri).toString(36) : 'env';
-  let byCluster = states.get(pool);
-  if (!byCluster) states.set(pool, (byCluster = new Map()));
-  const stateKey = `${cluster}:${size}`;
-  let state = byCluster.get(stateKey);
+
+  let byKey = states.get(pool);
+  if (!byKey) states.set(pool, (byKey = new Map()));
+  const stateKey = `${prefix}:${cluster}:${size}`;
+  let state = byKey.get(stateKey);
   if (!state) {
     state = {
-      router: createOverflowRouter({ size, ...(busyRatio !== undefined ? { busyRatio } : {}), ...(hintTtlMs !== undefined ? { hintTtlMs } : {}), ...(retryBudget !== undefined ? { retryBudget } : {}), now }),
+      router: createOverflowRouter({ size, ...(busyRatio !== undefined ? { busyRatio } : {}), ...(hintTtlMs !== undefined ? { hintTtlMs } : {}), ...(rampRatio !== undefined ? { rampRatio } : {}), ...(retryBudget !== undefined ? { retryBudget } : {}), now }),
       latency: new LatencyHistogram(),
-      hedges: { tokens: 0, at: now() },
+      hedgeTokens: 0,
+      counters: { calls: 0, retries: 0, hedges: 0, busy: 0, timeouts: 0, errors: 0, warms: 0, waits: 0, txRetries: 0 },
+      placement: undefined,
+      resolvedLocation: location && location !== 'auto' ? location : null,
+      hintsPulledAt: -Infinity,
+      hintsPushedAt: -Infinity,
+      token: crypto.randomUUID(),
+      turn: -1,
     };
-    byCluster.set(stateKey, state);
+    byKey.set(stateKey, state);
   }
   const st = state;
   const hedgeOpts = hedge === false ? null : { quantile: hedge.quantile ?? 0.95, minMs: hedge.minMs ?? 20, ratio: hedge.ratio ?? 0.05, warmupSamples: hedge.warmupSamples ?? 50 };
   const attempts = Math.max(1, Math.min(maxAttempts, size));
-  const locate = location ? { locationHint: location } : undefined;
-  const stub = (index: number): MongoObjectStub => pool.get(pool.idFromName(`${prefix}-${cluster}-${index}`) as never, locate) as MongoObjectStub;
 
-  function warm(index: number): void {
-    const p = stub(index)
-      .warm(uri)
-      .catch(() => undefined);
-    if (waitUntil) waitUntil(p);
-  }
+  /** Off the request path: never awaited by the caller, never throws, kept alive by waitUntil. */
+  const background = (p: Promise<unknown>): void => {
+    const safe = p.catch(() => undefined);
+    waitUntil?.(safe);
+  };
+  const named = (name: string, hint?: string | null): MongoObjectStub => pool.get(pool.idFromName(name) as never, hint ? { locationHint: hint } : undefined) as MongoObjectStub;
+  const stubAt = (index: number): MongoObjectStub => named(`${prefix}-${cluster}-${index}`, st.resolvedLocation);
 
-  /** A hedge token: reads deposit `ratio`, a hedge spends 1. O(1). */
-  function takeHedge(): boolean {
-    if (!hedgeOpts) return false;
-    if (st.hedges.tokens >= 1) {
-      st.hedges.tokens -= 1;
-      return true;
-    }
-    return false;
-  }
-
-  async function withDeadline<T>(promise: Promise<T>, deadline: number): Promise<T> {
+  async function withDeadline<T>(promise: Promise<T>, deadline: number, what = 'an answer'): Promise<T> {
     const left = deadline - now();
-    if (left <= 0) throw new MongoEdgeTimeoutError(`no answer within ${timeoutMs} ms`);
+    if (left <= 0) throw new MongoEdgeTimeoutError(`no ${what} within ${timeoutMs} ms`);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await Promise.race([promise, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new MongoEdgeTimeoutError(`no answer within ${timeoutMs} ms`)), left)))]);
+      return await Promise.race([promise, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new MongoEdgeTimeoutError(`no ${what} within ${timeoutMs} ms`)), left)))]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
 
-  /** Tries objects in `order` until one runs the request. Throws busy, timeout, or the query's error. */
-  async function chain(order: number[], request: OpRequest, deadline: number, cancelled: { done: boolean }): Promise<unknown> {
-    let lastBusy: OpReply | null = null;
-    for (let i = 0; i < order.length; i += 1) {
-      if (cancelled.done) throw new MongoEdgeTimeoutError('superseded by a faster answer');
-      const index = order[i] as number;
-      const started = now();
-      const reply = await withDeadline(stub(index).execute({ ...request, budgetMs: deadline - now() }), deadline);
-      const busy = !reply.ok && reply.busy;
-      const seen = st.router.observeLoad(index, reply.load as Load, busy);
-      if (seen.warm !== null) warm(seen.warm);
-      if (reply.ok) {
-        st.latency.record(now() - started);
-        return codec.decode(reply.data);
+  // ── placement: location 'auto' ─────────────────────────────────────────────────────────────────
+
+  /** Probes every region in parallel through a probe object placed there; the lowest RTT wins. */
+  async function probeAll(): Promise<Placement> {
+    const results: Record<string, ProbeResult> = {};
+    await Promise.all(
+      LOCATION_HINTS.map(async (hint) => {
+        try {
+          results[hint] = await withDeadline(named(`${prefix}-${cluster}-probe-${hint}`, hint).probe(uri), now() + 20_000, 'probe answer');
+        } catch (error) {
+          results[hint] = { ok: false, colo: null, connectMs: -1, rttMs: -1, error: String((error as Error)?.message ?? error) };
+        }
+      })
+    );
+    return { hint: pickFastest(results), at: Date.now(), results };
+  }
+
+  /**
+   * Resolves 'auto' once per deployment: one isolate wins the claim and measures, the others wait
+   * for its answer in the registry object. Per isolate, concurrent callers share one promise.
+   */
+  async function resolvePlacement(): Promise<void> {
+    if (location !== 'auto' || st.resolvedLocation) return;
+    st.placement ??= (async () => {
+      const registry = named(`${prefix}-${cluster}-registry`);
+      for (let i = 0; i < 60; i += 1) {
+        const c = await registry.placementClaim(st.token);
+        if ('hint' in c) return c.hint ?? undefined;
+        if (c.claimed) {
+          const placed = await probeAll();
+          await registry.placementSet(placed);
+          return placed.hint ?? undefined;
+        }
+        await new Promise((r) => setTimeout(r, 500));
       }
+      return undefined;
+    })().then(
+      (hint) => {
+        st.resolvedLocation = hint ?? null;
+        if (!hint) st.placement = undefined; // nothing measured: Cloudflare places objects; try later
+        return hint;
+      },
+      () => {
+        st.placement = undefined;
+        return undefined;
+      }
+    );
+    await st.placement;
+  }
+
+  // ── shared busy hints: Cache API, background ───────────────────────────────────────────────────
+
+  const hintsUrl = `https://mep.internal/${encodeURIComponent(prefix)}/${cluster}/busy`;
+  function pullHints(): void {
+    if (!shareHints || !cacheApi || now() - st.hintsPulledAt < 1000) return;
+    st.hintsPulledAt = now();
+    background(
+      cacheApi.match(hintsUrl).then(async (res) => {
+        if (res) st.router.merge((await res.json()) as Array<[number, number]>);
+      })
+    );
+  }
+  function pushHints(): void {
+    if (!shareHints || !cacheApi || now() - st.hintsPushedAt < 500) return;
+    st.hintsPushedAt = now();
+    background(cacheApi.put(hintsUrl, new Response(JSON.stringify(st.router.snapshot()), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=5' } })));
+  }
+
+  // ── sending ────────────────────────────────────────────────────────────────────────────────────
+
+  function learn(index: number, load: WireLoad | undefined, busy: boolean): void {
+    const seen = st.router.observeLoad(index, (load ?? null) as Load | null, busy);
+    if (load?.peers?.length) st.router.observePeers(load.peers);
+    if (seen.warm !== null) {
+      st.counters.warms += 1;
+      background(stubAt(seen.warm).warm(uri));
+    }
+    if (busy) pushHints();
+  }
+
+  /**
+   * Tries objects in `order` until one accepts. A busy reply (nothing ran) moves on, within the
+   * retry budget; any other failure is thrown. O(attempts).
+   */
+  /**
+   * Sends to objects until one accepts. Two phases:
+   *   spill  calls marked not-waiting go to the objects in `order`; a full object refuses at once
+   *          (nothing ran), and the call moves to the next, within the retry budget;
+   *   wait   when every object tried is full (or every object is known busy), the call goes to the
+   *          objects in round robin, marked `wait`: the object queues it (bounded) until its
+   *          deadline. At most `attempts` waiting tries, so a saturated pool costs bounded calls.
+   * Any non-busy failure is thrown. O(attempts).
+   */
+  async function attempt<R extends { ok: true; load: WireLoad }>(order: number[], sendTo: (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number }, wait: boolean) => Promise<R | Busy | Failed>, deadline: number, cancelled: { done: boolean }): Promise<{ reply: R; index: number }> {
+    let lastBusy: Busy | null = null;
+    const nextTurn = (): number => {
+      st.turn = (st.turn + 1) % size;
+      return st.turn;
+    };
+    let wait = waitQueue && order.length > 0 && st.router.snapshot().length >= size;
+    let index = wait ? nextTurn() : (order[0] as number);
+    let spilled = 0;
+    let waited = 0;
+    for (let sent = 0; ; sent += 1) {
+      if (cancelled.done) throw new MongoEdgeTimeoutError('superseded by a faster answer');
+      if (sent > 0) st.counters.retries += 1;
+      if (wait) {
+        st.counters.waits += 1;
+        waited += 1;
+      }
+      const reply = await withDeadline(sendTo(stubAt(index), deadline - now(), { pool: prefix, slot: index }, wait), deadline);
+      const busy = !reply.ok && reply.busy;
+      learn(index, reply.load, busy);
+      if (reply.ok) return { reply, index };
       if (!reply.busy) throw MongoEdgeError.fromWire(reply.error, codec.decode);
       lastBusy = reply;
-      if (i + 1 >= order.length || !st.router.allowRetry()) break;
+      if (!wait) {
+        spilled += 1;
+        if (spilled < order.length && st.router.allowRetry()) {
+          index = order[spilled] as number;
+          continue;
+        }
+        if (!waitQueue) break;
+        wait = true; // every object tried is full: queue on the next one in round robin
+      } else if (waited >= attempts || deadline - now() <= 0) {
+        break;
+      }
+      index = nextTurn();
     }
-    const reason = lastBusy && !lastBusy.ok && lastBusy.busy ? lastBusy.reason : 'busy';
-    const retryAfterMs = lastBusy && !lastBusy.ok && lastBusy.busy ? lastBusy.retryAfterMs : 1000;
-    throw new MongoEdgeBusyError(`every pool object tried was busy (${reason})`, retryAfterMs, reason);
+    throw new MongoEdgeBusyError(`every pool object tried was busy (${lastBusy?.reason ?? 'busy'})`, lastBusy?.retryAfterMs ?? 1000, lastBusy?.reason ?? 'busy');
   }
 
-  /** Sends a request: overflow, retry budget, and for reads a hedge after the recent p95. */
-  async function send(request: OpRequest, readOnly: boolean): Promise<unknown> {
-    st.router.onRequest();
-    const deadline = now() + timeoutMs;
-    const order = st.router.order();
-    const primaryOrder = order.slice(0, attempts);
-    if (!readOnly || !hedgeOpts || order.length < 2) return chain(primaryOrder, request, deadline, { done: false });
-
-    st.hedges.tokens = Math.min(10, st.hedges.tokens + hedgeOpts.ratio);
-    if (st.latency.count < hedgeOpts.warmupSamples) return chain(primaryOrder, request, deadline, { done: false });
-    const hedgeAfter = Math.max(hedgeOpts.minMs, st.latency.quantile(hedgeOpts.quantile));
-    const cancelled = { done: false };
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  function record(request: { db: string; calls?: OpCall[]; call?: OpCall }, started: number, outcome: string, index: number, hedged: boolean): void {
+    if (!analytics) return;
     try {
-      // A race: the first answer wins; it fails only when every launched attempt failed.
-      return await new Promise<unknown>((resolve, reject) => {
-        let pending = 1;
-        let firstError: unknown;
-        const fail = (error: unknown): void => {
-          firstError ??= error;
-          pending -= 1;
-          if (pending === 0) reject(firstError);
-        };
-        chain(primaryOrder, request, deadline, cancelled).then(resolve, fail);
-        timer = setTimeout(() => {
-          if (cancelled.done || !takeHedge()) return;
-          pending += 1;
-          // The hedge starts at the next object, so it does not queue behind the slow one.
-          const rotated = order.slice(1).concat(order.slice(0, 1)).slice(0, attempts);
-          chain(rotated, request, deadline, cancelled).then(resolve, fail);
-        }, hedgeAfter);
-      });
-    } finally {
-      cancelled.done = true; // the losing chain stops before its next attempt
-      if (timer !== undefined) clearTimeout(timer);
+      const c = request.calls?.[0] ?? request.call;
+      const op = request.calls && request.calls.length > 1 ? 'batch' : String(c?.op ?? '');
+      analytics.writeDataPoint({ indexes: [cluster], blobs: [request.db, c?.coll ?? '', op, outcome, index >= 0 ? `pool-${index}` : ''], doubles: [now() - started, hedged ? 1 : 0] });
+    } catch {
+      // metrics never break a request
     }
   }
 
-  function collection<T extends object>(dbName: string, name: string): EdgeCollection<T> {
-    const run = (op: Op, args: unknown[]): Promise<unknown> => {
-      const call: OpCall = { coll: name, op, args: codec.encode(trim(args)) };
-      const request: OpRequest = { v: PROTOCOL_VERSION, db: dbName, calls: [call], lane, consolidate, ...(uri ? { uri } : {}) };
-      return send(request, isReadOnly([call], codec.decode));
+  function countFailure(error: unknown): string {
+    if (error instanceof MongoEdgeBusyError) {
+      st.counters.busy += 1;
+      return 'busy';
+    }
+    if (error instanceof MongoEdgeTimeoutError) {
+      st.counters.timeouts += 1;
+      return 'timeout';
+    }
+    st.counters.errors += 1;
+    return 'error';
+  }
+
+  /** One request: placement, ordering, overflow, retry budget, and for reads a hedge. */
+  async function send(request: OpRequest, readOnly: boolean): Promise<unknown> {
+    await resolvePlacement();
+    pullHints();
+    st.counters.calls += 1;
+    st.router.onRequest();
+    const started = now();
+    const deadline = started + timeoutMs;
+    const order = st.router.order();
+    const exec = (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number }, wait: boolean) => stub.execute({ ...request, budgetMs, from, ...(wait ? { wait } : {}) });
+    let hedged = false;
+    let index = -1;
+    try {
+      const canHedge = readOnly && !!hedgeOpts && order.length > 1;
+      if (canHedge) st.hedgeTokens = Math.min(10, st.hedgeTokens + hedgeOpts.ratio);
+      let result: { reply: { ok: true; data: Payload; load: WireLoad }; index: number };
+      if (!canHedge || st.latency.count < hedgeOpts.warmupSamples) {
+        result = await attempt(order.slice(0, attempts), exec, deadline, { done: false });
+      } else {
+        const hedgeAfter = Math.max(hedgeOpts.minMs, st.latency.quantile(hedgeOpts.quantile));
+        const cancelled = { done: false };
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          // A race: the first answer wins; it fails only when every launched attempt failed.
+          result = await new Promise((resolve, reject) => {
+            let pending = 1;
+            let firstError: unknown;
+            const fail = (error: unknown): void => {
+              firstError ??= error;
+              pending -= 1;
+              if (pending === 0) reject(firstError);
+            };
+            attempt(order.slice(0, attempts), exec, deadline, cancelled).then(resolve, fail);
+            timer = setTimeout(() => {
+              if (cancelled.done || st.hedgeTokens < 1) return;
+              st.hedgeTokens -= 1;
+              st.counters.hedges += 1;
+              hedged = true;
+              pending += 1;
+              const rotated = order.slice(1).concat(order.slice(0, 1)).slice(0, attempts);
+              attempt(rotated, exec, deadline, cancelled).then(resolve, fail);
+            }, hedgeAfter);
+          });
+        } finally {
+          cancelled.done = true;
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
+      index = result.index;
+      if (readOnly) st.latency.record(now() - started);
+      record(request, started, 'ok', index, hedged);
+      return codec.decode(result.reply.data);
+    } catch (error) {
+      record(request, started, countFailure(error), index, hedged);
+      throw error;
+    }
+  }
+
+  const base = (dbName: string): { v: number; db: string; lane: string; uri?: string } => ({ v: PROTOCOL_VERSION, db: dbName, lane, ...(uri ? { uri } : {}) });
+
+  function makeCall(target: 'collection' | 'db', coll: string, op: string, rawArgs: unknown[], chain?: ReadonlyArray<[string, unknown[]]>): OpCall {
+    const { args, key } = takeIdempotencyKey(trim(rawArgs));
+    const call: OpCall = { coll, op, args: codec.encode(args) };
+    if (target === 'db') call.target = 'db';
+    if (chain?.length) call.chain = chain.map(([m, a]) => [m, codec.encode(a)]);
+    if (key) call.idempotencyKey = key;
+    return call;
+  }
+
+  // ── cursors ────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * A lazy cursor. Chain methods record steps; nothing is sent until it is awaited, toArray() is
+   * called, or it is iterated. Iterating streams server-side pages from the object that opened the
+   * cursor (outside a transaction); awaiting fetches every document in one round trip.
+   */
+  function cursor<T>(dbName: string, target: 'collection' | 'db', coll: string, op: string, args: unknown[], exec: (call: OpCall) => Promise<unknown>, streaming: boolean): EdgeCursor<T> {
+    const chain: Array<[string, unknown[]]> = [];
+    const transforms: Array<(doc: unknown) => unknown> = [];
+    let pageSize = batchSize;
+    const transform = (doc: unknown): unknown => {
+      let d = doc;
+      for (const f of transforms) d = f(d);
+      return d;
     };
+    const add = (method: string, a: unknown[]): EdgeCursor<T> => {
+      chain.push([method, trim(a)]);
+      return self;
+    };
+    const self: EdgeCursor<T> = {
+      sort: (s, direction) => add('sort', [s, direction]),
+      limit: (n) => add('limit', [n]),
+      skip: (n) => add('skip', [n]),
+      project: <P>(p: Document) => add('project', [p]) as unknown as EdgeCursor<P>,
+      hint: (h) => add('hint', [h]),
+      collation: (c) => add('collation', [c]),
+      comment: (c) => add('comment', [c]),
+      maxTimeMS: (ms) => add('maxTimeMS', [ms]),
+      batchSize: (n) => {
+        pageSize = Math.max(1, Math.floor(n));
+        return add('batchSize', [n]);
+      },
+      allowDiskUse: (allow = true) => add('allowDiskUse', [allow]),
+      min: (m) => add('min', [m]),
+      max: (m) => add('max', [m]),
+      apply: (method, ...a) => add(method, a),
+      map: <U>(fn: (doc: T) => U) => {
+        transforms.push(fn as (d: unknown) => unknown);
+        return self as unknown as EdgeCursor<U>;
+      },
+      toArray: async () => {
+        const docs = (await exec(makeCall(target, coll, op, args, chain))) as unknown[];
+        return (transforms.length ? docs.map(transform) : docs) as T[];
+      },
+      next: async () => {
+        const docs = (await exec(makeCall(target, coll, op, args, [...chain, ['limit', [1]]]))) as unknown[];
+        return docs.length ? (transform(docs[0]) as T) : null;
+      },
+      then(onFulfilled, onRejected) {
+        return self.toArray().then(onFulfilled, onRejected);
+      },
+      [Symbol.asyncIterator]: () => (streaming ? pages(dbName, makeCall(target, coll, op, args, chain), pageSize, transform) : arrayIterator(self.toArray())) as AsyncIterator<T>,
+    };
+    return self;
+  }
+
+  function arrayIterator(all: Promise<unknown[]>): AsyncIterator<unknown> {
+    let items: unknown[] | null = null;
+    let i = 0;
     return {
-      name,
-      findOne: (filter, opts) => run('findOne', [filter ?? {}, opts]) as Promise<T | null>,
-      find: (filter, opts) => run('find', [filter ?? {}, opts]) as Promise<T[]>,
-      aggregate: <R extends Document>(pipeline: Document[], opts?: Options) => run('aggregate', [pipeline, opts]) as Promise<R[]>,
-      countDocuments: (filter, opts) => run('countDocuments', [filter ?? {}, opts]) as Promise<number>,
-      estimatedDocumentCount: (opts) => run('estimatedDocumentCount', [opts]) as Promise<number>,
-      distinct: <V>(key: string, filter?: Filter<T>, opts?: Options) => run('distinct', [key, filter ?? {}, opts]) as Promise<V[]>,
-      insertOne: (doc, opts) => run('insertOne', [doc, opts]) as Promise<InsertOneResult>,
-      insertMany: (docs, opts) => run('insertMany', [docs, opts]) as Promise<InsertManyResult>,
-      updateOne: (filter, update, opts) => run('updateOne', [filter, update, opts]) as Promise<UpdateResult>,
-      updateMany: (filter, update, opts) => run('updateMany', [filter, update, opts]) as Promise<UpdateResult>,
-      replaceOne: (filter, replacement, opts) => run('replaceOne', [filter, replacement, opts]) as Promise<UpdateResult>,
-      deleteOne: (filter, opts) => run('deleteOne', [filter, opts]) as Promise<DeleteResult>,
-      deleteMany: (filter, opts) => run('deleteMany', [filter, opts]) as Promise<DeleteResult>,
-      findOneAndUpdate: (filter, update, opts) => run('findOneAndUpdate', [filter, update, opts]) as Promise<T | null>,
-      findOneAndReplace: (filter, replacement, opts) => run('findOneAndReplace', [filter, replacement, opts]) as Promise<T | null>,
-      findOneAndDelete: (filter, opts) => run('findOneAndDelete', [filter, opts]) as Promise<T | null>,
-      bulkWrite: (operations, opts) => run('bulkWrite', [operations, opts]) as Promise<Document>,
+      async next() {
+        items ??= await all;
+        return i < items.length ? { value: items[i++], done: false } : { value: undefined, done: true };
+      },
     };
+  }
+
+  /**
+   * Streams a server-side cursor page by page. The first page comes with the open (one round trip);
+   * later pages go to the same object, which holds the cursor. Breaking out of the loop closes it;
+   * an abandoned cursor is closed by the object after its idle time. O(page) memory.
+   */
+  function pages(dbName: string, call: OpCall, pageSize: number, transform: (d: unknown) => unknown): AsyncIterator<unknown> {
+    let buffer: unknown[] = [];
+    let i = 0;
+    let cursorId: string | null = null;
+    let stub: MongoObjectStub | null = null;
+    let opened = false;
+    const started = now();
+    return {
+      async next() {
+        while (i >= buffer.length) {
+          if (opened && !cursorId) return { value: undefined, done: true };
+          if (!opened) {
+            opened = true;
+            await resolvePlacement();
+            st.counters.calls += 1;
+            st.router.onRequest();
+            try {
+              const { reply, index } = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.cursorOpen({ ...base(dbName), call, batchSize: pageSize, budgetMs, from, ...(wait ? { wait } : {}) }), now() + timeoutMs, { done: false });
+              stub = stubAt(index);
+              cursorId = reply.cursorId;
+              buffer = codec.decode(reply.docs) as unknown[];
+              record({ db: dbName, call }, started, 'ok', index, false);
+            } catch (error) {
+              record({ db: dbName, call }, started, countFailure(error), -1, false);
+              throw error;
+            }
+          } else {
+            const reply = await withDeadline((stub as MongoObjectStub).cursorNext(cursorId as string, pageSize), now() + timeoutMs, 'page');
+            if (!reply.ok) {
+              cursorId = null;
+              throw replyError(reply, codec.decode);
+            }
+            cursorId = reply.cursorId;
+            buffer = codec.decode(reply.docs) as unknown[];
+          }
+          i = 0;
+        }
+        return { value: transform(buffer[i++]), done: false };
+      },
+      async return() {
+        const id = cursorId;
+        cursorId = null;
+        buffer = [];
+        if (id && stub) background(stub.cursorClose(id));
+        return { value: undefined, done: true };
+      },
+    };
+  }
+
+  // ── collections, databases, transactions ───────────────────────────────────────────────────────
+
+  function collection<T extends object>(dbName: string, name: string, exec: (call: OpCall) => Promise<unknown>, streaming: boolean): EdgeCollection<T> {
+    if (typeof name !== 'string' || !name) throw new TypeError('collection() needs a collection name');
+    const run = <R>(op: string, args: unknown[]): Promise<R> => exec(makeCall('collection', name, op, args)) as Promise<R>;
+    const cur = <R>(op: string, args: unknown[]): EdgeCursor<R> => cursor<R>(dbName, 'collection', name, op, args, exec, streaming);
+    const byName = (method: string, args: unknown[]): unknown => (CURSOR_OPS.has(method) ? cur(method, args) : run(method, args));
+    const api: EdgeCollection<T> = {
+      collectionName: name,
+      findOne: (filter, opts) => run('findOne', [filter ?? {}, opts]),
+      find: (filter, opts) => cur('find', [filter ?? {}, opts]),
+      aggregate: (pipeline, opts) => cur('aggregate', [pipeline, opts]),
+      countDocuments: (filter, opts) => run('countDocuments', [filter ?? {}, opts]),
+      estimatedDocumentCount: (opts) => run('estimatedDocumentCount', [opts]),
+      distinct: (key, filter, opts) => run('distinct', [key, filter ?? {}, opts]),
+      insertOne: (doc, opts) => run('insertOne', [doc, opts]),
+      insertMany: (docs, opts) => run('insertMany', [docs, opts]),
+      updateOne: (f, u, opts) => run('updateOne', [f, u, opts]),
+      updateMany: (f, u, opts) => run('updateMany', [f, u, opts]),
+      replaceOne: (f, r, opts) => run('replaceOne', [f, r, opts]),
+      deleteOne: (f, opts) => run('deleteOne', [f, opts]),
+      deleteMany: (f, opts) => run('deleteMany', [f, opts]),
+      findOneAndUpdate: (f, u, opts) => run('findOneAndUpdate', [f, u, opts]),
+      findOneAndReplace: (f, r, opts) => run('findOneAndReplace', [f, r, opts]),
+      findOneAndDelete: (f, opts) => run('findOneAndDelete', [f, opts]),
+      bulkWrite: (ops, opts) => run('bulkWrite', [ops, opts]),
+      createIndex: (keys, opts) => run('createIndex', [keys, opts]),
+      createIndexes: (specs, opts) => run('createIndexes', [specs, opts]),
+      dropIndex: (index, opts) => run('dropIndex', [index, opts]),
+      dropIndexes: (opts) => run('dropIndexes', [opts]),
+      listIndexes: (opts) => cur('listIndexes', [opts]),
+      indexes: (opts) => run('indexes', [opts]),
+      indexExists: (names, opts) => run('indexExists', [names, opts]),
+      listSearchIndexes: (index, opts) => cur('listSearchIndexes', index === undefined ? [] : [index, opts]),
+      createSearchIndex: (spec) => run('createSearchIndex', [spec]),
+      dropSearchIndex: (index) => run('dropSearchIndex', [index]),
+      rename: (newName, opts) => run('rename', [newName, opts]),
+      drop: (opts) => run('drop', [opts]),
+      options: (opts) => run('options', [opts]),
+      run: (method, ...args) => byName(method, args) as Promise<never>,
+    };
+    return dynamic(api, byName);
+  }
+
+  function dbMethods(dbName: string, exec: (call: OpCall) => Promise<unknown>, streaming: boolean): EdgeDbMethods {
+    const run = <R>(op: string, args: unknown[]): Promise<R> => exec(makeCall('db', '', op, args)) as Promise<R>;
+    const cur = <R>(op: string, args: unknown[]): EdgeCursor<R> => cursor<R>(dbName, 'db', '', op, args, exec, streaming);
+    return {
+      command: (command, opts) => run('command', [command, opts]),
+      aggregate: (pipeline, opts) => cur('aggregate', [pipeline, opts]),
+      listCollections: (filter, opts) => cur('listCollections', [filter ?? {}, opts]),
+      createCollection: (name, opts) => run('createCollection', [name, opts]),
+      dropCollection: (name, opts) => run('dropCollection', [name, opts]),
+      renameCollection: (from, to, opts) => run('renameCollection', [from, to, opts]),
+      stats: (opts) => run('stats', [opts]),
+      run: (method, ...args) => (CURSOR_OPS.has(method) ? cur(method, args) : run(method, args)) as Promise<never>,
+    };
+  }
+
+  function db(dbName: string): EdgeDb {
+    if (typeof dbName !== 'string' || !dbName) throw new TypeError('db() needs a database name');
+    const exec = (call: OpCall): Promise<unknown> => send({ ...base(dbName), consolidate, calls: [call] }, isReadOnly([call], codec.decode));
+    const methods = dbMethods(dbName, exec, true);
+    const api: EdgeDb = {
+      ...methods,
+      databaseName: dbName,
+      collection: <T extends object = Document>(coll: string) => collection<T>(dbName, coll, exec, true),
+      call: (coll, op, ...args) => makeCall('collection', coll, op, args),
+      batch: (calls, { transaction: inTx = false } = {}) => send({ ...base(dbName), calls, transaction: inTx, consolidate: false }, !inTx && isReadOnly(calls, codec.decode)) as Promise<unknown[]>,
+      transaction: (fn, opts) => transaction(dbName, fn, opts),
+    };
+    return dynamic(api, (method, args) => methods.run(method, ...args));
+  }
+
+  /**
+   * Interactive transaction, pinned to the object that began it (the session lives there).
+   * Round trips: 1 to begin, 1 per call, 1 to commit. The object aborts it if no step arrives for
+   * its transactionIdleMs, so a crashed Worker never holds locks for long.
+   */
+  async function transaction<R>(dbName: string, fn: (tx: EdgeTransaction) => Promise<R>, { maxRetries = 3, options: txOptions }: TransactionOptions = {}): Promise<R> {
+    if (typeof fn !== 'function') throw new TypeError('transaction() needs an async callback');
+    await resolvePlacement();
+    for (let round = 0; ; round += 1) {
+      st.counters.calls += 1;
+      st.router.onRequest();
+      const started = now();
+      let began: { reply: { ok: true; txId: string; load: WireLoad }; index: number };
+      try {
+        began = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.txBegin({ ...base(dbName), budgetMs, from, ...(wait ? { wait } : {}), ...(txOptions ? { options: codec.encode(txOptions) } : {}) }), started + timeoutMs, { done: false });
+      } catch (error) {
+        record({ db: dbName }, started, countFailure(error), -1, false);
+        throw error;
+      }
+      const stub = stubAt(began.index);
+      const txId = began.reply.txId;
+      let ended = false;
+      const exec = async (call: OpCall): Promise<unknown> => {
+        if (ended) throw new MongoEdgeError('this transaction has ended; use the tx passed to the current callback', { name: 'MongoEdgeTransactionEnded' });
+        const r = await withDeadline(stub.txExecute(txId, { ...base(dbName), calls: [call], budgetMs: timeoutMs }), now() + timeoutMs);
+        learn(began.index, r.load, false);
+        if (!r.ok) throw replyError(r, codec.decode);
+        return codec.decode(r.data);
+      };
+      const tx: EdgeTransaction = {
+        ...dbMethods(dbName, exec, false),
+        collection: <T extends object = Document>(coll: string) => collection<T>(dbName, coll, exec, false),
+      };
+      try {
+        const result = await fn(tx);
+        for (let tries = 0; ; tries += 1) {
+          const r = await withDeadline(stub.txCommit(txId), now() + timeoutMs, 'commit answer');
+          if (r.ok) {
+            ended = true;
+            record({ db: dbName }, started, 'ok', began.index, false);
+            return result;
+          }
+          const error = replyError(r, codec.decode);
+          // The commit may have applied: committing again is safe and tells us which.
+          if (error.hasErrorLabel('UnknownTransactionCommitResult') && tries < 3) continue;
+          throw error;
+        }
+      } catch (error) {
+        ended = true;
+        background(stub.txAbort(txId));
+        const transient = error instanceof MongoEdgeError && error.hasErrorLabel('TransientTransactionError');
+        if (transient && round < maxRetries) {
+          st.counters.txRetries += 1;
+          await new Promise((r) => setTimeout(r, Math.min(1000, 10 * 2 ** round + Math.random() * 10)));
+          continue;
+        }
+        record({ db: dbName }, started, countFailure(error), began.index, false);
+        throw error;
+      }
+    }
   }
 
   return {
-    db(name: string): EdgeDb {
-      if (typeof name !== 'string' || !name) throw new TypeError('db() needs a database name');
-      return {
-        name,
-        collection: <T extends object = Document>(coll: string) => collection<T>(name, coll),
-        call: (coll, op, ...args) => ({ coll, op, args: codec.encode(trim(args)) }),
-        batch: async (calls, { transaction = false } = {}) => {
-          const request: OpRequest = { v: PROTOCOL_VERSION, db: name, calls, transaction, lane, consolidate: false, ...(uri ? { uri } : {}) };
-          return send(request, !transaction && isReadOnly(calls, codec.decode)) as Promise<unknown[]>;
-        },
-      };
+    db,
+    async keepWarm(count = 1) {
+      await resolvePlacement();
+      const n = Math.max(1, Math.min(Math.floor(count), size));
+      return Promise.all(
+        Array.from({ length: n }, async (_, index) => {
+          st.counters.warms += 1;
+          const r = await stubAt(index)
+            .warm(uri)
+            .catch((e: unknown) => ({ ok: false, ms: 0, error: String(e) }));
+          return { index, ok: r.ok, ms: r.ms };
+        })
+      );
+    },
+    async placement() {
+      await resolvePlacement();
+      return st.resolvedLocation;
     },
     stats() {
       return {
         objects: size,
+        location: st.resolvedLocation,
         p50Ms: st.latency.quantile(0.5),
         p95Ms: st.latency.quantile(0.95),
         samples: st.latency.count,
-        retries: { tokens: st.hedges.tokens },
+        counters: { ...st.counters },
       };
     },
   };
+}
+
+interface CacheLike {
+  match(url: string): Promise<Response | undefined>;
+  put(url: string, response: Response): Promise<void>;
+}
+
+/** The region with the lowest ping round trip; ties go to the faster connect. O(regions). */
+export function pickFastest(results: Readonly<Record<string, ProbeResult>>): string | null {
+  let best: string | null = null;
+  let bestR: ProbeResult | null = null;
+  for (const [hint, r] of Object.entries(results)) {
+    if (!r.ok || !(r.rttMs >= 0)) continue;
+    if (!bestR || r.rttMs < bestR.rttMs || (r.rttMs === bestR.rttMs && r.connectMs < bestR.connectMs)) {
+      best = hint;
+      bestR = r;
+    }
+  }
+  return best;
 }

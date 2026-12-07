@@ -70,3 +70,41 @@ export function manualClock(start = 0) {
   let t = start;
   return { now: () => t, advance: (ms) => (t += ms), set: (ms) => (t = ms) };
 }
+
+/**
+ * A coordinator namespace in memory: one coordinator object per name, every call through
+ * structuredClone like Workers RPC. Pass `define` = defineMongoCoordinator from the build.
+ */
+export function coordinatorNamespace(define, options = {}, env = {}) {
+  const Coordinator = define({ base: class {}, ...options });
+  const instances = new Map();
+  const calls = [];
+  const storage = () => {
+    const m = new Map();
+    return { get: async (k) => structuredClone(m.get(k)), put: async (k, v) => void m.set(k, structuredClone(v)) };
+  };
+  return {
+    instances,
+    calls,
+    down: false,
+    idFromName: (name) => name,
+    get(id) {
+      if (!instances.has(id)) instances.set(id, new Coordinator({ storage: storage() }, env));
+      const obj = instances.get(id);
+      const ns = this;
+      return new Proxy(
+        {},
+        {
+          get: (_, method) =>
+            method === 'then'
+              ? undefined
+              : async (...args) => {
+                  calls.push({ id, method });
+                  if (ns.down) throw new Error('coordinator unreachable');
+                  return structuredClone(await obj[method](...structuredClone(args)));
+                },
+        }
+      );
+    },
+  };
+}

@@ -79,7 +79,8 @@ export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, {
     routers.set(namespace, router);
   }
   const routing = router;
-  const options = location ? { locationHint: location } : undefined;
+  // 'auto' is a db-client feature: the HTTP pool lets Cloudflare place objects instead.
+  const options = location && location !== 'auto' ? { locationHint: location } : undefined;
   const byName = (name: string): StubOf<N> & FetchTarget => namespace.get(namespace.idFromName(name) as never, options) as StubOf<N> & FetchTarget;
   const stub = (index: number): StubOf<N> & FetchTarget => byName(`${prefix}-${index}`);
 

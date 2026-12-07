@@ -3,7 +3,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { MongoClient, BSON, ObjectId } from 'mongodb';
 import { readPoolConfig } from '../../../../dist/index.js';
-import { defineMongoObject, mongoEdge, MongoEdgeError, MongoEdgeBusyError } from '../../../../dist/db/index.js';
+import { defineMongoObject, defineMongoCoordinator, mongoEdge, MongoEdgeError, MongoEdgeBusyError } from '../../../../dist/db/index.js';
 
 export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON, batch: { windowMs: 5, inserts: true } }) {
   /** A custom RPC method next to the pool's own. */
@@ -15,9 +15,25 @@ export class MongoPool extends defineMongoObject({ base: DurableObject, MongoCli
 /** The same pool without the driver's BSON injected, to see what a bundle does by default. */
 export class MongoPoolNoBson extends defineMongoObject({ base: DurableObject, MongoClient }) {}
 
+/** The coordinator every pool object reports to (required in production). */
+export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
+
+/** For the load comparison: identical options, only the shared table differs. */
+export class MongoPoolCoord extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
+
+/** For the load comparison: no shared pool table at all. */
+export class MongoPoolNoBoard extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON, coordinator: false, board: false }) {}
+
+/** For the load comparison: the pool table in a MongoDB collection instead of the coordinator. */
+export class MongoPoolMongoBoard extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON, coordinator: false, board: {} }) {}
+
 interface Env {
   MONGO_POOL: DurableObjectNamespace<MongoPool>;
   MONGO_POOL_NOBSON: DurableObjectNamespace<MongoPoolNoBson>;
+  MONGO_POOL_NOBOARD: DurableObjectNamespace<MongoPoolNoBoard>;
+  MONGO_POOL_MONGOBOARD: DurableObjectNamespace<MongoPoolMongoBoard>;
+  MONGO_POOL_COORD: DurableObjectNamespace<MongoPoolCoord>;
+  MONGO_COORDINATOR: DurableObjectNamespace<MongoCoordinator>;
   MONGODB_URI: string;
 }
 
@@ -106,8 +122,160 @@ export default {
           check('every write either ran once or was refused as busy', ok + busy === 30 && count === ok, { ok, busy, count });
           break;
         }
+        case '/cursor': {
+          const rows = db.collection<{ i: number; run: string }>('stream');
+          await rows.insertMany(Array.from({ length: 1050 }, (_, i) => ({ i, run })));
+          let seen = 0;
+          let inOrder = true;
+          for await (const doc of rows.find({ run }).sort({ i: 1 }).batchSize(100)) {
+            if (doc.i !== seen) inOrder = false;
+            seen += 1;
+          }
+          check('for await streams 1,050 documents in pages, in order', seen === 1050 && inOrder, { seen });
+          let early = 0;
+          for await (const doc of rows.find({ run }).batchSize(10)) {
+            early += 1;
+            if (doc.i >= 14) break;
+          }
+          check('break stops early', early === 15, early);
+          const chained = await rows.find({ run }).sort({ i: -1 }).skip(1).limit(2).project<{ i: number }>({ _id: 0, i: 1 });
+          check('chained sort, skip, limit, project', chained.map((d) => d.i).join() === '1048,1047', chained);
+          const first = await rows.find({ run }).sort({ i: 1 }).next();
+          check('next() returns the first document', first?.i === 0);
+          await new Promise((r) => setTimeout(r, 50));
+          const stats = await env.MONGO_POOL.get(env.MONGO_POOL.idFromName(`mongo-${clusterId(env.MONGODB_URI)}-0`)).stats();
+          check('no server cursor left open', stats.clusters.every((c) => c.cursors === 0), stats.clusters.map((c) => c.cursors));
+          break;
+        }
+        case '/tx': {
+          const acc = db.collection<{ _id: string; bal: number }>(`acc_${run}`);
+          await acc.insertMany([{ _id: 'alice', bal: 100 }, { _id: 'bob', bal: 0 }]);
+          await db.transaction(async (tx) => {
+            const a = tx.collection<{ _id: string; bal: number }>(`acc_${run}`);
+            const from = await a.findOne({ _id: 'alice' });
+            if (!from || from.bal < 30) throw new Error('insufficient');
+            await a.updateOne({ _id: 'alice' }, { $inc: { bal: -30 } });
+            await a.updateOne({ _id: 'bob' }, { $inc: { bal: 30 } });
+          });
+          const bal = (await acc.find({}).sort({ _id: 1 })).map((d) => d.bal);
+          check('transaction commits both writes', bal.join() === '70,30', bal);
+          try {
+            await db.transaction(async (tx) => {
+              await tx.collection(`acc_${run}`).updateOne({ _id: 'alice' }, { $inc: { bal: -70 } });
+              throw new Error('abort me');
+            });
+          } catch {
+            // expected
+          }
+          check('a thrown callback aborts: nothing applied', (await acc.findOne({ _id: 'alice' }))?.bal === 70);
+          const counter = db.collection<{ _id: number; n: number }>(`ctr_${run}`);
+          await counter.insertOne({ _id: 1, n: 0 });
+          await Promise.all(
+            Array.from({ length: 20 }, () =>
+              db.transaction(
+                async (tx) => {
+                  const c = tx.collection<{ _id: number; n: number }>(`ctr_${run}`);
+                  const cur = await c.findOne({ _id: 1 });
+                  await c.updateOne({ _id: 1 }, { $set: { n: (cur?.n ?? 0) + 1 } });
+                },
+                { maxRetries: 50 }
+              )
+            )
+          );
+          const n = (await counter.findOne({ _id: 1 }))?.n;
+          check('20 concurrent read-modify-write transactions: none lost', n === 20, { n, txRetries: edge.stats().counters.txRetries });
+          break;
+        }
+        case '/idem': {
+          const orders = db.collection(`orders_${run}`);
+          const results = await Promise.all(Array.from({ length: 20 }, () => orders.insertOne({ item: 'pen' }, { idempotencyKey: `order-${run}` })));
+          const ids = new Set(results.map((r) => String(r.insertedId)));
+          check('20 simultaneous sends with one key: one document', (await orders.countDocuments({})) === 1 && ids.size === 1, { ids: ids.size });
+          break;
+        }
+        case '/dynamic': {
+          check('db.command ping', (await db.command({ ping: 1 }))['ok'] === 1);
+          const name = `dyn_${run}`;
+          await db.createCollection(name);
+          const c = db.collection(name);
+          check('createIndex', (await c.createIndex({ sku: 1 }, { unique: true })) === 'sku_1');
+          check('listIndexes', (await c.listIndexes()).length === 2);
+          check('an untyped method by name (isCapped)', (await c.run<boolean>('isCapped')) === false);
+          const names = (await db.listCollections({ name }, { nameOnly: true })).map((x) => x['name']);
+          check('listCollections', names.join() === name, names);
+          check('dropCollection', (await db.dropCollection(name)) === true);
+          try {
+            await c.run('watch');
+            check('watch is refused', false);
+          } catch (error) {
+            check('watch is refused with a clear message', /change streams/.test((error as Error).message));
+          }
+          break;
+        }
+        case '/coordinator': {
+          const before = edge.stats().counters;
+          const items = db.collection('coord');
+          for (let round = 0; round < 3; round += 1) {
+            await Promise.all(Array.from({ length: 150 }, (_, i) => items.countDocuments({ i })));
+            await new Promise((r) => setTimeout(r, 1100));
+          }
+          const coord = env.MONGO_COORDINATOR.get(env.MONGO_COORDINATOR.idFromName(`mongo-${clusterId(env.MONGODB_URI)}-coord`));
+          const table = await coord.stats();
+          check('the coordinator has a row per active pool object', table.objects.length >= 1 && table.objects.every((r) => r.pool === 'mongo'), table.objects.map((r) => ({ slot: r.slot, active: r.active, limit: r.limit, colo: r.colo })));
+          const objStats = await env.MONGO_POOL.get(env.MONGO_POOL.idFromName(`mongo-${clusterId(env.MONGODB_URI)}-0`)).stats();
+          check('pool-0 is not degraded', objStats.clusters.every((c) => c.coordinator && !c.coordinator.degraded), objStats.clusters.map((c) => c.coordinator));
+          const after = edge.stats().counters;
+          check('450 calls: no errors, no refusals', after.errors === before.errors && after.busy === before.busy, { errors: after.errors - before.errors, busy: after.busy - before.busy, waits: after.waits - before.waits });
+          break;
+        }
+        case '/board': {
+          const items = db.collection('board');
+          await Promise.all(Array.from({ length: 100 }, (_, i) => items.countDocuments({ i })));
+          await new Promise((r) => setTimeout(r, 1100));
+          await Promise.all(Array.from({ length: 100 }, (_, i) => items.countDocuments({ i })));
+          const boardDb = mongoEdge({ pool: env.MONGO_POOL_MONGOBOARD, uri: env.MONGODB_URI, bson: BSON, ...readPoolConfig(env) }).db('mep_e2e');
+          await Promise.all(Array.from({ length: 100 }, (_, i) => boardDb.collection('board').countDocuments({ i })));
+          await new Promise((r) => setTimeout(r, 1100));
+          await Promise.all(Array.from({ length: 100 }, (_, i) => boardDb.collection('board').countDocuments({ i })));
+          const rows = await db.collection<{ _id: string; slot: number }>('mep_pool').find({}).project<{ _id: string }>({ _id: 1 });
+          const size = Number((env as unknown as Record<string, string>)["POOL_SIZE"] ?? 3);
+          check('pool board: at most one row per object, never growing', rows.length >= 1 && rows.length <= size, { rows: rows.map((r) => r._id) });
+          break;
+        }
+        case '/auto': {
+          const auto = mongoEdge({ pool: env.MONGO_POOL, uri: `${env.MONGODB_URI}${env.MONGODB_URI.includes('?') ? '&' : '?'}appName=auto`, bson: BSON, location: 'auto', waitUntil: (p) => ctx.waitUntil(p) });
+          const hint = await auto.placement();
+          check('location auto measures and picks a region', typeof hint === 'string' && hint.length > 0, hint);
+          check('queries work after placement', (await auto.db('mep_e2e').command({ ping: 1 }))['ok'] === 1);
+          break;
+        }
+        case '/load': {
+          // Mixed load from one invocation; the harness runs several at once. Reports per-call latency.
+          const n = Number(url.searchParams.get('n') ?? 100);
+          const mode = url.searchParams.get('board');
+          const pool = mode === 'off' ? env.MONGO_POOL_NOBOARD : mode === 'mongo' ? env.MONGO_POOL_MONGOBOARD : env.MONGO_POOL_COORD;
+          const e = mongoEdge({ pool, uri: env.MONGODB_URI, bson: BSON, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) });
+          const c = e.db('mep_e2e').collection('load');
+          const lat: number[] = [];
+          let busy = 0;
+          let errors = 0;
+          await Promise.all(
+            Array.from({ length: n }, async (_, i) => {
+              const t = performance.now();
+              try {
+                if (i % 4 === 0) await c.insertOne({ i, run });
+                else await c.find({ run, i: { $lt: 50 } }).limit(10);
+                lat.push(performance.now() - t);
+              } catch (error) {
+                if (error instanceof MongoEdgeBusyError) busy += 1;
+                else errors += 1;
+              }
+            })
+          );
+          return Response.json({ ok: errors === 0, lat, busy, errors, counters: e.stats().counters, checks: [] });
+        }
         default:
-          return new Response('routes: /crud /concurrent /rpc /nobson /busy', { status: 404 });
+          return new Response('routes: /crud /concurrent /rpc /nobson /busy /cursor /tx /idem /dynamic /coordinator /board /auto /load', { status: 404 });
       }
     } catch (error) {
       check('route threw', false, { name: (error as Error)?.name, message: (error as Error)?.message, stack: (error as Error)?.stack?.split('\n').slice(0, 4) });

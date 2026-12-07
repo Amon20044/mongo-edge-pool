@@ -1,19 +1,32 @@
 /**
  * The wire protocol between the Worker client (`mongoEdge`) and the pool object
  * (`defineMongoObject`). Requests and replies are plain objects, so they cross Workers RPC as is;
- * query arguments and results travel as Extended JSON strings so BSON types (ObjectId, Date,
- * Decimal128, Long, Binary) arrive intact.
+ * query arguments and results are encoded by the codec (Extended JSON text by default, or BSON
+ * bytes), so BSON types (ObjectId, Date, Decimal128, Long, Binary) arrive intact.
  *
- * Version 1. A pool object refuses a request with a different `v`, so a deploy that changes the
+ * Version 2. A pool object refuses a request with a different `v`, so a deploy that changes the
  * protocol never mixes versions silently.
  */
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
-/** Reads: safe to share (consolidate) and to send twice (hedge). */
-export const READ_OPS: ReadonlySet<string> = new Set(['findOne', 'find', 'aggregate', 'countDocuments', 'estimatedDocumentCount', 'distinct']);
+/** Reads with no side effects: safe to share (consolidate) and to send twice (hedge). */
+export const READ_OPS: ReadonlySet<string> = new Set([
+  'findOne',
+  'find',
+  'aggregate',
+  'countDocuments',
+  'estimatedDocumentCount',
+  'distinct',
+  'listIndexes',
+  'indexes',
+  'indexExists',
+  'indexInformation',
+  'listCollections',
+  'listSearchIndexes',
+]);
 
-/** Writes: never shared and never hedged; retried on another object only when refused before running. */
+/** Well-known writes. Any method not in READ_OPS is treated as a write, which is the safe default. */
 export const WRITE_OPS: ReadonlySet<string> = new Set([
   'insertOne',
   'insertMany',
@@ -28,16 +41,50 @@ export const WRITE_OPS: ReadonlySet<string> = new Set([
   'bulkWrite',
 ]);
 
+/** Cursor methods a client may chain onto find or aggregate (functions cannot cross the network). */
+export const CURSOR_METHODS: ReadonlySet<string> = new Set([
+  'sort',
+  'limit',
+  'skip',
+  'project',
+  'hint',
+  'collation',
+  'comment',
+  'maxTimeMS',
+  'maxAwaitTimeMS',
+  'batchSize',
+  'min',
+  'max',
+  'returnKey',
+  'showRecordId',
+  'allowDiskUse',
+  'addCursorFlag',
+  'filter',
+  'readConcern',
+  'readPreference',
+]);
+
 export type ReadOp = 'findOne' | 'find' | 'aggregate' | 'countDocuments' | 'estimatedDocumentCount' | 'distinct';
 export type WriteOp = 'insertOne' | 'insertMany' | 'updateOne' | 'updateMany' | 'replaceOne' | 'deleteOne' | 'deleteMany' | 'findOneAndUpdate' | 'findOneAndReplace' | 'findOneAndDelete' | 'bulkWrite';
-export type Op = ReadOp | WriteOp;
+/** Any driver method name: the well-known ones, or any other method of a collection or database. */
+export type Op = ReadOp | WriteOp | (string & {});
 
-/** One collection operation. */
+/** Encoded payload: Extended JSON text, or BSON bytes with a binary codec. */
+export type Payload = string | Uint8Array;
+
+/** One driver call. */
 export interface OpCall {
+  /** 'collection' (default) or 'db' for database-level methods (command, listCollections, …). */
+  target?: 'collection' | 'db' | undefined;
+  /** The collection name (ignored for target 'db'). */
   coll: string;
   op: Op;
   /** The method's arguments, encoded with the codec. */
-  args: string;
+  args: Payload;
+  /** Cursor methods to apply, in order: [method, encoded args]. */
+  chain?: Array<[string, Payload]> | undefined;
+  /** Run this write at most once per key (stored with the result for `idempotencyTtlSec`). */
+  idempotencyKey?: string | undefined;
 }
 
 /** A request from the Worker to a pool object. */
@@ -46,7 +93,7 @@ export interface OpRequest {
   /** The connection string. Optional: without it the object reads its own environment variable. */
   uri?: string | undefined;
   db: string;
-  /** One operation, or several run in order in one round trip (optionally in a transaction). */
+  /** One call, or several run in order in one round trip (optionally in a transaction). */
   calls: OpCall[];
   /** Run `calls` in one transaction. Default false. */
   transaction?: boolean | undefined;
@@ -56,6 +103,26 @@ export interface OpRequest {
   budgetMs?: number | undefined;
   /** Allow identical concurrent reads to share one execution. Default true. */
   consolidate?: boolean | undefined;
+  /**
+   * The caller found every object full: queue (bounded by `budgetMs` and the object's waitQueue)
+   * instead of refusing. Default false: refuse at once, so the caller spills to a free object.
+   */
+  wait?: boolean | undefined;
+  /** Which pool and slot the caller addressed, so the object can publish its load under that name. */
+  from?: { pool: string; slot: number } | undefined;
+}
+
+/** Opens a server-side cursor and returns its first batch. */
+export interface CursorOpenRequest extends Omit<OpRequest, 'calls' | 'transaction' | 'consolidate'> {
+  call: OpCall;
+  /** Documents per batch. Default 100. */
+  batchSize?: number | undefined;
+}
+
+/** Interactive transaction steps. */
+export interface TxBeginRequest extends Omit<OpRequest, 'calls' | 'transaction' | 'consolidate'> {
+  /** Driver transaction options (readConcern, writeConcern, readPreference, maxCommitTimeMS). */
+  options?: Payload | undefined;
 }
 
 /** An object's load, reported on every reply so routers can steer the next request. */
@@ -64,6 +131,12 @@ export interface WireLoad {
   limit: number;
   /** Smoothed queue delay, in ms. */
   queueMs: number;
+  /**
+   * The other objects of the pool as this object last read them from the shared pool board:
+   * [slot, load ratio, age in ms]. Lets every Worker isolate balance on the whole pool's load from
+   * any reply, without extra requests. Absent when the board is off or not read yet.
+   */
+  peers?: Array<[number, number, number]> | undefined;
 }
 
 /** A database error, flattened so it crosses RPC. */
@@ -73,26 +146,40 @@ export interface WireError {
   code?: number | string | undefined;
   codeName?: string | undefined;
   errorLabels?: string[] | undefined;
-  /** Other enumerable, serializable fields (for example keyValue, writeErrors), encoded. */
-  details?: string | undefined;
+  /** Other serializable fields (keyValue, writeErrors, …), encoded. */
+  details?: Payload | undefined;
 }
+
+export type Busy = { ok: false; busy: true; reason: string; retryAfterMs: number; load: WireLoad };
+export type Failed = { ok: false; busy: false; error: WireError; load: WireLoad };
 
 export type OpReply =
   /** Ran. `data` is the encoded result (an array of results for several calls). */
-  | { ok: true; data: string; load: WireLoad }
+  | { ok: true; data: Payload; load: WireLoad }
   /** Refused before anything ran: safe to send to another object. */
-  | { ok: false; busy: true; reason: string; retryAfterMs: number; load: WireLoad }
+  | Busy
   /** Ran, or was rejected as invalid, and failed. Not retried. */
-  | { ok: false; busy: false; error: WireError; load: WireLoad };
+  | Failed;
+
+export type CursorReply = { ok: true; cursorId: string | null; docs: Payload; load: WireLoad } | Busy | Failed;
+export type TxReply = { ok: true; txId: string; load: WireLoad } | Busy | Failed;
 
 /** True when every call is a read without side effects (aggregate with $out or $merge is a write). */
-export function isReadOnly(calls: readonly OpCall[], decode: (s: string) => unknown): boolean {
+export function isReadOnly(calls: readonly OpCall[], decode: (p: Payload) => unknown): boolean {
   for (const c of calls) {
-    if (!READ_OPS.has(c.op)) return false;
+    if (!READ_OPS.has(c.op) || c.idempotencyKey) return false;
     if (c.op === 'aggregate') {
       const [pipeline] = decode(c.args) as [unknown];
       if (Array.isArray(pipeline) && pipeline.some((stage) => stage && typeof stage === 'object' && ('$out' in stage || '$merge' in stage))) return false;
     }
   }
   return true;
+}
+
+/** A Map/consolidation key for a payload: exact for text and bytes. O(size). */
+export function payloadKey(p: Payload): string {
+  if (typeof p === 'string') return p;
+  let out = 'b:';
+  for (let i = 0; i < p.length; i += 8192) out += String.fromCharCode(...p.subarray(i, i + 8192));
+  return out;
 }

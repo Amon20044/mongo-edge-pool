@@ -8,9 +8,16 @@
   "durable_objects": {
     "bindings": [
       { "name": "MONGO_POOL", "class_name": "MongoPool" },
-      { "name": "MONGO_POOL_NOBSON", "class_name": "MongoPoolNoBson" }
+      { "name": "MONGO_POOL_NOBSON", "class_name": "MongoPoolNoBson" },
+      { "name": "MONGO_POOL_NOBOARD", "class_name": "MongoPoolNoBoard" },
+      { "name": "MONGO_POOL_MONGOBOARD", "class_name": "MongoPoolMongoBoard" },
+      { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" },
+      { "name": "MONGO_POOL_COORD", "class_name": "MongoPoolCoord" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoPoolNoBson"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoPoolNoBson"] },
+    { "tag": "v2", "new_sqlite_classes": ["MongoPoolNoBoard", "MongoPoolMongoBoard", "MongoCoordinator", "MongoPoolCoord"] }
+  ],
   "vars": { "POOL_SIZE": "3", "POOL_IDLE_MS": "60000", "POOL_MAX_INFLIGHT": "64" }
 }

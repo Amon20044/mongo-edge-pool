@@ -1,35 +1,57 @@
 /**
- * The pool object: a ready-made Durable Object class that owns the MongoDB client and runs the
- * queries the Worker client (`mongoEdge`) sends it.
+ * The pool object: a ready-made Durable Object class that owns the MongoDB client and runs whatever
+ * the Worker client (`mongoEdge`) sends it: any collection or database method, chained cursors,
+ * server-side cursors read page by page, interactive transactions, and idempotent writes.
  *
  *   execute(request)
- *     1. protocol check and validation          (unknown ops never reach the driver)
- *     2. object full?          → busy reply      (nothing ran: the Worker overflows to the next object)
- *     3. consolidation         identical reads in flight share one execution        O(k) key
- *     4. micro-batching        findOne({ _id }) → one find({ _id: { $in } })         opt-in
- *                              insertOne → one insertMany({ ordered: false })        opt-in
- *     5. gate                  priority lanes, adaptive limit (AIMD) sized to the socket pool, and
- *                              CoDel-style refusal while a standing queue exists → busy reply
- *     6. driver call           find/aggregate results capped at `maxDocuments`
- *     7. reply                 result + this object's load (active, limit, queue delay)
+ *     1. protocol check and validation             (unknown or denied methods never run)
+ *     2. object full?            → busy reply       (nothing ran: the Worker overflows)
+ *     3. idempotent write?       → one transaction records the key with the result
+ *     4. consolidation           identical reads in flight share one execution        O(k)
+ *     5. micro-batching          findOne({ _id }) → one $in query; insertOne → insertMany   opt-in
+ *     6. gate                    priority lanes, AIMD limit sized to the socket pool, CoDel → busy
+ *     7. driver call             any method; cursors collected (capped at maxDocuments)
+ *     8. reply                   result + this object's load (active, limit, queue delay)
  *
- * Everything the class needs is injected: the Durable Object base class, the MongoClient class, and
- * where to read the connection string. MEP itself imports neither `cloudflare:workers` nor `mongodb`.
+ *   cursorOpen / cursorNext / cursorClose   a server-side cursor kept for `cursorIdleMs`
+ *   txBegin / txExecute / txCommit / txAbort an interactive transaction kept for `transactionIdleMs`
+ *   probe / placementGet / placementClaim / placementSet   POOL_LOCATION=auto
+ *
+ * Everything is injected: the Durable Object base class, the MongoClient class, the connection
+ * string. MEP itself imports neither `cloudflare:workers` nor `mongodb`. Every client, cursor and
+ * session belongs to one object instance: Cloudflare ties sockets to the object that opened them.
  */
 import { createPoolHost, type PoolHost } from '../pool/host.js';
 import { readPoolConfig } from '../pool/config.js';
 import { planConnections } from '../pool/budget.js';
 import { edgeClientOptions } from '../mongo.js';
 import { Gate } from '../admission/gate.js';
-import { OverloadError, type Lane } from '../admission/admission.js';
+import { OverloadError, type Lane, type AcquireOptions } from '../admission/admission.js';
 import { SingleFlight } from '../core/single-flight.js';
 import { Batcher } from '../core/batcher.js';
 import { fnv1a } from '../admission/router.js';
+import { whereAmI } from '../timing.js';
+import type { NamespaceLike } from '../pool/pool.js';
+import type { MongoCoordinatorRpc } from './coordinator.js';
 import { ejsonCodec, bsonCodec, type BsonLike, type Codec } from './codec.js';
 import { toWire } from './errors.js';
-import { PROTOCOL_VERSION, READ_OPS, WRITE_OPS, isReadOnly, type OpCall, type OpReply, type OpRequest, type WireLoad } from './protocol.js';
+import {
+  PROTOCOL_VERSION,
+  CURSOR_METHODS,
+  isReadOnly,
+  payloadKey,
+  type CursorOpenRequest,
+  type CursorReply,
+  type OpCall,
+  type OpReply,
+  type OpRequest,
+  type Payload,
+  type TxBeginRequest,
+  type TxReply,
+  type WireLoad,
+} from './protocol.js';
 
-/** The parts of a MongoDB collection the object calls. The official driver's `Collection` fits. */
+/** The parts of a MongoDB collection or database the object calls: any method. */
 export interface CollectionLike {
   [method: string]: unknown;
 }
@@ -38,11 +60,15 @@ export interface CollectionLike {
 export interface DbLike {
   collection(name: string): CollectionLike;
   command?(command: Record<string, unknown>): Promise<unknown>;
+  [method: string]: unknown;
 }
 
 /** The parts of a client session used for transactions. */
 export interface SessionLike {
-  withTransaction<R>(fn: () => Promise<R>): Promise<unknown>;
+  withTransaction<R>(fn: () => Promise<R>, options?: Record<string, unknown>): Promise<unknown>;
+  startTransaction?(options?: Record<string, unknown>): void;
+  commitTransaction?(): Promise<unknown>;
+  abortTransaction?(): Promise<unknown>;
   endSession(): Promise<void>;
 }
 
@@ -60,6 +86,12 @@ export type MongoClientClass = new (uri: string, options?: Record<string, unknow
 /** A Durable Object base class, such as `DurableObject` from `cloudflare:workers`. */
 export type DurableObjectBaseClass = abstract new (ctx: never, env: never) => object;
 
+/** Durable Object storage, as `ctx.storage` provides it. */
+interface StorageLike {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put<T = unknown>(key: string, value: T): Promise<void>;
+}
+
 export interface MicroBatchOptions {
   /** How long a batch stays open, in ms. Default 2. */
   windowMs?: number | undefined;
@@ -69,6 +101,17 @@ export interface MicroBatchOptions {
   findById?: boolean | undefined;
   /** Coalesce insertOne(doc) into one insertMany({ ordered: false }). Default false. */
   inserts?: boolean | undefined;
+}
+
+export interface PoolBoardOptions {
+  /** Collection that holds one row per pool object. Created on first write. Default 'mep_pool'. */
+  collection?: string | undefined;
+  /** Database of that collection. Default: the database of the first request. */
+  db?: string | undefined;
+  /** Least time between two updates by one object, in ms. Default 1000. */
+  intervalMs?: number | undefined;
+  /** Rows older than this are ignored, in ms; a TTL index removes rows of objects gone for an hour. Default 5000. */
+  freshMs?: number | undefined;
 }
 
 export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableObjectBaseClass> {
@@ -84,12 +127,46 @@ export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableOb
   lanes?: readonly Lane[] | undefined;
   /** Refuse new work while a standing queue longer than this exists, in ms (CoDel). null turns it off. Default 10. */
   targetDelayMs?: number | null | undefined;
-  /** Largest number of documents a find or aggregate may return. Default 10000. */
+  /** Largest number of documents one collected cursor (find, aggregate, …) may return. Default 10000. */
   maxDocuments?: number | undefined;
   /** Share identical concurrent reads. Default true. */
   consolidate?: boolean | undefined;
   /** Micro-batching. Default off. */
   batch?: MicroBatchOptions | false | undefined;
+  /** Methods that may not be called. 'watch' is always refused (change streams need a long-lived connection). */
+  deny?: readonly string[] | undefined;
+  /** A server-side cursor with no reads for this long is closed, in ms. Default 30000. */
+  cursorIdleMs?: number | undefined;
+  /** An interactive transaction with no calls for this long is aborted, in ms. Default 30000. */
+  transactionIdleMs?: number | undefined;
+  /** Collection that records idempotency keys. Default 'mep_idempotency'. */
+  idempotencyCollection?: string | undefined;
+  /** How long an idempotency key is kept, in seconds (a TTL index). Default 86400. */
+  idempotencyTtlSec?: number | undefined;
+  /**
+   * The binding of the pool coordinator (`defineMongoCoordinator`). Required: without it every
+   * request fails with MongoEdgeConfigError, so a missing binding is caught on the first deploy.
+   * Objects send it a heartbeat at most once per `beatMs` while they have traffic, never on the
+   * request path; it returns the other objects' load and, with a global budget, a lease.
+   * Default 'MONGO_COORDINATOR'. `false` runs without one (tests, local experiments; not for
+   * production): no global budget, and the pool table falls back to the MongoDB board.
+   */
+  coordinator?: string | false | undefined;
+  /** Least time between two heartbeats of one object, in ms. Default 1000. */
+  beatMs?: number | undefined;
+  /**
+   * The MongoDB pool board: each object keeps one row with its load in a collection of your
+   * database (one row per object, updated in place) and reads the others'. Used when there is no
+   * coordinator; with one, pass board options to mirror the table into MongoDB as well.
+   * Default: on without a coordinator, off with one. false turns it off.
+   */
+  board?: PoolBoardOptions | false | undefined;
+  /**
+   * When every object is full, Workers send their call to one object marked `wait` (in rotation)
+   * instead of failing; the object queues up to this many times maxInFlight more, each bounded by
+   * its deadline. 0 turns waiting off (full means refused). Default 8.
+   */
+  waitQueue?: number | undefined;
   /** The driver's BSON (`import { BSON } from 'mongodb'`), so values use the driver's classes. Optional. */
   bson?: BsonLike | undefined;
   /** Encoding of arguments and results. Must match the client's. Default relaxed Extended JSON. */
@@ -97,6 +174,8 @@ export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableOb
 }
 
 export interface MongoObjectStats {
+  /** The Cloudflare location this object runs in (for example "FRA"), once known. */
+  colo: string | null;
   clusters: Array<{
     cluster: string;
     active: number;
@@ -106,13 +185,44 @@ export interface MongoObjectStats {
     gate: ReturnType<Gate['stats']>;
     consolidated: number;
     batched: { batches: number; items: number };
+    cursors: number;
+    transactions: number;
+    /** The coordinator heartbeat: permits granted (null: no budget), and whether it is failing. */
+    coordinator: { granted: number | null; degraded: boolean; error: string | null } | null;
   }>;
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  colo: string | null;
+  /** Time to open a connection (TCP, TLS, auth), in ms. */
+  connectMs: number;
+  /** Best of three pings on the open connection, in ms. */
+  rttMs: number;
+  error?: string;
+}
+
+export interface Placement {
+  hint: string | null;
+  at: number;
+  results?: Record<string, ProbeResult> | undefined;
 }
 
 /** The RPC methods of a pool object, as the Worker client calls them. */
 export interface MongoObjectRpc {
   execute(request: OpRequest): Promise<OpReply>;
+  cursorOpen(request: CursorOpenRequest): Promise<CursorReply>;
+  cursorNext(cursorId: string, batchSize?: number): Promise<CursorReply>;
+  cursorClose(cursorId: string): Promise<boolean>;
+  txBegin(request: TxBeginRequest): Promise<TxReply>;
+  txExecute(txId: string, request: OpRequest): Promise<OpReply>;
+  txCommit(txId: string): Promise<OpReply>;
+  txAbort(txId: string): Promise<boolean>;
   warm(uri?: string): Promise<{ ok: boolean; ms: number; error?: string }>;
+  probe(uri?: string): Promise<ProbeResult>;
+  placementGet(): Promise<Placement | null>;
+  placementClaim(token: string, leaseMs?: number): Promise<{ hint?: string | null; claimed?: boolean; wait?: boolean }>;
+  placementSet(placement: Placement): Promise<boolean>;
 }
 
 export interface MongoObject extends MongoObjectRpc {
@@ -120,52 +230,120 @@ export interface MongoObject extends MongoObjectRpc {
   fetch(request: Request): Promise<Response>;
 }
 
-/** Where `options` (the method's options argument) sits in each method's arguments. */
+/** Where the options argument sits in each well-known method; others take options last. */
 const OPTIONS_INDEX: Readonly<Record<string, number>> = {
   findOne: 1, find: 1, aggregate: 1, countDocuments: 1, estimatedDocumentCount: 0, distinct: 2,
   insertOne: 1, insertMany: 1, updateOne: 2, updateMany: 2, replaceOne: 2, deleteOne: 1, deleteMany: 1,
-  findOneAndUpdate: 2, findOneAndReplace: 2, findOneAndDelete: 1, bulkWrite: 1,
+  findOneAndUpdate: 2, findOneAndReplace: 2, findOneAndDelete: 1, bulkWrite: 1, createIndex: 1,
+  createIndexes: 1, dropIndex: 1, listIndexes: 0, command: 1, listCollections: 1, createCollection: 1,
+  dropCollection: 1, drop: 0,
 };
+
+/** Never callable: change streams hold a connection open for the stream, which a hibernating pool cannot. */
+const ALWAYS_DENIED = new Set(['watch', 'constructor']);
 
 interface Runtime {
   host: PoolHost<MongoClientLike>;
   gate: Gate;
-  flights: SingleFlight<string>;
-  finder: Batcher<{ id: unknown }, string> | null;
-  inserter: Batcher<{ doc: Record<string, unknown> }, string> | null;
+  flights: SingleFlight<Payload>;
+  finder: Batcher<{ id: unknown }, Payload> | null;
+  inserter: Batcher<{ doc: Record<string, unknown> }, Payload> | null;
   maxPoolSize: number;
+  ttlIndexed: Set<string>;
+  board: BoardState;
+  /** fnv1a of the connection string: names this cluster's coordinator. */
+  cluster: string;
+  coord: CoordState;
+}
+
+/** Per runtime: the coordinator heartbeat and the lease it returned. */
+interface CoordState {
+  lastAt: number;
+  running: boolean;
+  epoch: number | undefined;
+  /** Permits granted, or null without a budget. */
+  granted: number | null;
+  failures: number;
+  retryAt: number;
+  lastError: string | null;
+}
+
+/** Per runtime: the last board read, and whether a sync is running. */
+interface BoardState {
+  db: string | null;
+  syncedAt: number;
+  running: boolean;
+  peers: Array<[number, number, number]>;
+  readAt: number;
+  /** After an error (for example no write permission), the board rests until this time. */
+  restUntil: number;
+  indexed: boolean;
+}
+
+/** A value with an idle timeout: touched on use, expired (and cleaned up) when idle. */
+interface Held<T> {
+  value: T;
+  rt: Runtime;
+  lane: string;
+  timer: ReturnType<typeof setTimeout> | null;
+  release: () => void;
 }
 
 type Env = Record<string, unknown>;
+type AsyncCursor = AsyncIterable<unknown> & { close?(): Promise<void> };
+type TxValue = { session: SessionLike; client: MongoClientLike; db: string };
 
 /**
- * Returns the pool object class. Export it from your Worker and bind it as a Durable Object.
+ * Returns the pool object class. Extend it with a class of your own, export it from your Worker,
+ * and bind it as a Durable Object.
  *
  * ```ts
  * import { DurableObject } from 'cloudflare:workers';
- * import { MongoClient } from 'mongodb';
+ * import { MongoClient, BSON } from 'mongodb';
  * import { defineMongoObject } from 'mongo-edge-pool/db';
  *
- * // A real class: name it in Wrangler, type the binding as DurableObjectNamespace<MongoPool>,
- * // and add your own RPC methods if you like.
- * export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient }) {}
+ * export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
  * ```
  *
- * The returned class keeps the base class's instance type (for example Cloudflare's Durable Object
- * brand), so typed bindings and `wrangler types` work.
+ * The returned class keeps the base class's instance type (Cloudflare's Durable Object brand), so
+ * `DurableObjectNamespace<MongoPool>` and `wrangler types` work, and you can add RPC methods.
  */
 export function defineMongoObject<B extends DurableObjectBaseClass>(options: MongoObjectOptions<B>): new (ctx: ConstructorParameters<B>[0], env: ConstructorParameters<B>[1]) => InstanceType<B> & MongoObject {
-  const { base, MongoClient, uriVar = 'MONGODB_URI', clientOptions = {}, lanes, targetDelayMs = 10, maxDocuments = 10_000, consolidate = true, batch = false, bson } = options;
-  const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
+  const {
+    base,
+    MongoClient,
+    uriVar = 'MONGODB_URI',
+    clientOptions = {},
+    lanes,
+    targetDelayMs = 10,
+    maxDocuments = 10_000,
+    consolidate = true,
+    batch = false,
+    deny = [],
+    cursorIdleMs = 30_000,
+    transactionIdleMs = 30_000,
+    idempotencyCollection = 'mep_idempotency',
+    idempotencyTtlSec = 86_400,
+    board,
+    coordinator = 'MONGO_COORDINATOR',
+    beatMs = 1000,
+    waitQueue = 8,
+    bson,
+  } = options;
+  const boardSpec = board === false || (board === undefined && coordinator !== false) ? null : (board ?? {});
+  const boardOpts = boardSpec ? { collection: boardSpec.collection ?? 'mep_pool', db: boardSpec.db, intervalMs: boardSpec.intervalMs ?? 1000, freshMs: boardSpec.freshMs ?? 5000 } : null;
+  const peersFreshMs = boardOpts?.freshMs ?? 5000;
   if (typeof MongoClient !== 'function') throw new TypeError('defineMongoObject needs the MongoClient class');
+  const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
+  const denied = new Set([...ALWAYS_DENIED, ...deny]);
   const Base = base as unknown as new (ctx: unknown, env: unknown) => object;
+  const invalid = (message: string): Error => Object.assign(new Error(message), { name: 'MongoEdgeInvalidRequest' });
 
   /**
    * One runtime (client, gate, batchers) per cluster per Durable Object instance, never per isolate:
-   * Cloudflare ties sockets to the Durable Object that opened them, and another object in the same
-   * isolate may not use them ("Cannot perform I/O on behalf of a different Durable Object").
+   * Cloudflare ties sockets to the Durable Object that opened them.
    */
-  function runtimeFor(runtimes: Map<string, Runtime>, uri: string, env: Env): Runtime {
+  function runtimeFor(runtimes: Map<string, Runtime>, uri: string, env: Env, onClosed?: (rt: Runtime) => void): Runtime {
     const existing = runtimes.get(uri);
     if (existing) return existing;
     const config = readPoolConfig(env);
@@ -181,11 +359,12 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       idleMs: config.idleMs,
       maxInFlight: config.maxInFlight,
       timing: false,
+      onEvent: (event) => {
+        if (event.type === 'closed') onClosed?.(rt);
+      },
     });
-    // The gate admits as many operations as there are sockets, so nothing queues invisibly in the
-    // driver; AIMD lowers that when the database slows down.
     const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: maxPoolSize, min: 1, max: maxPoolSize }, targetDelayMs });
-    const rt: Runtime = { host, gate, flights: new SingleFlight<string>(), finder: null, inserter: null, maxPoolSize };
+    const rt: Runtime = { host, gate, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), board: { db: boardOpts?.db ?? null, syncedAt: -Infinity, running: false, peers: [], readAt: -Infinity, restUntil: 0, indexed: false }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, failures: 0, retryAt: 0, lastError: null } };
     if (batch) {
       const windowMs = batch.windowMs ?? 2;
       const maxSize = batch.maxSize ?? 100;
@@ -197,23 +376,24 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   }
 
   /** One batched find for many findOne({ _id }) calls. key = db \0 coll \0 lane \0 projection. */
-  async function findByIds(rt: Runtime, key: string, items: Array<{ id: unknown }>): Promise<Array<string | Error>> {
+  async function findByIds(rt: Runtime, key: string, items: Array<{ id: unknown }>): Promise<Array<Payload | Error>> {
     const [db, coll, lane, projectionText] = key.split('\0') as [string, string, string, string];
     const projection = codec.decode(projectionText) as Record<string, unknown> | null;
     const ids = items.map((i) => i.id);
     const docs = await rt.host.run((client) =>
       rt.gate.run(lane, async () => {
-        const find = client.db(db).collection(coll)['find'] as (f: unknown, o?: unknown) => { toArray(): Promise<Array<Record<string, unknown>>> };
-        return find.call(client.db(db).collection(coll), { _id: { $in: ids } }, projection ? { projection } : undefined).toArray();
+        const collection = client.db(db).collection(coll);
+        const find = collection['find'] as (f: unknown, o?: unknown) => { toArray(): Promise<Array<Record<string, unknown>>> };
+        return find.call(collection, { _id: { $in: ids } }, projection ? { projection } : undefined).toArray();
       })
     );
     const byId = new Map<string, Record<string, unknown>>();
-    for (const doc of docs) byId.set(codec.encode(doc['_id']), doc);
-    return items.map((i) => codec.encode(byId.get(codec.encode(i.id)) ?? null));
+    for (const doc of docs) byId.set(payloadKey(codec.encode(doc['_id'])), doc);
+    return items.map((i) => codec.encode(byId.get(payloadKey(codec.encode(i.id))) ?? null));
   }
 
   /** One insertMany for many insertOne calls; a duplicate key fails only its own caller. */
-  async function insertMany(rt: Runtime, key: string, items: Array<{ doc: Record<string, unknown> }>): Promise<Array<string | Error>> {
+  async function insertMany(rt: Runtime, key: string, items: Array<{ doc: Record<string, unknown> }>): Promise<Array<Payload | Error>> {
     const [db, coll, lane] = key.split('\0') as [string, string, string];
     const docs = items.map((i) => i.doc);
     const failed = new Map<number, Error>();
@@ -232,61 +412,306 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
         }
       })
     );
-    // The driver sets _id on each document it inserts.
     return items.map((i, index) => failed.get(index) ?? codec.encode({ acknowledged: true, insertedId: i.doc['_id'] }));
   }
 
-  /** Runs one call on the driver. find and aggregate return arrays, capped at maxDocuments. */
-  async function perform(client: MongoClientLike, db: string, call: OpCall, args: unknown[]): Promise<unknown> {
-    const collection = client.db(db).collection(call.coll);
-    const method = collection[call.op];
-    if (typeof method !== 'function') throw Object.assign(new Error(`${call.op} is not available on this client`), { name: 'MongoEdgeUnsupported' });
-    if (call.op === 'find' || call.op === 'aggregate') {
-      const cursor = method.apply(collection, args) as AsyncIterable<unknown> & { close?(): Promise<void> };
-      const out: unknown[] = [];
-      for await (const doc of cursor) {
-        if (out.length >= maxDocuments) {
-          await cursor.close?.();
-          throw Object.assign(new Error(`more than ${maxDocuments} documents; add a limit or paginate`), { name: 'MongoEdgeResultTooLarge' });
-        }
-        out.push(doc);
-      }
-      return out;
-    }
-    return method.apply(collection, args);
+  /** Puts `session` into a method's options argument. */
+  function withSession(op: string, args: unknown[], session: SessionLike): unknown[] {
+    const out = [...args];
+    const at = OPTIONS_INDEX[op] ?? out.length;
+    while (out.length < at) out.push(undefined);
+    out[at] = { ...((out[at] as Record<string, unknown> | undefined) ?? {}), session };
+    return out;
   }
 
-  /** Decodes and validates one call's arguments. */
-  function argsOf(call: OpCall): unknown[] {
-    if (!READ_OPS.has(call.op) && !WRITE_OPS.has(call.op)) throw Object.assign(new Error(`unknown operation ${String(call.op)}`), { name: 'MongoEdgeInvalidRequest' });
-    if (typeof call.coll !== 'string' || !call.coll) throw Object.assign(new Error('collection name required'), { name: 'MongoEdgeInvalidRequest' });
-    const args = codec.decode(call.args);
-    if (!Array.isArray(args)) throw Object.assign(new Error('arguments must be an array'), { name: 'MongoEdgeInvalidRequest' });
-    return args;
+  /** Reads a cursor into an array, refusing more than maxDocuments. */
+  async function collect(cursor: AsyncCursor): Promise<unknown[]> {
+    const out: unknown[] = [];
+    for await (const doc of cursor) {
+      if (out.length >= maxDocuments) {
+        await cursor.close?.();
+        throw Object.assign(new Error(`more than ${maxDocuments} documents; add a limit, or iterate with for await`), { name: 'MongoEdgeResultTooLarge' });
+      }
+      out.push(doc);
+    }
+    return out;
+  }
+
+  /** Calls any method; applies a cursor chain; returns a cursor (raw) or the awaited result. */
+  async function invoke(client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike | null): Promise<{ cursor: AsyncCursor } | { value: unknown }> {
+    const op = String(call.op);
+    if (!op || op.startsWith('_') || denied.has(op)) throw invalid(op === 'watch' ? 'watch (change streams) is not supported: it needs a connection that stays open; use a server or a container' : `${op} is not allowed`);
+    const target = call.target === 'db' ? (client.db(db) as unknown as CollectionLike) : client.db(db).collection(call.coll);
+    const method = target[op];
+    if (typeof method !== 'function') throw invalid(`${call.target === 'db' ? 'db' : 'collection'}.${op} is not a method of this driver`);
+    let result: unknown = method.apply(target, session ? withSession(op, args, session) : args);
+    for (const [m, encoded] of call.chain ?? []) {
+      if (!CURSOR_METHODS.has(m)) throw invalid(`cursor.${m} is not allowed`);
+      const fn = (result as Record<string, unknown> | null)?.[m];
+      if (typeof fn !== 'function') throw invalid(`${op}() did not return a cursor with ${m}()`);
+      const chainArgs = codec.decode(encoded);
+      result = (fn as (...a: unknown[]) => unknown).apply(result, Array.isArray(chainArgs) ? chainArgs : [chainArgs]);
+    }
+    const isCursor = !!result && typeof result === 'object' && typeof (result as AsyncCursor)[Symbol.asyncIterator] === 'function' && typeof (result as { then?: unknown }).then !== 'function';
+    if (isCursor) return { cursor: result as AsyncCursor };
+    return { value: plain(await result) };
+  }
+
+  /**
+   * Driver handles cannot cross the network: a Collection becomes `{ name, namespace }` and a Db
+   * becomes `{ name }` (createCollection, rename, collections). Other values pass unchanged. O(n).
+   */
+  function plain(value: unknown): unknown {
+    if (Array.isArray(value)) return value.some(isHandle) ? value.map(plain) : value;
+    if (!isHandle(value)) return value;
+    const v = value as { collectionName?: string; namespace?: string; databaseName?: string };
+    return typeof v.collectionName === 'string' ? { name: v.collectionName, namespace: v.namespace } : { name: v.databaseName };
+  }
+  function isHandle(value: unknown): boolean {
+    if (!value || typeof value !== 'object') return false;
+    const v = value as { collectionName?: unknown; databaseName?: unknown; find?: unknown; collection?: unknown };
+    return (typeof v.collectionName === 'string' && typeof v.find === 'function') || (typeof v.databaseName === 'string' && typeof v.collection === 'function');
+  }
+
+  /** Runs one call to completion and returns its plain result (cursors collected). */
+  async function perform(client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike | null = null): Promise<unknown> {
+    const out = await invoke(client, db, call, args, session);
+    return 'cursor' in out ? collect(out.cursor) : out.value;
+  }
+
+  function encodeResult(value: unknown): Payload {
+    try {
+      return codec.encode(value);
+    } catch (error) {
+      throw Object.assign(new Error(`the result cannot be sent back (${(error as Error)?.message ?? error}); return plain data`), { name: 'MongoEdgeUnserializable' });
+    }
+  }
+
+  /** A stored result: text as is; bytes come back as a BSON Binary (its used length is `position`). */
+  function storedPayload(r: unknown): Payload {
+    if (typeof r === 'string' || r instanceof Uint8Array) return r;
+    const b = r as { buffer?: unknown; position?: unknown } | null;
+    if (b && b.buffer instanceof Uint8Array) return typeof b.position === 'number' ? b.buffer.subarray(0, b.position) : b.buffer;
+    return codec.encode(null);
+  }
+
+  /** A write that runs at most once per key: the key and the encoded result are stored in the same transaction. */
+  async function idempotent(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[]): Promise<Payload> {
+    if (typeof client.startSession !== 'function') throw invalid('idempotency keys need sessions (a replica set)');
+    const store = client.db(db).collection(idempotencyCollection);
+    if (!rt.ttlIndexed.has(db)) {
+      rt.ttlIndexed.add(db);
+      // Background, best effort: the TTL index removes old keys; lookups use _id and do not need it.
+      void (store['createIndex'] as (k: unknown, o: unknown) => Promise<unknown>).call(store, { at: 1 }, { expireAfterSeconds: idempotencyTtlSec }).catch(() => rt.ttlIndexed.delete(db));
+    }
+    const key = call.idempotencyKey as string;
+    const session = client.startSession();
+    let payload: Payload | null = null;
+    try {
+      await session.withTransaction(async () => {
+        payload = null;
+        const prev = (await (store['findOne'] as (f: unknown, o: unknown) => Promise<unknown>).call(store, { _id: key }, { session })) as { result?: unknown } | null;
+        if (prev) {
+          payload = storedPayload(prev.result);
+          return;
+        }
+        const encoded = encodeResult(await perform(client, db, call, args, session));
+        await (store['insertOne'] as (d: unknown, o: unknown) => Promise<unknown>).call(store, { _id: key, op: call.op, coll: call.coll, result: encoded, at: new Date() }, { session });
+        payload = encoded;
+      });
+    } catch (error) {
+      // Two requests with the same key at once: the loser's key insert hits a duplicate key once the
+      // winner has committed. The winner's result is stored; return it.
+      const e = error as { code?: unknown; message?: unknown };
+      if (e.code !== 11000 || !String(e.message).includes(idempotencyCollection)) throw error;
+      const prev = (await (store['findOne'] as (f: unknown) => Promise<unknown>).call(store, { _id: key })) as { result?: unknown } | null;
+      if (!prev) throw error;
+      payload = storedPayload(prev.result);
+    } finally {
+      await session.endSession();
+    }
+    return payload ?? codec.encode(null);
   }
 
   /** findOne({ _id: value }) with at most a projection that keeps _id: eligible for batching. */
-  function byIdTarget(args: unknown[]): { id: unknown; projection: unknown } | null {
+  function byIdTarget(call: OpCall, args: unknown[]): { id: unknown; projection: unknown } | null {
+    if (call.target === 'db' || call.chain?.length || call.idempotencyKey) return null;
     const [filter, opts] = args as [Record<string, unknown> | undefined, Record<string, unknown> | undefined];
     if (!filter || typeof filter !== 'object' || Array.isArray(filter)) return null;
     const keys = Object.keys(filter);
     if (keys.length !== 1 || keys[0] !== '_id') return null;
     const id = filter['_id'];
-    if (id && typeof id === 'object' && Object.keys(id).some((k) => k.startsWith('$'))) return null; // an operator, not a value
+    if (id && typeof id === 'object' && Object.keys(id).some((k) => k.startsWith('$'))) return null;
     if (opts && Object.keys(opts).some((k) => k !== 'projection')) return null;
     const projection = opts?.['projection'] as Record<string, unknown> | undefined;
     if (projection && (projection['_id'] === 0 || projection['_id'] === false)) return null;
     return { id, projection: projection ?? null };
   }
 
+  function argsOf(call: OpCall): unknown[] {
+    if (!call || typeof call.op !== 'string' || !call.op) throw invalid('operation name required');
+    if (call.op.startsWith('_') || denied.has(call.op)) throw invalid(call.op === 'watch' ? 'watch (change streams) is not supported: it needs a connection that stays open; use a server or a container' : `${call.op} is not allowed`);
+    for (const [m] of call.chain ?? []) if (!CURSOR_METHODS.has(m)) throw invalid(`cursor.${m} is not allowed`);
+    if (call.target !== 'db' && (typeof call.coll !== 'string' || !call.coll)) throw invalid('collection name required');
+    const args = codec.decode(call.args);
+    if (!Array.isArray(args)) throw invalid('arguments must be an array');
+    return args;
+  }
+
+  /**
+   * Publishes this object's load and reads the others', at most once per interval, never on the
+   * request path: the caller does not await it, and a failure only rests the board for a minute.
+   * Cost per object: 2 small commands per interval while it has traffic, nothing when idle.
+   * Rows: one per object (`_id: pool:slot`), so writers never contend on one document.
+   */
+  function syncBoard(rt: Runtime, me: { pool: string; slot: number }, waitUntil: ((p: Promise<unknown>) => void) | null): void {
+    const b = rt.board;
+    const t = Date.now();
+    if (!boardOpts || !b.db || b.running || t < b.restUntil || t - b.syncedAt < boardOpts.intervalMs) return;
+    b.running = true;
+    b.syncedAt = t;
+    const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+    const work = rt.host
+      .run(async (client) => {
+        const coll = client.db(b.db as string).collection(boardOpts.collection);
+        const call = <R>(m: string, ...a: unknown[]): Promise<R> => (coll[m] as (...x: unknown[]) => Promise<R>).apply(coll, a);
+        if (!b.indexed) {
+          b.indexed = true;
+          void call('createIndex', { at: 1 }, { expireAfterSeconds: 3600 }).catch(() => (b.indexed = false));
+        }
+        const since = new Date(t - boardOpts.freshMs);
+        const [, rows] = await Promise.all([
+          call('updateOne', { _id: `${me.pool}:${me.slot}` }, { $set: { pool: me.pool, slot: me.slot, ...load, at: new Date(t) } }, { upsert: true }),
+          (coll['find'] as (f: unknown, o: unknown) => { toArray(): Promise<Array<{ slot?: unknown; active?: unknown; limit?: unknown; at?: unknown }>> })
+            .call(coll, { pool: me.pool, at: { $gte: since } }, { projection: { _id: 0, slot: 1, active: 1, limit: 1, at: 1 } })
+            .toArray(),
+        ]);
+        const read = Date.now();
+        b.peers = [];
+        for (const r of rows) {
+          if (typeof r.slot !== 'number' || r.slot === me.slot || typeof r.active !== 'number' || typeof r.limit !== 'number' || !(r.limit > 0)) continue;
+          const at = r.at instanceof Date ? r.at.getTime() : Number(r.at);
+          b.peers.push([r.slot, Math.round((r.active / r.limit) * 1000) / 1000, Math.max(0, read - at)]);
+        }
+        b.readAt = read;
+      })
+      .catch(() => {
+        b.restUntil = Date.now() + 60_000;
+      })
+      .finally(() => {
+        b.running = false;
+      });
+    waitUntil?.(work);
+  }
+
+  /**
+   * A request marked `wait` comes from a Worker that found every object full: instead of refusing at
+   * maxInFlight, the object queues it (up to `waitQueue` × maxInFlight more), bounded by its
+   * deadline, and skips the CoDel refusal. Requests not marked `wait` are refused at once, so they
+   * spill to a free object first.
+   */
+  const admitOptions = (rt: Runtime, request: { wait?: boolean | undefined }): { extra: number } | undefined => (request.wait ? { extra: rt.host.limit * waitQueue } : undefined);
+  const gateOptions = (request: { wait?: boolean | undefined; budgetMs?: number | undefined }): AcquireOptions => ({ timeoutMs: request.budgetMs ?? 30_000, patient: request.wait === true });
+
+  const abortTx = async (h: Held<TxValue>): Promise<void> => {
+    await h.value.session.abortTransaction?.();
+    await h.value.session.endSession();
+  };
+  const closeCursor = async (h: Held<{ cursor: AsyncCursor }>): Promise<void> => {
+    await h.value.cursor.close?.();
+  };
+
   const PoolObject = class MongoPoolObject extends Base implements MongoObject {
     private readonly vars: Env;
+    private readonly storage: StorageLike | null;
     /** This object's clients, one per cluster. Never shared with another object. */
     private readonly runtimes = new Map<string, Runtime>();
+    private readonly cursors = new Map<string, Held<{ cursor: AsyncCursor }>>();
+    private readonly txs = new Map<string, Held<TxValue>>();
+    private claim: { token: string; until: number } | null = null;
+    /** The pool and slot Workers address this object by (learned from requests). */
+    private me: { pool: string; slot: number } | null = null;
+    private readonly keepAlive: ((p: Promise<unknown>) => void) | null;
+    /** The coordinator namespace, or null when running without one. */
+    private readonly coordNs: NamespaceLike<unknown> | null;
+    private readonly configError: Error | null;
 
     constructor(ctx: unknown, env: Env) {
       super(ctx, env);
       this.vars = env ?? {};
+      this.storage = ((ctx as { storage?: StorageLike } | null)?.storage ?? null) as StorageLike | null;
+      const wu = (ctx as { waitUntil?: (p: Promise<unknown>) => void } | null)?.waitUntil;
+      this.keepAlive = typeof wu === 'function' ? wu.bind(ctx) : null;
+      const ns = coordinator === false ? null : (this.vars[coordinator] as NamespaceLike<unknown> | undefined);
+      this.coordNs = ns && typeof ns.idFromName === 'function' ? ns : null;
+      this.configError =
+        coordinator !== false && !this.coordNs
+          ? Object.assign(new Error(`the pool coordinator binding ${coordinator} is missing: export a class from defineMongoCoordinator and bind it as ${coordinator} (see the get-started guide), or pass coordinator: false outside production`), { name: 'MongoEdgeConfigError' })
+          : null;
+    }
+
+    private coordStub(rt: Runtime, pool: string): MongoCoordinatorRpc {
+      const ns = this.coordNs as NamespaceLike<unknown>;
+      return ns.get(ns.idFromName(`${pool}-${rt.cluster}-coord`) as never) as MongoCoordinatorRpc;
+    }
+
+    /**
+     * Heartbeat to the coordinator, at most once per beatMs, never awaited by a request. Applies
+     * the peers and the lease it returns. On failure: keep the last lease (fail open) and back off
+     * 1 s, 2 s, … up to 30 s.
+     */
+    private beat(rt: Runtime, me: { pool: string; slot: number }): void {
+      const c = rt.coord;
+      const t = Date.now();
+      if (c.running || t < c.retryAt || t - c.lastAt < beatMs) return;
+      c.running = true;
+      c.lastAt = t;
+      const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      const work = whereAmI()
+        .catch(() => null)
+        .then((colo) => this.coordStub(rt, me.pool).beat({ pool: me.pool, slot: me.slot, load, want: rt.maxPoolSize, colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
+        .then(
+          (reply) => {
+            rt.board.peers = Array.isArray(reply.peers) ? reply.peers : [];
+            rt.board.readAt = Date.now();
+            if (reply.lease) {
+              c.epoch = reply.lease.epoch;
+              c.granted = reply.lease.granted;
+              rt.gate.capAt(Math.max(1, reply.lease.granted));
+            } else if (c.granted !== null) {
+              c.epoch = undefined;
+              c.granted = null;
+              rt.gate.capAt(rt.maxPoolSize); // the budget was removed
+            }
+            c.failures = 0;
+            c.retryAt = 0;
+            c.lastError = null;
+          },
+          (error: unknown) => {
+            c.failures += 1;
+            c.lastError = String((error as Error)?.message ?? error);
+            c.retryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(c.failures - 1, 5));
+          }
+        )
+        .finally(() => {
+          c.running = false;
+        });
+      this.keepAlive?.(work);
+    }
+
+    /** The connection closed (idle): return the lease at once, so other objects can use it. */
+    private left(rt: Runtime): void {
+      const me = this.me;
+      const epoch = rt.coord.epoch;
+      rt.coord.epoch = undefined;
+      rt.coord.granted = null;
+      rt.coord.lastAt = -Infinity;
+      rt.board.peers = [];
+      if (!this.coordNs || !me) return;
+      const work = this.coordStub(rt, me.pool)
+        .leave(me.pool, me.slot, epoch)
+        .catch(() => false);
+      this.keepAlive?.(work);
     }
 
     private resolveUri(uri: string | undefined): string {
@@ -295,90 +720,301 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       return value;
     }
 
-    async execute(request: OpRequest): Promise<OpReply> {
-      const idle: WireLoad = { active: 0, limit: 1, queueMs: 0 };
+    /** This object's load, plus the pool board's view of the others while it is fresh. Starts a board sync when due. */
+    private load(rt: Runtime | null): WireLoad {
+      if (!rt) return { active: 0, limit: 1, queueMs: 0 };
+      const out: WireLoad = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      if (this.me) {
+        if (this.coordNs) this.beat(rt, this.me);
+        if (boardOpts) syncBoard(rt, this.me, this.keepAlive);
+        const age = Date.now() - rt.board.readAt;
+        if (rt.board.peers.length && age <= peersFreshMs) out.peers = rt.board.peers.map(([slot, ratio, a]) => [slot, ratio, a + age]);
+      }
+      return out;
+    }
+
+    private fail(error: unknown, rt: Runtime | null): { ok: false; busy: true; reason: string; retryAfterMs: number; load: WireLoad } | { ok: false; busy: false; error: ReturnType<typeof toWire>; load: WireLoad } {
+      if (error instanceof OverloadError) return { ok: false, busy: true, reason: error.reason, retryAfterMs: error.retryAfterMs, load: this.load(rt) };
+      return { ok: false, busy: false, error: toWire(error, codec.encode), load: this.load(rt) };
+    }
+
+    /** Common entry: version, cluster, deadline. Returns the runtime, or a reply to send at once. */
+    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
       if (!request || request.v !== PROTOCOL_VERSION) {
-        return { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: idle };
+        return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: this.load(null) } };
       }
       let rt: Runtime;
       try {
-        rt = runtimeFor(this.runtimes, this.resolveUri(request.uri), this.vars);
+        if (this.configError) throw this.configError;
+        rt = runtimeFor(this.runtimes, this.resolveUri(request.uri), this.vars, (closed) => this.left(closed));
       } catch (error) {
-        return { ok: false, busy: false, error: toWire(error, codec.encode), load: idle };
+        return { reply: this.fail(error, null) };
       }
-      const load = (): WireLoad => ({ active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs });
-      const budgetMs = request.budgetMs ?? 30_000;
-      if (!(budgetMs > 0)) return { ok: false, busy: true, reason: 'deadline passed', retryAfterMs: 0, load: load() };
+      const from = request.from;
+      if (from && typeof from.pool === 'string' && Number.isInteger(from.slot) && from.slot >= 0) this.me ??= { pool: from.pool, slot: from.slot };
+      if (!rt.board.db && typeof request.db === 'string' && request.db) rt.board.db = request.db;
+      if (!((request.budgetMs ?? 30_000) > 0)) return { reply: { ok: false, busy: true, reason: 'deadline passed', retryAfterMs: 0, load: this.load(rt) } };
+      return { rt };
+    }
+
+    async execute(request: OpRequest): Promise<OpReply> {
+      const entered = this.enter(request);
+      if ('reply' in entered) return entered.reply;
+      const { rt } = entered;
       const lane = request.lane ?? 'user';
+      const wait = gateOptions(request);
       try {
         const calls = request.calls;
-        if (!Array.isArray(calls) || calls.length === 0) throw Object.assign(new Error('no operations'), { name: 'MongoEdgeInvalidRequest' });
+        if (!Array.isArray(calls) || calls.length === 0) throw invalid('no operations');
         const parsed = calls.map(argsOf);
         // Admission and reservation in one synchronous step: refused here means nothing ran.
         const work = rt.host.tryRun(async (client) => {
-          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, budgetMs, request.consolidate !== false);
-          return this.many(rt, client, request.db, calls, parsed, lane, budgetMs, request.transaction === true);
-        });
-        if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: load() };
+          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate !== false);
+          return this.many(rt, client, request.db, calls, parsed, lane, wait, request.transaction === true);
+        }, admitOptions(rt, request));
+        if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: this.load(rt) };
         const data = await work;
-        return { ok: true, data, load: load() };
+        return { ok: true, data, load: this.load(rt) };
       } catch (error) {
-        if (error instanceof OverloadError) return { ok: false, busy: true, reason: error.reason, retryAfterMs: error.retryAfterMs, load: load() };
-        return { ok: false, busy: false, error: toWire(error, codec.encode), load: load() };
+        return this.fail(error, rt);
       }
     }
 
-    /** One call: consolidation and batching first, then the gate. Returns the encoded result. */
-    private single(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], lane: string, budgetMs: number, share: boolean): Promise<string> {
+    /** One call: idempotency, consolidation and batching first, then the gate. Returns the encoded result. */
+    private single(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], lane: string, wait: AcquireOptions, share: boolean): Promise<Payload> {
+      if (call.idempotencyKey) return rt.gate.run(lane, () => idempotent(rt, client, db, call, args), wait);
       if (rt.finder && call.op === 'findOne') {
-        const target = byIdTarget(args);
-        if (target) return rt.finder.add(`${db}\0${call.coll}\0${lane}\0${codec.encode(target.projection)}`, { id: target.id });
+        const target = byIdTarget(call, args);
+        if (target) return rt.finder.add(`${db}\0${call.coll}\0${lane}\0${payloadKey(codec.encode(target.projection))}`, { id: target.id });
       }
-      if (rt.inserter && call.op === 'insertOne' && args.length === 1 && args[0] && typeof args[0] === 'object') {
+      if (rt.inserter && call.op === 'insertOne' && call.target !== 'db' && args.length === 1 && args[0] && typeof args[0] === 'object') {
         return rt.inserter.add(`${db}\0${call.coll}\0${lane}`, { doc: args[0] as Record<string, unknown> });
       }
-      const run = (): Promise<string> => rt.gate.run(lane, async () => codec.encode(await perform(client, db, call, args)), { timeoutMs: budgetMs });
-      if (share && consolidate && isReadOnly([call], codec.decode)) return rt.flights.run(`${db}\0${call.coll}\0${call.op}\0${lane}\0${call.args}`, run);
+      const run = (): Promise<Payload> => rt.gate.run(lane, async () => encodeResult(await perform(client, db, call, args)), wait);
+      if (share && consolidate && isReadOnly([call], codec.decode)) {
+        const chainKey = (call.chain ?? []).map(([m, a]) => `${m}:${payloadKey(a)}`).join('|');
+        return rt.flights.run(`${db}\0${call.target ?? 'c'}\0${call.coll}\0${call.op}\0${lane}\0${payloadKey(call.args)}\0${chainKey}`, run);
+      }
       return run();
     }
 
     /** Several calls in order, in one gate slot, optionally in one transaction. Stops at the first error. */
-    private many(rt: Runtime, client: MongoClientLike, db: string, calls: OpCall[], parsed: unknown[][], lane: string, budgetMs: number, transaction: boolean): Promise<string> {
+    private many(rt: Runtime, client: MongoClientLike, db: string, calls: OpCall[], parsed: unknown[][], lane: string, wait: AcquireOptions, transaction: boolean): Promise<Payload> {
       return rt.gate.run(
         lane,
         async () => {
           const results: unknown[] = [];
           if (!transaction) {
             for (let i = 0; i < calls.length; i += 1) results.push(await perform(client, db, calls[i] as OpCall, parsed[i] as unknown[]));
-            return codec.encode(results);
+            return encodeResult(results);
           }
-          if (typeof client.startSession !== 'function') throw Object.assign(new Error('this client does not support sessions'), { name: 'MongoEdgeUnsupported' });
+          if (typeof client.startSession !== 'function') throw invalid('this client does not support sessions');
           const session = client.startSession();
           try {
             await session.withTransaction(async () => {
               results.length = 0; // withTransaction may retry the whole callback
-              for (let i = 0; i < calls.length; i += 1) {
-                const call = calls[i] as OpCall;
-                const args = [...(parsed[i] as unknown[])];
-                const at = OPTIONS_INDEX[call.op] ?? args.length;
-                args[at] = { ...((args[at] as Record<string, unknown> | undefined) ?? {}), session };
-                results.push(await perform(client, db, call, args));
-              }
+              for (let i = 0; i < calls.length; i += 1) results.push(await perform(client, db, calls[i] as OpCall, parsed[i] as unknown[], session));
             });
           } finally {
             await session.endSession();
           }
-          return codec.encode(results);
+          return encodeResult(results);
         },
-        { timeoutMs: budgetMs }
+        wait
       );
     }
+
+    /** Arms (or re-arms) an idle timeout for a held cursor or transaction. O(1). */
+    private arm<T>(map: Map<string, Held<T>>, id: string, held: Held<T>, idleMs: number, onExpire: (h: Held<T>) => Promise<unknown>): void {
+      if (held.timer) clearTimeout(held.timer);
+      held.timer = setTimeout(() => {
+        map.delete(id);
+        void onExpire(held)
+          .catch(() => undefined)
+          .finally(held.release);
+      }, idleMs);
+    }
+
+    // ── server-side cursors ───────────────────────────────────────────────────────────────────────
+
+    private async readBatch(cursor: AsyncCursor, n: number): Promise<{ docs: unknown[]; done: boolean }> {
+      const it = cursor[Symbol.asyncIterator]();
+      const docs: unknown[] = [];
+      while (docs.length < n) {
+        const step = await it.next();
+        if (step.done) return { docs, done: true };
+        docs.push(step.value);
+      }
+      return { docs, done: false };
+    }
+
+    async cursorOpen(request: CursorOpenRequest): Promise<CursorReply> {
+      const entered = this.enter(request);
+      if ('reply' in entered) return entered.reply;
+      const { rt } = entered;
+      const lane = request.lane ?? 'user';
+      const size = Math.max(1, Math.min(request.batchSize ?? 100, maxDocuments));
+      try {
+        const args = argsOf(request.call);
+        const work = rt.host.tryRun(async (client) =>
+          rt.gate.run(
+            lane,
+            async (): Promise<{ cursorId: string | null; docs: Payload }> => {
+              const out = await invoke(client, request.db, request.call, args, null);
+              if (!('cursor' in out)) return { cursorId: null, docs: encodeResult(Array.isArray(out.value) ? out.value : [out.value]) };
+              const held: Held<{ cursor: AsyncCursor }> = { value: { cursor: out.cursor }, rt, lane, timer: null, release: rt.host.hold() };
+              const first = await this.readBatch(out.cursor, size);
+              if (first.done) {
+                held.release();
+                return { cursorId: null, docs: encodeResult(first.docs) };
+              }
+              const id = crypto.randomUUID();
+              this.cursors.set(id, held);
+              this.arm(this.cursors, id, held, cursorIdleMs, closeCursor);
+              return { cursorId: id, docs: encodeResult(first.docs) };
+            },
+            gateOptions(request)
+          ),
+          admitOptions(rt, request)
+        );
+        if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: this.load(rt) };
+        const { cursorId, docs } = await work;
+        return { ok: true, cursorId, docs, load: this.load(rt) };
+      } catch (error) {
+        return this.fail(error, rt);
+      }
+    }
+
+    async cursorNext(cursorId: string, batchSize = 100): Promise<CursorReply> {
+      const held = this.cursors.get(cursorId);
+      if (!held) return { ok: false, busy: false, error: { name: 'MongoEdgeCursorNotFound', message: `cursor ${cursorId} expired or was closed (idle longer than ${cursorIdleMs} ms?)` }, load: this.load(null) };
+      const { rt } = held;
+      try {
+        this.arm(this.cursors, cursorId, held, cursorIdleMs, closeCursor);
+        const n = Math.max(1, Math.min(batchSize, maxDocuments));
+        const { docs, done } = await rt.host.run(() => rt.gate.run(held.lane, () => this.readBatch(held.value.cursor, n)));
+        if (done) {
+          this.cursors.delete(cursorId);
+          if (held.timer) clearTimeout(held.timer);
+          held.release();
+        }
+        return { ok: true, cursorId: done ? null : cursorId, docs: encodeResult(docs), load: this.load(rt) };
+      } catch (error) {
+        return this.fail(error, rt);
+      }
+    }
+
+    async cursorClose(cursorId: string): Promise<boolean> {
+      const held = this.cursors.get(cursorId);
+      if (!held) return false;
+      this.cursors.delete(cursorId);
+      if (held.timer) clearTimeout(held.timer);
+      try {
+        await closeCursor(held);
+      } finally {
+        held.release();
+      }
+      return true;
+    }
+
+    // ── interactive transactions ──────────────────────────────────────────────────────────────────
+
+    async txBegin(request: TxBeginRequest): Promise<TxReply> {
+      const entered = this.enter(request);
+      if ('reply' in entered) return entered.reply;
+      const { rt } = entered;
+      try {
+        const work = rt.host.tryRun(async (client) => {
+          if (typeof client.startSession !== 'function') throw invalid('this client does not support sessions');
+          const session = client.startSession();
+          if (typeof session.startTransaction !== 'function') throw invalid('this client does not support interactive transactions');
+          session.startTransaction(request.options ? (codec.decode(request.options) as Record<string, unknown>) : undefined);
+          const id = crypto.randomUUID();
+          const held: Held<TxValue> = { value: { session, client, db: request.db }, rt, lane: request.lane ?? 'user', timer: null, release: rt.host.hold() };
+          this.txs.set(id, held);
+          this.arm(this.txs, id, held, transactionIdleMs, abortTx);
+          return id;
+        }, admitOptions(rt, request));
+        if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: this.load(rt) };
+        return { ok: true, txId: await work, load: this.load(rt) };
+      } catch (error) {
+        return this.fail(error, rt);
+      }
+    }
+
+    async txExecute(txId: string, request: OpRequest): Promise<OpReply> {
+      const held = this.txs.get(txId);
+      if (!held) return { ok: false, busy: false, error: { name: 'MongoEdgeTransactionNotFound', message: `transaction ${txId} expired or ended`, errorLabels: ['TransientTransactionError'] }, load: this.load(null) };
+      const { rt } = held;
+      try {
+        this.arm(this.txs, txId, held, transactionIdleMs, abortTx);
+        const calls = request.calls;
+        if (!Array.isArray(calls) || calls.length === 0) throw invalid('no operations');
+        const parsed = calls.map(argsOf);
+        // Inside a transaction a refusal would abort it, so calls queue instead (no admission check).
+        const data = await rt.host.run(() =>
+          rt.gate.run(
+            held.lane,
+            async () => {
+              const results: unknown[] = [];
+              for (let i = 0; i < calls.length; i += 1) results.push(await perform(held.value.client, held.value.db, calls[i] as OpCall, parsed[i] as unknown[], held.value.session));
+              return encodeResult(calls.length === 1 ? results[0] : results);
+            },
+            { timeoutMs: request.budgetMs ?? 30_000 }
+          )
+        );
+        return { ok: true, data, load: this.load(rt) };
+      } catch (error) {
+        if (error instanceof OverloadError) return { ok: false, busy: false, error: { name: 'MongoEdgeTransactionBusy', message: error.message, errorLabels: ['TransientTransactionError'] }, load: this.load(rt) };
+        return this.fail(error, rt);
+      }
+    }
+
+    async txCommit(txId: string): Promise<OpReply> {
+      const held = this.txs.get(txId);
+      if (!held) return { ok: false, busy: false, error: { name: 'MongoEdgeTransactionNotFound', message: `transaction ${txId} expired or ended`, errorLabels: ['TransientTransactionError'] }, load: this.load(null) };
+      const { rt } = held;
+      try {
+        await held.value.session.commitTransaction?.();
+        this.endTx(txId, held);
+        return { ok: true, data: codec.encode({ committed: true }), load: this.load(rt) };
+      } catch (error) {
+        // UnknownTransactionCommitResult: keep the session so the client can retry the commit.
+        const e = error as { errorLabelSet?: Set<string>; errorLabels?: string[] };
+        const labels = e.errorLabelSet ?? new Set(e.errorLabels ?? []);
+        if (!labels.has('UnknownTransactionCommitResult')) this.endTx(txId, held);
+        return this.fail(error, rt);
+      }
+    }
+
+    async txAbort(txId: string): Promise<boolean> {
+      const held = this.txs.get(txId);
+      if (!held) return false;
+      try {
+        await held.value.session.abortTransaction?.();
+      } catch {
+        // already aborted by the server
+      } finally {
+        this.endTx(txId, held);
+      }
+      return true;
+    }
+
+    private endTx(txId: string, held: Held<TxValue>): void {
+      this.txs.delete(txId);
+      if (held.timer) clearTimeout(held.timer);
+      void held.value.session.endSession().catch(() => undefined);
+      held.release();
+    }
+
+    // ── warm-up and placement ─────────────────────────────────────────────────────────────────────
 
     /** Opens the connection ahead of need (the Worker calls it when this object is about to be needed). */
     async warm(uri?: string): Promise<{ ok: boolean; ms: number; error?: string }> {
       const started = Date.now();
       try {
-        const rt = runtimeFor(this.runtimes, this.resolveUri(uri), this.vars);
+        if (this.configError) throw this.configError;
+        const rt = runtimeFor(this.runtimes, this.resolveUri(uri), this.vars, (closed) => this.left(closed));
         await rt.host.run(async () => undefined); // run() opens the client
         return { ok: true, ms: Date.now() - started };
       } catch (error) {
@@ -386,8 +1022,54 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       }
     }
 
+    /** Measures this object's distance to the cluster: connect time and best-of-three ping. */
+    async probe(uri?: string): Promise<ProbeResult> {
+      const colo = await whereAmI();
+      let client: MongoClientLike | null = null;
+      try {
+        const t0 = Date.now();
+        client = new MongoClient(this.resolveUri(uri), edgeClientOptions({ ...clientOptions, maxPoolSize: 1, appName: 'mongo-edge-pool-probe' }));
+        await client.connect();
+        const connectMs = Date.now() - t0;
+        const admin = client.db('admin');
+        let rttMs = Infinity;
+        for (let i = 0; i < 3; i += 1) {
+          const t = Date.now();
+          await admin.command?.({ ping: 1 });
+          rttMs = Math.min(rttMs, Date.now() - t);
+        }
+        return { ok: true, colo, connectMs, rttMs };
+      } catch (error) {
+        return { ok: false, colo, connectMs: -1, rttMs: -1, error: String((error as Error)?.message ?? error) };
+      } finally {
+        await client?.close().catch(() => undefined);
+      }
+    }
+
+    async placementGet(): Promise<Placement | null> {
+      return (await this.storage?.get<Placement>('placement')) ?? null;
+    }
+
+    /** One caller at a time probes; the others wait. A claim expires after `leaseMs`. */
+    async placementClaim(token: string, leaseMs = 30_000): Promise<{ hint?: string | null; claimed?: boolean; wait?: boolean }> {
+      const done = await this.placementGet();
+      // A failed measurement (no region reached the cluster) is retried after an hour.
+      if (done && (done.hint || Date.now() - done.at < 3_600_000)) return { hint: done.hint };
+      const now = Date.now();
+      if (this.claim && this.claim.until > now && this.claim.token !== token) return { wait: true };
+      this.claim = { token, until: now + leaseMs };
+      return { claimed: true };
+    }
+
+    async placementSet(placement: Placement): Promise<boolean> {
+      await this.storage?.put('placement', placement);
+      this.claim = null;
+      return true;
+    }
+
     async stats(): Promise<MongoObjectStats> {
       return {
+        colo: await whereAmI(),
         clusters: [...this.runtimes].map(([uri, rt]) => ({
           cluster: fnv1a(uri).toString(36),
           active: rt.host.active,
@@ -400,6 +1082,9 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
             batches: (rt.finder?.stats().batches ?? 0) + (rt.inserter?.stats().batches ?? 0),
             items: (rt.finder?.stats().items ?? 0) + (rt.inserter?.stats().items ?? 0),
           },
+          cursors: [...this.cursors.values()].filter((c) => c.rt === rt).length,
+          transactions: [...this.txs.values()].filter((t) => t.rt === rt).length,
+          coordinator: this.coordNs ? { granted: rt.coord.granted, degraded: rt.coord.failures > 0, error: rt.coord.lastError } : null,
         })),
       };
     }

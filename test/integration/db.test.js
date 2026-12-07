@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MongoClient, ObjectId, BSON } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { mongoEdge, defineMongoObject, MongoEdgeError } from '../../dist/db/index.js';
+import { mongoEdge, defineMongoObject, defineMongoCoordinator, MongoEdgeError } from '../../dist/db/index.js';
+import { coordinatorNamespace } from '../helpers.js';
 
 let server;
 test.before(async () => {
@@ -18,11 +19,12 @@ test.after(async () => {
 function namespace(objectOptions = {}) {
   const Pool = defineMongoObject({ base: class {}, MongoClient, bson: BSON, clientOptions: { waitQueueTimeoutMS: 60_000 }, ...objectOptions });
   const instances = new Map();
+  const coord = coordinatorNamespace(defineMongoCoordinator);
   return {
     instances,
     idFromName: (name) => name,
     get(id) {
-      if (!instances.has(id)) instances.set(id, new Pool({}, { POOL_IDLE_MS: '60000' }));
+      if (!instances.has(id)) instances.set(id, new Pool({}, { POOL_IDLE_MS: '60000', MONGO_COORDINATOR: coord }));
       const obj = instances.get(id);
       return { execute: async (r) => structuredClone(await obj.execute(structuredClone(r))), warm: (uri) => obj.warm(uri) };
     },

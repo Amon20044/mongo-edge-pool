@@ -36,6 +36,8 @@ export function withServerTiming(response: Response, entries: readonly TimingEnt
 // per isolate from Cloudflare's trace endpoint, without delaying any request.
 let colo: string | null = null;
 let learning: Promise<void> | null = null;
+/** After a failed lookup, the next one waits until this time (one try per minute at most). */
+let retryAt = 0;
 
 /** A fetch function, as the global `fetch` or a test double. */
 export type Fetcher = (input: string) => Promise<{ text(): Promise<string> }>;
@@ -45,7 +47,7 @@ export type Fetcher = (input: string) => Promise<{ text(): Promise<string> }>;
  * starts learning it in the background. O(1).
  */
 export function objectLocation(fetcher: Fetcher = fetch): string | null {
-  if (colo || learning) return colo;
+  if (colo || learning || Date.now() < retryAt) return colo;
   learning = fetcher('https://www.cloudflare.com/cdn-cgi/trace')
     .then((response) => response.text())
     .then((text) => {
@@ -53,7 +55,10 @@ export function objectLocation(fetcher: Fetcher = fetch): string | null {
     })
     .catch(() => {})
     .finally(() => {
-      if (!colo) learning = null; // try again on a later call
+      if (!colo) {
+        learning = null; // try again later, at most once a minute
+        retryAt = Date.now() + 60_000;
+      }
     });
   return colo;
 }
@@ -62,4 +67,18 @@ export function objectLocation(fetcher: Fetcher = fetch): string | null {
 export function resetObjectLocation(): void {
   colo = null;
   learning = null;
+  retryAt = 0;
+}
+
+/**
+ * The Cloudflare location of this isolate, awaited (for probes and stats). Learned once per isolate
+ * from Cloudflare's trace endpoint. Outside Cloudflare's runtime (tests, Node.js) it returns null
+ * without any network request.
+ */
+export async function whereAmI(fetcher: Fetcher = fetch): Promise<string | null> {
+  if (colo) return colo;
+  if ((globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent !== 'Cloudflare-Workers') return null;
+  objectLocation(fetcher);
+  await learning?.catch(() => undefined);
+  return colo;
 }

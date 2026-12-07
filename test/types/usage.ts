@@ -70,7 +70,7 @@ export const lease = new LeaseClient({ coordinator, executor: 'pool-0', want: 8,
 
 // ── mongo-edge-pool/db: the dependency-injected client ──────────────────────────────────────────
 import { DurableObject } from 'cloudflare:workers';
-import { mongoEdge, defineMongoObject, MongoEdgeBusyError, type MongoClientLike, type MongoObject } from 'mongo-edge-pool/db';
+import { mongoEdge, defineMongoObject, defineMongoCoordinator, bsonBinaryCodec, MongoEdgeBusyError, type MongoClientLike, type MongoObject, type EdgeCursor, type CoordinatorStats } from 'mongo-edge-pool/db';
 
 declare class AnyMongoClient implements MongoClientLike {
   constructor(uri: string, options?: Record<string, unknown>);
@@ -86,10 +86,12 @@ export class MongoPool extends defineMongoObject({ base: DurableObject, MongoCli
   }
 }
 export type MongoPoolInstance = MongoObject;
+export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject, budget: 60 }) {}
 
 interface DbEnv {
   MONGO_POOL: DurableObjectNamespace<MongoPool>; // typed binding: the class keeps the DurableObject brand
   UNTYPED_POOL: DurableObjectNamespace; // an untyped binding works too
+  MONGO_COORDINATOR: DurableObjectNamespace<MongoCoordinator>;
   MONGODB_URI: string;
 }
 
@@ -108,6 +110,22 @@ export async function handler(env: DbEnv, ctx: ExecutionContext): Promise<Respon
   void pong;
   void mongoEdge({ pool: env.UNTYPED_POOL }).db('shop');
   const many: Item[] = await items.find({ qty: { $gt: 0 } }, { limit: 20, sort: { qty: -1 } });
+  const cursor: EdgeCursor<Item> = items.find({}).sort({ qty: -1 }).skip(10).limit(5);
+  const page: Item[] = await cursor;
+  const names: string[] = await items.find({}).map((i) => i.sku).toArray();
+  const first: Item | null = await items.find({}).next();
+  for await (const it of items.find({}).batchSize(50)) void (it satisfies Item);
+  const moved: number = await db.transaction(async (tx) => {
+    const t = tx.collection<Item>('items');
+    const pen = await t.findOne({ _id: 'pen' });
+    await t.updateOne({ _id: 'pen' }, { $inc: { qty: -1 } });
+    return pen?.qty ?? 0;
+  }, { maxRetries: 5 });
+  await items.insertOne({ sku: 'cap', qty: 1 }, { idempotencyKey: 'req-1' });
+  const ping = await db.command({ ping: 1 });
+  const capped: boolean = await items.run<boolean>('isCapped');
+  const stats: CoordinatorStats = await env.MONGO_COORDINATOR.get(env.MONGO_COORDINATOR.idFromName('x')).stats();
+  void [page, names, first, moved, ping, capped, stats, bsonBinaryCodec];
   const n: number = await items.countDocuments();
   await items.updateOne({ _id: 'pen' }, { $inc: { qty: -1 } });
   const results: unknown[] = await db.batch([db.call('orders', 'insertOne', { sku: 'pen' }), db.call('items', 'updateOne', { _id: 'pen' }, { $inc: { qty: -1 } })], { transaction: true });
