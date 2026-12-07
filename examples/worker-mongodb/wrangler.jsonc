@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "edge-pool-example",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  // The MongoDB driver needs Node.js APIs (net, tls, crypto).
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "POOL", "class_name": "PoolObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
+  "vars": {
+    // Pool settings (all optional; see readPoolConfig in the README).
+    "POOL_SIZE": "4",
+    "POOL_IDLE_MS": "60000",
+    "POOL_MAX_INFLIGHT": "64",
+    // Create the objects near your MongoDB region: wnam, enam, sam, weur, eeur, apac, oc, afr, me.
+    "POOL_LOCATION": "weur"
+  },
+  "observability": { "enabled": true }
+  // Secret: MONGODB_URI (npx wrangler secret put MONGODB_URI). Optional var: MONGODB_DB.
+}

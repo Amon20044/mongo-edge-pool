@@ -1,0 +1,14 @@
+{
+  // Checks the published type declarations and that the documented usage compiles against them.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "types": ["@cloudflare/workers-types"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false
+  },
+  "files": ["types/index.d.ts", "types/admission.d.ts", "test/types/usage.ts"]
+}

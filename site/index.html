@@ -1,0 +1,612 @@
+<!--CHROME-->
+
+<main class="wrap">
+  <header class="page">
+    <div class="tags">
+      <span class="tag"><svg class="ic"><use href="#i-zap"/></svg>Workers</span>
+      <span class="tag"><svg class="ic"><use href="#i-boxes"/></svg>Durable Objects</span>
+      <span class="tag"><svg class="ic"><use href="#i-leaf"/></svg>MongoDB</span>
+      <span class="tag"><svg class="ic"><use href="#i-package"/></svg>MIT · zero dependencies</span>
+    </div>
+    <h1>mongo-edge-pool</h1>
+    <p class="desc">Use MongoDB from Cloudflare Workers with warm, pooled connections. A small set of Durable Objects holds the database connections, takes on more objects only when traffic needs them, and closes everything when traffic stops.</p>
+    <div class="actions">
+      <a class="btn primary" href="#get-started"><svg class="ic"><use href="#i-rocket"/></svg>Get started</a>
+      <a class="btn" href="https://github.com/Amon20044/mongo-edge-pool" target="_blank" rel="noopener"><svg class="ic"><use href="#i-code"/></svg>View source</a>
+      <span class="cmd"><span><span class="p">$</span> <span id="install-cmd">npm i mongo-edge-pool mongodb</span></span><button type="button" id="copy-install"><svg class="ic"><use href="#i-copy"/></svg><span>Copy</span></button></span>
+    </div>
+  </header>
+
+  <div class="scene-card">
+    <div class="scene-head">
+      <span class="live"><i></i>Live model</span>
+      <strong>Traffic through the pool</strong>
+      <span class="spacer"></span>
+      <span class="key">
+        <span><b style="background:var(--blue)"></b>serving</span>
+        <span><b style="background:var(--orange-2)"></b>overflow</span>
+        <span><b style="background:var(--cyan)"></b>connecting</span>
+        <span><b style="background:var(--violet)"></b>admin lane</span>
+        <span><b style="background:var(--sleep)"></b>asleep</span>
+        <span><b style="background:var(--rose)"></b>refused, retried</span>
+      </span>
+    </div>
+    <div class="scene-scroll">
+      <svg id="scene" role="img" aria-label="Isometric model: client devices send requests to four Worker isolates, which route them into a pool of Durable Objects connected to a MongoDB replica set. Objects rise when awake and sink when asleep."></svg>
+    </div>
+    <div class="console">
+      <div class="controls">
+        <label for="rate"><span>Requests per second</span><output id="rate-out">60</output></label>
+        <input id="rate" type="range" min="0" max="400" step="5" value="60">
+        <div class="presets" role="group" aria-label="Traffic presets">
+          <button type="button" data-rate="0"><svg class="ic"><use href="#i-moon"/></svg>Night</button>
+          <button type="button" data-rate="60" aria-pressed="true"><svg class="ic"><use href="#i-sun"/></svg>Day</button>
+          <button type="button" data-rate="220"><svg class="ic"><use href="#i-rocket"/></svg>Launch</button>
+          <button type="button" data-rate="400"><svg class="ic"><use href="#i-trophy"/></svg>Final</button>
+        </div>
+        <label class="switch"><input id="admin" type="checkbox" checked>Send admin traffic to its own object</label>
+      </div>
+      <div class="readout">
+        <div class="meters">
+          <div class="meter m-users"><div class="k"><svg class="ic"><use href="#i-users"/></svg>Users online</div><div class="v" id="m-users">0</div><div class="s" id="m-users-s">across 4 regions</div></div>
+          <div class="meter m-awake"><div class="k"><svg class="ic"><use href="#i-boxes"/></svg>Objects awake</div><div class="v" id="m-awake">0</div><div class="s" id="m-awake-s">billed while awake</div></div>
+          <div class="meter m-conn"><div class="k"><svg class="ic"><use href="#i-cable"/></svg>MongoDB connections</div><div class="v" id="m-conn">0</div><div class="s" id="m-conn-s"></div></div>
+          <div class="meter m-over"><div class="k"><svg class="ic"><use href="#i-split"/></svg>Overflow</div><div class="v" id="m-over">0%</div><div class="s" id="m-over-s">served past pool-0</div></div>
+        </div>
+        <div class="timing" id="timing" aria-live="polite"></div>
+      </div>
+    </div>
+    <div class="scene-foot">A model of the routing rules: each object serves about 90 requests per second, and time runs faster, so an idle object sleeps after 5 seconds instead of 60. Select <strong>Night</strong> to watch the pool empty.</div>
+  </div>
+
+  <section id="overview">
+    <h2><span class="anchor">#</span>Overview</h2>
+    <p class="lead">Workers cannot keep a database connection open between requests, and Hyperdrive supports Postgres and MySQL, not MongoDB. Opening a new MongoDB connection for every request adds a TLS handshake, authentication and server selection, often 100 to 300 ms, and the number of connections grows as Workers scale out. A Durable Object can hold a connection open. mongo-edge-pool gives you a pool of them with the routing, limits and shutdown handled for you.</p>
+    <div class="grid3">
+      <div class="card"><div class="icw tone-blue"><svg class="ic"><use href="#i-cable"/></svg></div><h3>Warm connections</h3><p>Each object opens one <code>MongoClient</code> and shares it with every request it serves.</p></div>
+      <div class="card"><div class="icw tone-gray"><svg class="ic"><use href="#i-moon"/></svg></div><h3>Scale to zero</h3><p>After <code>idleMs</code> without requests, an object closes its connection and hibernates. A sleeping object is not billed.</p></div>
+      <div class="card"><div class="icw tone-amber"><svg class="ic"><use href="#i-split"/></svg></div><h3>Progressive overflow</h3><p>Requests go to <code>pool-0</code> first. The next object wakes only while the objects before it report they are busy.</p></div>
+      <div class="card"><div class="icw tone-green"><svg class="ic"><use href="#i-layers"/></svg></div><h3>Bounded connections</h3><p>Your cluster sees at most objects × <code>maxPoolSize</code> connections, no matter how many Worker isolates run.</p></div>
+      <div class="card"><div class="icw tone-orange"><svg class="ic"><use href="#i-circle-slash"/></svg></div><h3>Safe backpressure</h3><p>A full object refuses a request before running it, so the Worker can retry on the next object, even for writes.</p></div>
+      <div class="card"><div class="icw tone-violet"><svg class="ic"><use href="#i-activity"/></svg></div><h3>Server-Timing</h3><p>Each response reports which object served it, where that object runs, and whether the request overflowed.</p></div>
+    </div>
+  </section>
+
+  <section id="how-it-works">
+    <h2><span class="anchor">#</span>How it works</h2>
+    <p class="lead">Every response from a pool object carries its current load. When an object is full, it returns <code>503</code> before any of your code runs. The Worker remembers that the object is busy for two seconds and sends the same request, with its body intact, to the next object.</p>
+    <div class="diagram">
+      <svg viewBox="0 0 1000 410" role="img" aria-labelledby="seq-t">
+        <title id="seq-t">Request path: the Worker sends a request to pool-0, which is full and refuses it with 503; the Worker sends the same request to pool-1, which writes to MongoDB and returns 201.</title>
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+          <marker id="ah-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--rose)"/></marker>
+          <marker id="ah-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--green)"/></marker>
+          <marker id="ah-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--orange)"/></marker>
+        </defs>
+        <g style="--c:var(--orange)">
+          <rect x="40" y="18" width="160" height="52" rx="8" style="fill:var(--bg-tint);stroke:var(--orange)" stroke-width="1.5"/>
+          <use href="#i-zap" x="58" y="32" width="24" height="24" style="stroke:var(--orange)" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <text x="92" y="50" font-size="15" font-weight="700" class="d-ink">Worker</text>
+        </g>
+        <g>
+          <rect x="290" y="18" width="160" height="52" rx="8" style="fill:color-mix(in srgb, var(--blue) 9%, var(--bg));stroke:var(--blue)" stroke-width="1.5"/>
+          <use href="#i-box" x="308" y="32" width="24" height="24" style="stroke:var(--blue)" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <text x="342" y="50" font-size="15" font-weight="700" class="d-ink">pool-0</text>
+        </g>
+        <g>
+          <rect x="540" y="18" width="160" height="52" rx="8" style="fill:color-mix(in srgb, var(--orange-2) 16%, var(--bg));stroke:var(--orange-2)" stroke-width="1.5"/>
+          <use href="#i-box" x="558" y="32" width="24" height="24" style="stroke:var(--orange-ink)" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <text x="592" y="50" font-size="15" font-weight="700" class="d-ink">pool-1</text>
+        </g>
+        <g>
+          <rect x="790" y="18" width="170" height="52" rx="8" style="fill:color-mix(in srgb, var(--green) 10%, var(--bg));stroke:var(--green)" stroke-width="1.5"/>
+          <use href="#i-database" x="808" y="32" width="24" height="24" style="stroke:var(--green)" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <text x="842" y="50" font-size="15" font-weight="700" class="d-ink">MongoDB</text>
+        </g>
+        <path d="M120 72V395M370 72V395M620 72V395M875 72V395" class="d-line" stroke-width="1.5" stroke-dasharray="4 6"/>
+
+        <rect x="104" y="88" width="282" height="100" rx="8" style="fill:color-mix(in srgb, var(--rose) 7%, var(--bg));stroke:color-mix(in srgb, var(--rose) 30%, transparent)"/>
+        <text x="116" y="106" font-size="11.5" font-weight="700" style="fill:var(--rose)" letter-spacing="0.06em">REFUSED</text>
+        <path d="M124 124H362" style="stroke:var(--muted)" stroke-width="1.8" marker-end="url(#ah)"/>
+        <text x="244" y="118" text-anchor="middle" font-size="13.5" class="d-ink">POST /orders</text>
+        <path d="M366 160H128" style="stroke:var(--rose)" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ah-r)"/>
+        <text x="246" y="152" text-anchor="middle" font-size="13.5" font-weight="600" style="fill:var(--rose)">503 · busy 64/64 · nothing ran</text>
+        <text x="246" y="180" text-anchor="middle" font-size="12" class="d-muted">This isolate skips pool-0 for 2 s</text>
+
+        <rect x="104" y="204" width="790" height="156" rx="8" style="fill:color-mix(in srgb, var(--orange-2) 10%, var(--bg));stroke:color-mix(in srgb, var(--orange-2) 45%, transparent)"/>
+        <text x="116" y="222" font-size="11.5" font-weight="700" style="fill:var(--orange-ink)" letter-spacing="0.06em">RETRIED ON THE NEXT OBJECT</text>
+        <path d="M124 242H612" style="stroke:var(--muted)" stroke-width="1.8" marker-end="url(#ah)"/>
+        <text x="368" y="236" text-anchor="middle" font-size="13.5" class="d-ink">Same request, body intact</text>
+        <path d="M624 276H867" style="stroke:var(--green)" stroke-width="2" marker-end="url(#ah-g)"/>
+        <text x="746" y="270" text-anchor="middle" font-size="13.5" class="d-ink">insertOne on the open client</text>
+        <path d="M871 306H628" style="stroke:var(--green)" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ah-g)"/>
+        <text x="746" y="300" text-anchor="middle" font-size="13.5" class="d-muted">acknowledged</text>
+        <path d="M616 340H128" style="stroke:var(--orange)" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ah-a)"/>
+        <text x="370" y="334" text-anchor="middle" font-size="13.5" font-weight="600" style="fill:var(--orange-ink)">201 · load 3/64</text>
+        <text x="500" y="392" text-anchor="middle" font-size="12.5" class="d-muted">The Worker removes the pool headers and adds Server-Timing: edge;desc="pool-1", overflow;desc="2"</text>
+      </svg>
+    </div>
+
+    <h3 style="margin-top:36px;font-size:19px;font-weight:650">Object lifecycle</h3>
+    <p class="lead">Cloudflare bills a Durable Object while it is in memory, and an open socket or timer keeps it there. The pool host counts the work in flight and closes the client after a quiet period, so the object can hibernate.</p>
+    <div class="steps">
+      <div class="step"><span class="bar" style="background:var(--sleep)"></span><div class="row"><svg class="ic" style="color:var(--sleep)"><use href="#i-moon"/></svg><span class="num">01</span></div><h3>Asleep</h3><p>Hibernated. No sockets or timers, and no duration charges.</p></div>
+      <div class="step"><span class="bar" style="background:var(--cyan)"></span><div class="row"><svg class="ic" style="color:var(--cyan)"><use href="#i-plug"/></svg><span class="num">02</span></div><h3>Connecting</h3><p>The first request opens one <code>MongoClient</code>. Requests arriving at the same time wait for it.</p></div>
+      <div class="step"><span class="bar" style="background:var(--blue)"></span><div class="row"><svg class="ic" style="color:var(--blue)"><use href="#i-activity"/></svg><span class="num">03</span></div><h3>Serving</h3><p>Requests share the client, up to <code>maxInFlight</code> at a time.</p></div>
+      <div class="step"><span class="bar" style="background:var(--orange-2)"></span><div class="row"><svg class="ic" style="color:var(--orange)"><use href="#i-timer"/></svg><span class="num">04</span></div><h3>Idle timer</h3><p>The last request finished. A new request cancels the timer.</p></div>
+      <div class="step"><span class="bar" style="background:var(--rose)"></span><div class="row"><svg class="ic" style="color:var(--rose)"><use href="#i-power"/></svg><span class="num">05</span></div><h3>Closing</h3><p>The client closes. A request that arrives now waits, then reconnects.</p></div>
+    </div>
+    <p class="loopline"><svg class="ic"><use href="#i-rotate-ccw"/></svg>Closing returns the object to Asleep. The timer adds up to 20% jitter, so objects that woke together do not close together.</p>
+  </section>
+
+  <section id="get-started">
+    <h2><span class="anchor">#</span>Get started</h2>
+    <ol class="howto">
+      <li>Install the package and the MongoDB driver: <code>npm i mongo-edge-pool mongodb</code>.</li>
+      <li>Export a Durable Object class that serves requests with <code>createPoolHost</code>.</li>
+      <li>Route requests from your Worker with <code>createPool</code>.</li>
+      <li>Add the binding and the <code>nodejs_compat</code> flag to your Wrangler configuration, then deploy.</li>
+    </ol>
+    <div class="code">
+      <figure>
+        <figcaption><span><svg class="ic"><use href="#i-file-code"/></svg>src/index.js</span><button type="button" data-copy="code-index"><svg class="ic"><use href="#i-copy"/></svg><span>Copy</span></button></figcaption>
+<pre id="code-index"><span class="tk">import</span> { DurableObject } <span class="tk">from</span> <span class="ts">'cloudflare:workers'</span>;
+<span class="tk">import</span> { MongoClient } <span class="tk">from</span> <span class="ts">'mongodb'</span>;
+<span class="tk">import</span> { createPool, createPoolHost, readPoolConfig, edgeClientOptions } <span class="tk">from</span> <span class="ts">'mongo-edge-pool'</span>;
+
+<span class="tc">// One host per isolate: one client, idle shutdown, admission.</span>
+<span class="tk">let</span> host;
+<span class="tk">const</span> <span class="tf">hostFor</span> = (env) =&gt; (host ??= <span class="tf">createPoolHost</span>({
+  <span class="tf">open</span>: <span class="tk">async</span> () =&gt; {
+    <span class="tk">const</span> client = <span class="tk">new</span> <span class="tn">MongoClient</span>(env.MONGODB_URI, <span class="tf">edgeClientOptions</span>());
+    <span class="tk">await</span> client.<span class="tf">connect</span>();
+    <span class="tk">return</span> client;
+  },
+  <span class="tf">close</span>: (client) =&gt; client.<span class="tf">close</span>(),
+  ...<span class="tf">readPoolConfig</span>(env),
+}));
+
+<span class="tk">export class</span> <span class="tn">PoolObject</span> <span class="tk">extends</span> <span class="tn">DurableObject</span> {
+  <span class="tf">fetch</span>(request) {
+    <span class="tk">return</span> <span class="tf">hostFor</span>(<span class="tk">this</span>.env).<span class="tf">serve</span>(request, <span class="tk">async</span> (client) =&gt;
+      Response.<span class="tf">json</span>(<span class="tk">await</span> client.<span class="tf">db</span>(<span class="ts">'shop'</span>).<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">find</span>().<span class="tf">limit</span>(<span class="tn">20</span>).<span class="tf">toArray</span>()));
+  }
+}
+
+<span class="tk">export default</span> {
+  <span class="tf">fetch</span>: (request, env) =&gt; <span class="tf">createPool</span>(env.POOL, <span class="tf">readPoolConfig</span>(env)).<span class="tf">fetch</span>(request),
+};</pre>
+      </figure>
+      <figure>
+        <figcaption><span><svg class="ic"><use href="#i-file-code"/></svg>wrangler.jsonc</span><button type="button" data-copy="code-wrangler"><svg class="ic"><use href="#i-copy"/></svg><span>Copy</span></button></figcaption>
+<pre id="code-wrangler">{
+  <span class="ts">"name"</span>: <span class="ts">"my-api"</span>,
+  <span class="ts">"main"</span>: <span class="ts">"src/index.js"</span>,
+  <span class="ts">"compatibility_date"</span>: <span class="ts">"2025-11-01"</span>,
+  <span class="ts">"compatibility_flags"</span>: [<span class="ts">"nodejs_compat"</span>],
+  <span class="ts">"durable_objects"</span>: {
+    <span class="ts">"bindings"</span>: [
+      { <span class="ts">"name"</span>: <span class="ts">"POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"PoolObject"</span> }
+    ]
+  },
+  <span class="ts">"migrations"</span>: [
+    { <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"PoolObject"</span>] }
+  ],
+  <span class="ts">"vars"</span>: {
+    <span class="ts">"POOL_SIZE"</span>: <span class="ts">"4"</span>,
+    <span class="ts">"POOL_LOCATION"</span>: <span class="ts">"weur"</span>
+  }
+}</pre>
+      </figure>
+    </div>
+    <div class="note warn"><svg class="ic"><use href="#i-globe"/></svg><p>Set <code>POOL_LOCATION</code> to the region closest to your MongoDB cluster. Each query travels from the object to the database, so a short distance matters more than being close to your users.</p></div>
+    <div class="note"><svg class="ic"><use href="#i-terminal"/></svg><p>Store the connection string as a secret with <code>npx wrangler secret put MONGODB_URI</code>, then run <code>npx wrangler deploy</code>.</p></div>
+  </section>
+
+  <section id="configuration">
+    <h2><span class="anchor">#</span>Configuration</h2>
+    <p class="lead"><code>readPoolConfig(env)</code> reads these variables. Every variable is optional. An invalid value falls back to its default and is listed in <code>warnings</code>. The function never throws, so a typo cannot take your Worker down.</p>
+    <div class="table">
+      <table>
+        <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+        <tbody>
+          <tr><td><code>POOL_SIZE</code></td><td class="num">4</td><td>The most objects that can wake. Objects wake only when traffic needs them.</td></tr>
+          <tr><td><code>POOL_IDLE_MS</code></td><td class="num">60000</td><td>Time without requests before an object closes its connection and hibernates.</td></tr>
+          <tr><td><code>POOL_MAX_INFLIGHT</code></td><td class="num">64</td><td>Requests one object runs at the same time before it refuses the next one.</td></tr>
+          <tr><td><code>POOL_OVERFLOW_ATTEMPTS</code></td><td class="num">2</td><td>Objects one request can try before the caller receives <code>503</code>.</td></tr>
+          <tr><td><code>POOL_BUSY_HINT_MS</code></td><td class="num">2000</td><td>How long a Worker isolate skips an object that reported it was busy.</td></tr>
+          <tr><td><code>POOL_BUSY_RATIO</code></td><td class="num">0.85</td><td>The load at which an object counts as busy.</td></tr>
+          <tr><td><code>POOL_LOCATION</code></td><td class="num">none</td><td>A location hint for new objects, for example <code>weur</code> or <code>apac</code>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="docs">
+    <h2><span class="anchor">#</span>Documentation</h2>
+    <div class="links">
+      <a href="{{BASE}}docs/architecture.html"><svg class="ic"><use href="#i-layers"/></svg><span><b>Architecture</b><small>How a request is routed, the rules the pool never breaks, and the trade-offs.</small></span></a>
+      <a href="{{BASE}}docs/sizing-and-cost.html"><svg class="ic"><use href="#i-gauge"/></svg><span><b>Sizing and cost</b><small>Count connections, choose the settings, and estimate what the pool costs.</small></span></a>
+      <a href="{{BASE}}docs/operations.html"><svg class="ic"><use href="#i-activity"/></svg><span><b>Operations</b><small>Deploys, warming before a spike, monitoring, and troubleshooting.</small></span></a>
+      <a href="{{BASE}}docs/frameworks.html"><svg class="ic"><use href="#i-code"/></svg><span><b>Frameworks</b><small>The MongoDB driver, Mongoose, Hono, Express, and an existing API.</small></span></a>
+      <a href="{{BASE}}docs/admission.html"><svg class="ic"><use href="#i-shield-check"/></svg><span><b>Admission control</b><small>Priority lanes, adaptive limits, budgets, and a global budget.</small></span></a>
+      <a href="https://github.com/Amon20044/mongo-edge-pool/tree/main/examples/worker-mongodb"><svg class="ic"><use href="#i-file-code"/></svg><span><b>Example Worker</b><small>Reads, writes, and an admin lane, ready to deploy.</small></span></a>
+    </div>
+  </section>
+</main>
+
+<footer><div class="wrap"><span>mongo-edge-pool is released under the MIT license. Works with the <code>mongodb</code> driver, Mongoose, Hono and Express.</span><a href="https://github.com/Amon20044/mongo-edge-pool" target="_blank" rel="noopener">github.com/Amon20044/mongo-edge-pool</a></div></footer>
+
+<script>
+(() => {
+  // ── copy buttons ─────────────────────────────────────────
+  function flash(button, text) {
+    const label = button.querySelector('span');
+    const old = label.textContent;
+    label.textContent = text;
+    setTimeout(() => (label.textContent = old), 1400);
+  }
+  function copy(text, button, target) {
+    try {
+      navigator.clipboard.writeText(text).then(() => flash(button, 'Copied'), () => select(target, button));
+    } catch { select(target, button); }
+  }
+  function select(target, button) {
+    const range = document.createRange(); range.selectNodeContents(target);
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    flash(button, 'Press ⌘C');
+  }
+  const installCmd = document.getElementById('install-cmd');
+  document.getElementById('copy-install').addEventListener('click', (e) => copy(installCmd.textContent, e.currentTarget, installCmd));
+  document.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => { const t = document.getElementById(b.dataset.copy); copy(t.textContent, b, t); }));
+
+  // ── isometric scene ──────────────────────────────────────
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.getElementById('scene');
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const C30 = Math.cos(Math.PI / 6), S30 = 0.5;
+  const P = (x, y, z = 0) => [(x - y) * C30, (x + y) * S30 - z];
+  const f = (n) => n.toFixed(1);
+  const pts = (list) => list.map(([a, b]) => `${f(a)},${f(b)}`).join(' ');
+  function el(tag, attrs, parent) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+  const layer = (cls) => el('g', { class: cls }, svg);
+  const L = { grid: layer('grid'), plat: layer('plats'), shadow: layer('shadows'), lanes: layer('lanes'), blocks: layer('blocks'), parts: layer('parts'), labels: layer('labels') };
+
+  // Model constants (time runs faster than production).
+  const SIZE = 5, CAP = 90, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MAX_POOL = 8;
+
+  // World layout: tiers run along x, items along y.
+  const TX = { clients: 0, workers: 230, pool: 470, db: 720 };
+  const ROWS4 = [-120, -40, 40, 120];
+  const POOL_Y = [-190, -114, -38, 38, 114];
+  const ADMIN_Y = 222;
+
+  // ── primitives ──
+  function platform(cx, y0, y1, w, kind) {
+    const g = el('g', { class: `plat k-${kind}` }, L.plat);
+    const x0 = cx - w / 2, x1 = cx + w / 2, h = 8;
+    el('polygon', { class: 'right', points: pts([P(x1, y0, h), P(x1, y1, h), P(x1, y1, 0), P(x1, y0, 0)]) }, g);
+    el('polygon', { class: 'left', points: pts([P(x0, y1, h), P(x1, y1, h), P(x1, y1, 0), P(x0, y1, 0)]) }, g);
+    el('polygon', { class: 'top', points: pts([P(x0, y0, h), P(x1, y0, h), P(x1, y1, h), P(x0, y1, h)]) }, g);
+    return { cx, y0, y1, w };
+  }
+
+  function block({ cx, cy, w, d, h, kind, icon, name }) {
+    const x0 = cx - w / 2, x1 = cx + w / 2, y0 = cy - d / 2, y1 = cy + d / 2, base = 8;
+    el('polygon', { class: 'shadow', points: pts([P(x0 + 6, y0 + 6, base), P(x1 + 10, y0 + 6, base), P(x1 + 10, y1 + 10, base), P(x0 + 6, y1 + 10, base)]) }, L.shadow);
+    const g = el('g', { class: `blk k-${kind}` });
+    const lift = el('g', {}, g);
+    const z0 = base, z1 = base + h;
+    el('polygon', { class: 'right', points: pts([P(x1, y0, z1), P(x1, y1, z1), P(x1, y1, z0), P(x1, y0, z0)]) }, lift);
+    el('polygon', { class: 'left', points: pts([P(x0, y1, z1), P(x1, y1, z1), P(x1, y1, z0), P(x0, y1, z0)]) }, lift);
+    el('polygon', { class: 'top', points: pts([P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1)]) }, lift);
+    const s = Math.min(w, d) * 0.58;
+    const [ox, oy] = P(cx - s / 2, cy - s / 2, z1);
+    const ig = el('g', { class: 'glyph', transform: `matrix(${C30},${S30},${-C30},${S30},${f(ox)},${f(oy)})` }, lift);
+    const use = el('use', { href: `#i-${icon}`, width: s, height: s }, ig);
+    if (name) {
+      // On the +x face, which looks toward the next tier and is never hidden by a neighbour.
+      const [fx, fy] = P(x1, y1, z1);
+      const tg = el('g', { transform: `matrix(${C30},${-S30},0,1,${f(fx)},${f(fy)})` }, lift);
+      el('text', { x: d / 2, y: h / 2 + 4, class: 'face', 'text-anchor': 'middle' }, tg).textContent = name;
+    }
+    return { g, lift, use, cx, cy, h: z1, z: 0, depth: cx + cy, top() { return [this.cx, this.cy, this.h + this.z]; },
+      setKind(k) { if (this.kind !== k) { g.setAttribute('class', `blk k-${k}`); this.kind = k; } },
+      setIcon(i) { if (this.icon !== i) { use.setAttribute('href', `#i-${i}`); this.icon = i; } },
+      setLift(z) { this.z = z; lift.setAttribute('transform', `translate(0,${f(-z)})`); } };
+  }
+
+  function cylinder({ cx, cy, r, h, kind, icon }) {
+    const base = 8;
+    const [sx, sy0] = P(cx, cy, base);
+    const sy = sy0;
+    const rx = r * Math.SQRT2 * C30, ry = r * Math.SQRT2 * S30;
+    el('ellipse', { class: 'shadow', cx: f(sx + 8), cy: f(sy + 5), rx: f(rx + 4), ry: f(ry + 2) }, L.shadow);
+    const g = el('g', { class: `blk k-${kind}` });
+    el('path', { class: 'left', d: `M${f(sx - rx)},${f(sy - h)}L${f(sx - rx)},${f(sy)}A${f(rx)},${f(ry)} 0 0 0 ${f(sx + rx)},${f(sy)}L${f(sx + rx)},${f(sy - h)}Z` }, g);
+    el('path', { class: 'right', d: `M${f(sx)},${f(sy - h + ry)}L${f(sx)},${f(sy + ry)}A${f(rx)},${f(ry)} 0 0 0 ${f(sx + rx)},${f(sy)}L${f(sx + rx)},${f(sy - h)}A${f(rx)},${f(ry)} 0 0 1 ${f(sx)},${f(sy - h + ry)}Z` }, g);
+    for (const k of [0.36, 0.68]) { const yb = sy - h * k; el('path', { class: 'band', d: `M${f(sx - rx)},${f(yb)}A${f(rx)},${f(ry)} 0 0 0 ${f(sx + rx)},${f(yb)}` }, g); }
+    el('ellipse', { class: 'top', cx: f(sx), cy: f(sy - h), rx: f(rx), ry: f(ry) }, g);
+    const s = r * 0.95;
+    const [ox, oy] = P(cx - s / 2, cy - s / 2, base + h);
+    el('use', { href: `#i-${icon}`, width: s, height: s }, el('g', { class: 'glyph', transform: `matrix(${C30},${S30},${-C30},${S30},${f(ox)},${f(oy)})` }, g));
+    return { g, cx, cy, h: base + h, z: 0, depth: cx + cy, top() { return [this.cx, this.cy, this.h]; } };
+  }
+
+  function badge(text, dotVar) {
+    const g = el('g', { class: 'badge' }, L.labels);
+    const rect = el('rect', { rx: 5, height: 20, y: -10 }, g);
+    const dot = dotVar ? el('circle', { class: 'dot', r: 3.5, cy: 0, style: `fill:var(${dotVar})` }, g) : null;
+    const t = el('text', { y: 4 }, g);
+    const b = { g, rect, t, dot, text: null, set(str, color) {
+      if (str !== this.text) {
+        this.text = str; t.textContent = str;
+        const w = str.length * 6.7 + (dot ? 24 : 14);
+        rect.setAttribute('width', f(w)); rect.setAttribute('x', f(-w / 2));
+        t.setAttribute('x', f(-w / 2 + (dot ? 17 : 7)));
+        if (dot) dot.setAttribute('cx', f(-w / 2 + 9));
+      }
+      if (dot && color) dot.setAttribute('style', `fill:var(${color})`);
+    }, at(x, y) { g.setAttribute('transform', `translate(${f(x)},${f(y)})`); } };
+    b.set(text);
+    return b;
+  }
+
+  function tierLabel(cx, y, icon, title, sub) {
+    const [sx, sy] = P(cx, y, 0);
+    const g = el('g', { class: 'tier', transform: `translate(${f(sx)},${f(sy)})` }, L.labels);
+    el('use', { href: `#i-${icon}`, x: -9, y: -2, width: 18, height: 18, class: 'glyph-flat' }, g);
+    el('text', { x: 0, y: 32, 'text-anchor': 'middle' }, g).textContent = title;
+    el('text', { x: 0, y: 49, 'text-anchor': 'middle', class: 'sub' }, g).textContent = sub;
+  }
+
+  function arc(a, b, lift, n = 20) {
+    let d = '';
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const [sx, sy] = P(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t + Math.sin(Math.PI * t) * lift);
+      d += `${i ? 'L' : 'M'}${f(sx)},${f(sy)}`;
+    }
+    return d;
+  }
+  const at = (a, b, t, lift) => P(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t + Math.sin(Math.PI * t) * lift);
+
+  // ── ground grid ──
+  let gd = '';
+  for (let x = -160; x <= 880; x += 40) { const [a, b] = P(x, -300, 0), [c, d] = P(x, 330, 0); gd += `M${f(a)},${f(b)}L${f(c)},${f(d)}`; }
+  for (let y = -300; y <= 330; y += 40) { const [a, b] = P(-160, y, 0), [c, d] = P(880, y, 0); gd += `M${f(a)},${f(b)}L${f(c)},${f(d)}`; }
+  el('path', { d: gd }, L.grid);
+
+  // ── platforms ──
+  platform(TX.clients, -165, 165, 130, 'slate');
+  platform(TX.workers, -165, 165, 110, 'orange');
+  platform(TX.pool, -232, 156, 110, 'blue');
+  platform(TX.pool, ADMIN_Y - 42, ADMIN_Y + 42, 110, 'violet');
+  platform(TX.db, -172, 160, 150, 'green');
+
+  // ── nodes ──
+  const deviceIcons = ['smartphone', 'laptop', 'tablet', 'monitor', 'smartphone', 'monitor', 'laptop', 'smartphone'];
+  const devices = [];
+  ROWS4.forEach((y, r) => [-30, 30].forEach((dx, c) => devices.push(block({ cx: TX.clients + dx, cy: y, w: 40, d: 40, h: 12, kind: 'slate', icon: deviceIcons[r * 2 + c] }))));
+  const COLOS = ['BOM', 'SIN', 'FRA', 'IAD'];
+  const WEIGHTS = [0.34, 0.28, 0.22, 0.16];
+  const workers = ROWS4.map((y, i) => Object.assign(block({ cx: TX.workers, cy: y, w: 62, d: 62, h: 30, kind: 'orange', icon: 'zap', name: 'worker' }), { colo: COLOS[i] }));
+  const objects = POOL_Y.map((y, i) => Object.assign(block({ cx: TX.pool, cy: y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: `pool-${i}` }), { i, state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0 }));
+  const admin = Object.assign(block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: 'admin' }), { state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0, isAdmin: true });
+  const primary = cylinder({ cx: TX.db, cy: -6, r: 44, h: 70, kind: 'green', icon: 'leaf' });
+  const secondaries = [cylinder({ cx: TX.db, cy: -122, r: 32, h: 50, kind: 'green', icon: 'database' }), cylinder({ cx: TX.db, cy: 112, r: 32, h: 50, kind: 'green', icon: 'database' })];
+
+  // Painter's order: far (small x+y) first.
+  [...devices, ...workers, ...objects, admin, primary, ...secondaries].sort((a, b) => a.depth - b.depth).forEach((n) => L.blocks.appendChild(n.g));
+
+  // ── lanes ──
+  const clientHub = [TX.clients, 0, 20];
+  const lane = (kind, cls = 'lane') => el('path', { class: `${cls} k-${kind}` }, L.lanes);
+  const clientLanes = workers.map(() => lane('slate'));
+  const workLanes = workers.map(() => [...objects, admin].map((o) => lane(o.isAdmin ? 'violet' : 'blue')));
+  const sockLanes = [...objects, admin].map((o) => lane(o.isAdmin ? 'violet' : 'blue', 'sock'));
+  secondaries.forEach((s) => el('path', { class: 'repl', d: arc(primary.top(), s.top(), 26) }, L.lanes));
+
+  // ── labels ──
+  tierLabel(TX.clients, 205, 'users', 'Clients', 'apps and browsers');
+  tierLabel(TX.workers, 205, 'zap', 'Workers', '4 isolates, own busy hints');
+  tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, admin lane');
+  tierLabel(TX.db, 200, 'database', 'MongoDB', 'replica set');
+  const crowd = badge('0 users');
+  const workerBadges = workers.map((w) => badge(`${w.colo} · 0/s`, '--orange'));
+  const objBadges = [...objects, admin].map(() => badge('asleep', '--sleep'));
+  const dbBadge = badge('primary · 0 conns', '--green');
+  secondaries.forEach((s) => { const b = badge('secondary'); const [x, y] = P(...s.top()); b.at(x, y - 46); });
+
+  // ── model ──
+  let rate = 60, adminOn = true;
+  const KIND = { asleep: 'sleep', connecting: 'cyan', idle: 'sleep' };
+  function advance(o, hasWork, dt) {
+    if (hasWork) {
+      o.quiet = 0;
+      if (o.state === 'asleep') { o.state = 'connecting'; o.timer = CONNECT_S; }
+      else if (o.state === 'connecting') { o.timer -= dt; if (o.timer <= 0) o.state = 'serving'; }
+      else o.state = 'serving';
+    } else if (o.state !== 'asleep') {
+      if (o.state !== 'idle') { o.state = 'idle'; o.quiet = 0; }
+      o.quiet += dt;
+      if (o.quiet >= IDLE_S) o.state = 'asleep';
+    }
+    const target = { asleep: 0, connecting: 10, serving: 18, idle: 12 }[o.state];
+    o.setLift(o.z + (target - o.z) * Math.min(1, dt * 6));
+    const serving = o.isAdmin ? 'violet' : o.i === 0 ? 'blue' : 'amber';
+    o.setKind(o.state === 'serving' ? serving : o.state === 'idle' ? (o.isAdmin ? 'violet' : o.i === 0 ? 'blue' : 'amber') : KIND[o.state]);
+    o.setIcon({ asleep: 'moon', connecting: 'plug', serving: o.isAdmin ? 'shield-check' : 'box', idle: 'timer' }[o.state]);
+  }
+
+  let overflow = 0;
+  function step(dt) {
+    let remaining = rate, over = 0;
+    for (const o of objects) {
+      const share = o.i === SIZE - 1 ? remaining : Math.min(remaining, CAP * BUSY);
+      remaining -= share;
+      if (o.i > 0) over += share;
+      o.share = share;
+      o.load += (share / CAP - o.load) * Math.min(1, dt * 3);
+      advance(o, share > 0.5, dt);
+    }
+    overflow = rate > 0 ? over / rate : 0;
+    admin.share = adminOn ? 6 : 0;
+    admin.load += (admin.share / CAP - admin.load) * Math.min(1, dt * 3);
+    advance(admin, adminOn, dt);
+  }
+
+  // ── particles ──
+  const MAX_PARTS = 160;
+  const parts = [];
+  const pick = (weights) => { let r = Math.random(), i = 0; for (; i < weights.length - 1; i++) { r -= weights[i]; if (r <= 0) break; } return i; };
+  function route() {
+    let r = Math.random() * rate;
+    for (const o of objects) { r -= o.share; if (r <= 0) return o; }
+    return objects[SIZE - 1];
+  }
+  function spawn(isAdmin) {
+    if (parts.length >= MAX_PARTS) return;
+    const w = workers[pick(WEIGHTS)];
+    const device = devices[Math.floor(Math.random() * devices.length)];
+    const segs = [];
+    if (isAdmin) {
+      segs.push([w, admin, 'p-lane', 34], [admin, primary, 'p-lane', 40]);
+    } else {
+      const o = route();
+      const tone = o.i === 0 ? 'p-blue' : 'p-amber';
+      segs.push([device, w, 'p-violet', 40]);
+      if (o.i > 0 && objects[0].load >= BUSY && Math.random() < 0.3) segs.push([w, objects[0], 'p-rose', 30], [objects[0], w, 'p-rose', 30]);
+      segs.push([w, o, tone, 34], [o, primary, tone, 40]);
+    }
+    const node = el('circle', { r: 4.2, class: `part ${segs[0][2]}` }, L.parts);
+    parts.push({ segs, i: 0, t: 0, node });
+  }
+
+  // ── frame ──
+  let spawnDebt = 0, adminDebt = 0;
+  function frame(dt) {
+    step(dt);
+    // lanes follow lifted objects
+    const all = [...objects, admin];
+    workers.forEach((w, wi) => {
+      clientLanes[wi].setAttribute('d', arc(clientHub, w.top(), 30));
+      clientLanes[wi].style.opacity = rate > 0 ? 0.3 : 0.1;
+      all.forEach((o, oi) => {
+        const p = workLanes[wi][oi];
+        const awake = o.state !== 'asleep';
+        p.setAttribute('d', arc(w.top(), o.top(), 26));
+        p.style.opacity = awake ? (o.share > 0.5 ? 0.32 : 0.14) : 0.05;
+      });
+    });
+    all.forEach((o, oi) => {
+      const p = sockLanes[oi];
+      p.setAttribute('d', arc(o.top(), primary.top(), 36));
+      p.setAttribute('class', `sock k-${o.kind === 'sleep' && o.state !== 'asleep' ? (o.isAdmin ? 'violet' : 'blue') : o.kind}`);
+      p.style.opacity = o.state === 'asleep' ? 0 : o.state === 'idle' ? 0.35 : 0.85;
+    });
+
+    // particles
+    if (!reduce) {
+      spawnDebt += (Math.min(rate, 180) / 7) * dt;
+      while (spawnDebt >= 1) { spawnDebt -= 1; spawn(false); }
+      adminDebt += (adminOn ? 1.2 : 0) * dt;
+      while (adminDebt >= 1) { adminDebt -= 1; spawn(true); }
+    }
+    for (let k = parts.length - 1; k >= 0; k--) {
+      const p = parts[k];
+      const [a, b, tone, lift] = p.segs[p.i];
+      p.t += dt * 1.6;
+      if (p.t >= 1) {
+        p.i += 1; p.t = 0;
+        if (p.i >= p.segs.length) { p.node.remove(); parts.splice(k, 1); continue; }
+        p.node.setAttribute('class', `part ${p.segs[p.i][2]}`);
+        continue;
+      }
+      const [x, y] = at(a.top(), b.top(), p.t, lift);
+      p.node.setAttribute('cx', f(x)); p.node.setAttribute('cy', f(y));
+    }
+
+    // badges follow their blocks
+    workers.forEach((w, i) => { const [x, y] = P(...w.top()); workerBadges[i].at(x, y - 26); });
+    all.forEach((o, i) => { const [x, y] = P(...o.top()); objBadges[i].at(x, y - 24); });
+    { const [x, y] = P(TX.clients, -150, 30); crowd.at(x, y - 10); }
+    { const [x, y] = P(...primary.top()); dbBadge.at(x, y - 58); }
+  }
+
+  // ── readouts (4 times a second) ──
+  const $ = (id) => document.getElementById(id);
+  const nf = new Intl.NumberFormat('en-US');
+  function connectionsOf(o) {
+    if (o.state === 'asleep') return 0;
+    if (o.state === 'connecting' || o.state === 'idle') return 1;
+    return Math.max(1, Math.min(MAX_POOL, Math.ceil(Math.min(1, o.load) * MAX_POOL)));
+  }
+  function readouts() {
+    const all = [...objects, admin];
+    const awake = all.filter((o) => o.state !== 'asleep').length;
+    const conns = all.reduce((n, o) => n + connectionsOf(o), 0);
+    const users = Math.round(rate * 42);
+    $('m-users').textContent = nf.format(users);
+    $('m-awake').textContent = String(awake);
+    $('m-awake-s').textContent = awake === 0 ? 'nothing billed' : `of ${SIZE} + admin lane`;
+    $('m-conn').textContent = String(conns);
+    $('m-conn-s').textContent = rate > 0 ? `vs ${nf.format(rate)} handshakes/s without a pool` : 'all closed';
+    $('m-over').textContent = `${Math.round(overflow * 100)}%`;
+    crowd.set(`${nf.format(users)} users`);
+    workers.forEach((w, i) => workerBadges[i].set(`${w.colo} · ${Math.round(rate * WEIGHTS[i])}/s`));
+    all.forEach((o, i) => {
+      const label = o.state === 'asleep' ? 'asleep'
+        : o.state === 'connecting' ? 'connecting'
+        : o.state === 'idle' ? `idle · ${Math.max(0, Math.ceil(IDLE_S - o.quiet))}s`
+        : `${Math.min(64, Math.round(o.load * 64))}/64${o.load >= BUSY - 0.01 ? ' busy' : ''}`;
+      const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : o.load >= BUSY - 0.01 ? '--rose' : o.isAdmin ? '--violet' : o.i === 0 ? '--blue' : '--orange-2';
+      objBadges[i].set(label, color);
+    });
+    dbBadge.set(`primary · ${conns} conns`);
+    const busiest = rate > 0 ? route() : null;
+    $('timing').innerHTML = !busiest
+      ? '<span class="h">No requests.</span> Every object is asleep, and nothing is billed.'
+      : `<span class="h">server-timing:</span> object;dur=<span class="n">${(22 + Math.random() * 16).toFixed(1)}</span>;desc=<span class="d">"BOM"</span>, edge;dur=<span class="n">${(30 + Math.random() * 18).toFixed(1)}</span>;desc=<span class="d">"pool-${busiest.i}"</span>${busiest.i > 0 ? ', overflow;desc=<span class="d">"2"</span>' : ''}`;
+  }
+
+  // ── fit the viewBox to the content ──
+  function fit() {
+    const boxes = [L.plat, L.blocks, L.labels].map((g) => g.getBBox());
+    const x0 = Math.min(...boxes.map((b) => b.x)) - 24, y0 = Math.min(...boxes.map((b) => b.y)) - 40;
+    const x1 = Math.max(...boxes.map((b) => b.x + b.width)) + 24, y1 = Math.max(...boxes.map((b) => b.y + b.height)) + 16;
+    svg.setAttribute('viewBox', `${f(x0)} ${f(y0)} ${f(x1 - x0)} ${f(y1 - y0)}`);
+  }
+
+  // ── controls ──
+  const rateInput = $('rate');
+  function setRate(v) {
+    rate = v; rateInput.value = String(v); $('rate-out').textContent = String(v);
+    document.querySelectorAll('.presets button').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === v)));
+  }
+  rateInput.addEventListener('input', () => setRate(Number(rateInput.value)));
+  document.querySelectorAll('.presets button').forEach((b) => b.addEventListener('click', () => setRate(Number(b.dataset.rate))));
+  $('admin').addEventListener('change', (e) => (adminOn = e.target.checked));
+
+  // Settle into a running state, then animate.
+  for (let i = 0; i < 40; i++) frame(0.05);
+  parts.splice(0).forEach((p) => p.node.remove());
+  readouts();
+  fit();
+  let last = performance.now(), clock = 0;
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    frame(dt);
+    clock += dt;
+    if (clock > 0.25) { clock = 0; readouts(); }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>

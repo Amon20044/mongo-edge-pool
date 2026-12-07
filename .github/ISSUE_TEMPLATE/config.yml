@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or idea
+    url: https://github.com/Amon20044/mongo-edge-pool/discussions
+    about: Ask how to use the pool, or share how you use it.
+  - name: Security problem
+    url: https://github.com/Amon20044/mongo-edge-pool/security/advisories/new
+    about: Report vulnerabilities privately.
