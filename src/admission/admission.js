@@ -158,7 +158,8 @@ class PriorityAdmission {
           lane.stats.timedOut += 1;
           reject(new OverloadError(`lane ${lane.name}: waited ${wait} ms`, { lane: lane.name, retryAfterMs: this.retryAfter(lane), reason: 'wait timeout' }));
         }, wait);
-        w.timer.unref?.();
+        // Not unref'd: a caller is awaiting this promise, so the timer is pending work and must keep
+        // a Node.js process alive until the request is granted or refused.
       }
       if (signal) {
         signal.addEventListener(

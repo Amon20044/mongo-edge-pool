@@ -31,6 +31,12 @@ All notable changes to this project are listed here. The format follows
 - The admission module moved to `mongo-edge-pool/admission`, and the default `rating` lane is now
   named `batch`.
 
+### Fixed
+
+- A request waiting in an admission queue keeps a Node.js process alive until it is granted or
+  refused. Its timeout timer was unreferenced, so a process could exit with the request still
+  waiting.
+
 ## 0.1.0
 
 - Admission control and leased capacity for MongoDB on Workers.
