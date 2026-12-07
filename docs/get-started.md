@@ -109,6 +109,9 @@ Bind the pool object, add its migration, and enable `nodejs_compat` (the driver 
 }
 ```
 
+Only `MONGODB_URI`, the binding, the flag and the migration are required; every variable is listed,
+with where to find its value, in [Environment variables](environment.md).
+
 Set `POOL_LOCATION` to the [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/#provide-a-location-hint)
 closest to your MongoDB cluster, for example `weur` for Frankfurt or `apac` for Mumbai. Every query
 travels from the object to the database, so this distance matters most.

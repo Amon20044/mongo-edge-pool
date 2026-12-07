@@ -9,6 +9,10 @@ MEP ships with battle-tested defaults, so a new pool works well without any sett
 starting point, not limits: every value on this page can be changed to fit your traffic, your
 cluster and your budget.
 
+> [!TIP]
+> Looking for what to set and where to find each value? See
+> [Environment variables](environment.md): required and optional, with links.
+
 > [!NOTE]
 > **Defaults, not limits.** Numbers you see elsewhere on this site, such as 8 connections per
 > object, 64 requests at once and a 60-second idle close, are these defaults. Change them with a

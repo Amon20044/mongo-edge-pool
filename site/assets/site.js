@@ -23,7 +23,15 @@
   }
   $$('[data-copy-text]').forEach((b) => b.addEventListener('click', () => copy(b.dataset.copyText, b)));
   $$('[data-copy-target]').forEach((b) => b.addEventListener('click', () => { const el = document.getElementById(b.dataset.copyTarget); copy(el.value ?? el.textContent, b); }));
-  $$('.prose pre').forEach((pre) => {
+  // Code cards (docs): the copy button sits in the header next to the language label.
+  $$('.prose figure.code').forEach((fig) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'copy'; b.innerHTML = '<span>Copy</span>';
+    b.setAttribute('aria-label', 'Copy code');
+    b.addEventListener('click', () => copy(fig.querySelector('code')?.textContent ?? '', b));
+    fig.querySelector('figcaption')?.append(b);
+  });
+  $$('.prose pre:not(.shiki)').forEach((pre) => {
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'copy'; b.innerHTML = '<span>Copy</span>';
     b.addEventListener('click', () => copy(pre.querySelector('code')?.textContent ?? pre.textContent, b));

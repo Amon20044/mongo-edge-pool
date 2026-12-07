@@ -574,7 +574,7 @@ pre { margin: 0; padding: 16px 18px; overflow-x: auto; font: 13px/1.7 var(--mono
 .callout b { font-weight: 600; }
 .callout p { color: var(--ink-2); margin: 0 !important; }
 .callout.caution, .callout.warning { --c: var(--amber); background: var(--amber-bg); box-shadow: inset 0 0 0 1px var(--amber-line); }
-.callout.tip { --c: var(--green); }
+.callout.hint { --c: var(--green); }
 .callout.important { --c: var(--violet); }
 .prose .callout { margin: 0 0 18px; }
 
@@ -752,7 +752,7 @@ main > .section#problem { border-top: 0; margin-top: 0; padding-top: 48px; }
 .faq details[open] summary::after { color: var(--accent-text); }
 .guide-card:hover .g-foot > span:last-child, .ap-link:hover .ic { color: var(--accent-text); }
 .lvl, .def { background: var(--bg); box-shadow: 0 0 0 1px var(--border); }
-.callout.tip { --c: var(--accent); }
+.callout.hint { --c: var(--accent); }
 .tip-pop { box-shadow: var(--shadow-float); border-radius: 10px; }
 .dg-node.k-orange { fill: var(--node-bg); stroke: var(--accent-2); }
 @media (max-width: 720px) { .cmp { background: transparent; gap: 10px; } .cmp-row { gap: 1px; background: var(--border); box-shadow: 0 0 0 1px var(--border); } }
@@ -784,3 +784,27 @@ html, body { overflow-x: clip; }
   .layer-opt { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 12px 14px; }
   .layer-opt > .btn { grid-column: 1 / -1; width: 100%; }
 }
+
+/* ── docs code cards (Shiki, dual theme) ─────────────── */
+.prose figure.code { margin: 0 0 18px; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px var(--border); background: var(--code-surface, #fbfaf9); }
+.prose figure.code figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 0 6px 0 14px; border-bottom: 1px solid var(--border); background: var(--shell); font: 500 11.5px var(--mono); letter-spacing: 0.04em; text-transform: uppercase; color: var(--fg-subtle); }
+.prose figure.code figcaption .copy { text-transform: none; letter-spacing: 0; color: var(--fg-muted); opacity: 1; position: static; height: 26px; }
+.prose figure.code figcaption .copy:hover { background: var(--hover); color: var(--fg); }
+.prose figure.code[data-lang="sh"] figcaption span::before { content: "$ "; color: var(--accent-text); }
+.prose pre.shiki { margin: 0; border-radius: 0; box-shadow: none; padding: 14px 16px; font: 13px/1.7 var(--mono); background: transparent !important; overflow-x: auto; }
+.prose pre.shiki code { font-size: 13px; color: inherit; }
+.shiki, .shiki span { color: var(--shiki-light); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .shiki, :root:not([data-theme="light"]) .shiki span { color: var(--shiki-dark); } :root:not([data-theme="light"]) { --code-surface: #0f0e0e; } }
+:root[data-theme="dark"] .shiki, :root[data-theme="dark"] .shiki span { color: var(--shiki-dark); }
+:root[data-theme="dark"] { --code-surface: #0f0e0e; }
+
+/* tables: names never break mid-word; needed badges */
+.prose td code { white-space: nowrap; overflow-wrap: normal; }
+.prose td small { display: block; margin-top: 4px; font-size: 12.5px; color: var(--fg-subtle); }
+.need { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font: 500 12px var(--font); white-space: nowrap; box-shadow: 0 0 0 1px currentColor inset; }
+.need::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.need.req { color: var(--accent-text); background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.need.rec { color: var(--link-blue, #2563eb); background: color-mix(in srgb, #2563eb 8%, transparent); }
+.need.opt { color: var(--fg-subtle); background: transparent; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .need.rec { color: #7cb3ff; } }
+:root[data-theme="dark"] .need.rec { color: #7cb3ff; }

@@ -20,6 +20,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Marked } from 'marked';
 import { parse as parseYaml } from 'yaml';
+import { createHighlighter } from 'shiki';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path) => readFileSync(join(root, path), 'utf8');
@@ -30,7 +31,7 @@ const FULL_NAME = 'MEP: Mongo Edge Pool';
 const pkg = JSON.parse(read('package.json'));
 
 const DOC_GROUPS = [
-  ['Start here', ['get-started', 'database-client', 'benchmarks']],
+  ['Start here', ['get-started', 'environment', 'database-client', 'benchmarks']],
   ['Concepts', ['architecture', 'algorithms', 'sizing-and-cost']],
   ['How-to', ['frameworks', 'operations', 'performance', 'custom-domains']],
   ['Reference', ['configuration', 'admission', 'api']],
@@ -71,6 +72,22 @@ const icon = (name) => `<svg class="ic" aria-hidden="true"><use href="#i-${name}
 
 // The mark: a pool of three objects, the first one awake.
 const MARK = `<svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="mep-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2927"/><stop offset="1" stop-color="#121110"/></linearGradient><linearGradient id="mep-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff9a6b"/><stop offset="1" stop-color="#ff5e1f"/></linearGradient></defs><rect width="32" height="32" rx="8.5" fill="url(#mep-bg)"/><rect x=".5" y=".5" width="31" height="31" rx="8" fill="none" stroke="#f0e3de" stroke-opacity=".1"/><path d="M7 21.3L16 25.55L16 28.15L7 23.9Z" fill="#272422"/><path d="M16 25.55L25 21.3L25 23.9L16 28.15Z" fill="#1e1c1a"/><path d="M16 17.05L25 21.3L16 25.55L7 21.3Z" fill="#3d3936"/><path d="M7 14.7L16 18.95L16 21.55L7 17.3Z" fill="#55504c"/><path d="M16 18.95L25 14.7L25 17.3L16 21.55Z" fill="#433f3c"/><path d="M16 10.45L25 14.7L16 18.95L7 14.7Z" fill="#86807c"/><path d="M7 14.7L16 10.45L25 14.7" fill="none" stroke="#b3aca7" stroke-width=".55" stroke-linejoin="round"/><path d="M7 8.1L16 12.35L16 14.95L7 10.7Z" fill="#d9480f"/><path d="M16 12.35L25 8.1L25 10.7L16 14.95Z" fill="#b23a0b"/><path d="M16 3.85L25 8.1L16 12.35L7 8.1Z" fill="url(#mep-g)"/><path d="M7 8.1L16 3.85L25 8.1" fill="none" stroke="#ffd2bd" stroke-width=".55" stroke-linejoin="round"/></svg>`;
+
+// ── code highlighting (build time only: pages ship colored HTML, no client JavaScript) ────────────────
+
+const CODE_THEMES = { light: 'github-light-default', dark: 'github-dark-default' };
+const highlighter = await createHighlighter({ themes: Object.values(CODE_THEMES), langs: ['ts', 'js', 'jsonc', 'json', 'sh', 'txt', 'mermaid', 'toml', 'yaml', 'html', 'css'] });
+const LANG_ALIASES = { typescript: 'ts', javascript: 'js', shell: 'sh', bash: 'sh', zsh: 'sh', console: 'sh', text: 'txt', plaintext: 'txt', '': 'txt' };
+const LANG_LABELS = { ts: 'TypeScript', js: 'JavaScript', jsonc: 'JSONC', json: 'JSON', sh: 'Terminal', mermaid: 'Diagram', toml: 'TOML', yaml: 'YAML', html: 'HTML', css: 'CSS', txt: 'Text' };
+
+/** A code block as a card: a language label and copy button above dual-theme highlighted code. */
+function codeBlock(code, rawLang = '') {
+  const requested = String(rawLang).trim().split(/\s+/)[0].toLowerCase();
+  const lang = LANG_ALIASES[requested] ?? requested;
+  const known = highlighter.getLoadedLanguages().includes(lang) ? lang : 'txt';
+  const html = highlighter.codeToHtml(code.replace(/\n$/, ''), { lang: known, themes: CODE_THEMES, defaultColor: false });
+  return `<figure class="code" data-lang="${known}"><figcaption><span>${LANG_LABELS[known] ?? known.toUpperCase()}</span></figcaption>${html}</figure>\n`;
+}
 
 // ── markdown ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -116,14 +133,18 @@ const marked = new Marked({
       const external = /^https?:/.test(target) && !target.startsWith(SITE);
       return `<a href="${escapeHtml(target)}"${title ? ` title="${escapeHtml(title)}"` : ''}${external ? ' rel="noopener"' : ''}>${text}</a>`;
     },
+    code({ text, lang }) {
+      return codeBlock(text, lang ?? '');
+    },
     // GitHub-style alerts (> [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]) render as callouts.
     blockquote({ tokens }) {
       const body = this.parser.parse(tokens);
       const m = body.match(/^<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/);
       if (!m) return `<blockquote>\n${body}</blockquote>\n`;
       const kind = m[1].toLowerCase();
+      const variant = kind === 'tip' ? 'hint' : kind; // `.tip` is the tooltip class
       const glyph = { note: 'info', tip: 'check', important: 'info', warning: 'triangle-alert', caution: 'triangle-alert' }[kind];
-      return `<div class="callout ${kind}" role="note">${icon(glyph)}<div>${body.replace(m[0], '<p>')}</div></div>\n`;
+      return `<div class="callout ${variant}" role="note">${icon(glyph)}<div>${body.replace(m[0], '<p>')}</div></div>\n`;
     },
     table(token) {
       const cell = (c, tag) => `<${tag}${c.align ? ` style="text-align:${c.align}"` : ''}>${this.parser.parseInline(c.tokens)}</${tag}>`;
