@@ -52,13 +52,16 @@
     const [ox, oy] = P(cx - s / 2, cy - s / 2, z1);
     const ig = el('g', { class: 'glyph', transform: `matrix(${C30},${S30},${-C30},${S30},${f(ox)},${f(oy)})` }, lift);
     const use = el('use', { href: `#i-${icon}`, width: s, height: s }, ig);
+    let face = null;
     if (name) {
       // On the +x face, which looks toward the next tier and is never hidden by a neighbour.
       const [fx, fy] = P(x1, y1, z1);
       const tg = el('g', { transform: `matrix(${C30},${-S30},0,1,${f(fx)},${f(fy)})` }, lift);
-      el('text', { x: d / 2, y: h / 2 + 4, class: 'face', 'text-anchor': 'middle' }, tg).textContent = name;
+      face = el('text', { x: d / 2, y: h / 2 + 4, class: 'face', 'text-anchor': 'middle' }, tg);
+      face.textContent = name;
     }
     return { g, lift, use, cx, cy, h: z1, z: 0, depth: cx + cy, top() { return [this.cx, this.cy, this.h + this.z]; },
+      setName(n) { if (face && face.textContent !== n) face.textContent = n; },
       setKind(k) { if (this.kind !== k) { g.setAttribute('class', `blk k-${k}`); this.kind = k; } },
       setIcon(i) { if (this.icon !== i) { use.setAttribute('href', `#i-${i}`); this.icon = i; } },
       setLift(z) { this.z = z; lift.setAttribute('transform', `translate(0,${f(-z)})`); } };
@@ -105,7 +108,9 @@
     const g = el('g', { class: 'tier', transform: `translate(${f(sx)},${f(sy)})` }, L.labels);
     el('use', { href: `#i-${icon}`, x: -9, y: -2, width: 18, height: 18, class: 'glyph-flat' }, g);
     el('text', { x: 0, y: 32, 'text-anchor': 'middle' }, g).textContent = title;
-    el('text', { x: 0, y: 49, 'text-anchor': 'middle', class: 'sub' }, g).textContent = sub;
+    const subText = el('text', { x: 0, y: 49, 'text-anchor': 'middle', class: 'sub' }, g);
+    subText.textContent = sub;
+    return subText;
   }
 
   function arc(a, b, lift, n = 20) {
@@ -140,7 +145,9 @@
   const WEIGHTS = [0.34, 0.28, 0.22, 0.16];
   const workers = ROWS4.map((y, i) => Object.assign(block({ cx: TX.workers, cy: y, w: 62, d: 62, h: 30, kind: 'orange', icon: 'zap', name: 'worker' }), { colo: COLOS[i] }));
   const objects = POOL_Y.map((y, i) => Object.assign(block({ cx: TX.pool, cy: y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: `pool-${i}` }), { i, state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0 }));
-  const coord = block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 26, kind: 'sleep', icon: 'moon', name: 'coord' });
+  // The object beside the pool: the coordinator (Worker client setup) or the admin object
+  // (existing-app setup: dashboard traffic on its own object, never refused).
+  const coord = Object.assign(block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 26, kind: 'sleep', icon: 'moon', name: 'coord' }), { i: -1, state: 'asleep', load: 0, quiet: 0, timer: 0 });
   const primary = cylinder({ cx: TX.db, cy: -6, r: 44, h: 70, kind: 'green', icon: 'leaf' });
   const secondaries = [cylinder({ cx: TX.db, cy: -122, r: 32, h: 50, kind: 'green', icon: 'database' }), cylinder({ cx: TX.db, cy: 112, r: 32, h: 50, kind: 'green', icon: 'database' })];
 
@@ -154,12 +161,14 @@
   const workLanes = workers.map(() => objects.map(() => lane('blue')));
   const sockLanes = objects.map(() => lane('blue', 'sock'));
   const beatLanes = objects.map(() => lane('violet', 'beat'));
+  const adminLanes = workers.map(() => lane('violet'));
+  const adminSock = lane('violet', 'sock');
   secondaries.forEach((s) => el('path', { class: 'repl', d: arc(primary.top(), s.top(), 26) }, L.lanes));
 
   // ── labels ──
   tierLabel(TX.clients, 205, 'users', 'Clients', 'apps and browsers');
   tierLabel(TX.workers, 205, 'zap', 'Workers', '4 isolates, one view of the pool');
-  tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, coordinator');
+  const poolSub = tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, coordinator');
   tierLabel(TX.db, 200, 'database', 'MongoDB', 'replica set');
   const crowd = badge('0 users');
   const workerBadges = workers.map((w) => badge(`${w.colo} · 0/s`, '--orange'));
@@ -170,6 +179,8 @@
 
   // ── model ──
   let rate = 60;
+  let mode = 'client'; // 'client': mongoEdge + coordinator · 'app': the app in the pool + admin object
+  const ADMIN_RATE = 6; // admin requests a second while anyone uses the API
   const KIND = { asleep: 'sleep', connecting: 'cyan', idle: 'sleep' };
   function advance(o, hasWork, dt) {
     if (hasWork) {
@@ -223,11 +234,24 @@
       o.load += (target[o.i] - o.load) * Math.min(1, dt * 3);
       advance(o, target[o.i] > 0.005, dt);
     }
-    const awake = objects.some((o) => o.state !== 'asleep');
-    coord.awake = awake;
-    coord.setKind(awake ? 'violet' : 'sleep');
-    coord.setIcon(awake ? 'network' : 'moon');
-    coord.setLift(coord.z + ((awake ? 12 : 0) - coord.z) * Math.min(1, dt * 6));
+    if (mode === 'client') {
+      // Awake while any pool object is: heartbeats arrive only with traffic.
+      const awake = objects.some((o) => o.state !== 'asleep');
+      coord.state = awake ? 'serving' : 'asleep';
+      coord.awake = awake;
+      coord.setName('coord');
+      coord.setKind(awake ? 'violet' : 'sleep');
+      coord.setIcon(awake ? 'network' : 'moon');
+      coord.setLift(coord.z + ((awake ? 12 : 0) - coord.z) * Math.min(1, dt * 6));
+    } else {
+      // Its own object and connection: it wakes for admin work and sleeps after the idle time.
+      advance(coord, rate > 0, dt);
+      coord.awake = coord.state !== 'asleep';
+      coord.setName('admin');
+      coord.setKind(coord.state === 'serving' || coord.state === 'idle' ? 'violet' : KIND[coord.state]);
+      coord.setIcon({ asleep: 'moon', connecting: 'plug', serving: 'shield-check', idle: 'timer' }[coord.state]);
+      coord.load = coord.state === 'serving' ? ADMIN_RATE / CAP : 0;
+    }
   }
 
   // ── particles ──
@@ -239,11 +263,15 @@
     for (const o of objects) { r -= o.share; if (r <= 0) return o; }
     return objects[SIZE - 1];
   }
-  function spawn(beatFrom) {
+  function spawn(beatFrom, admin = false) {
     if (parts.length >= MAX_PARTS) return;
     const segs = [];
     if (beatFrom) {
       segs.push([beatFrom, coord, 'p-lane', 22]);
+    } else if (admin) {
+      const w = workers[pick(WEIGHTS)];
+      const device = devices[Math.floor(Math.random() * devices.length)];
+      segs.push([device, w, 'p-violet', 40], [w, coord, 'p-lane', 30], [coord, primary, 'p-lane', 40]);
     } else {
       const w = workers[pick(WEIGHTS)];
       const device = devices[Math.floor(Math.random() * devices.length)];
@@ -278,16 +306,28 @@
       p.style.opacity = o.state === 'asleep' ? 0 : o.state === 'idle' ? 0.35 : 0.85;
       const b = beatLanes[oi];
       b.setAttribute('d', arc(o.top(), coord.top(), 22));
-      b.style.opacity = o.state === 'serving' ? 0.55 : 0;
+      b.style.opacity = mode === 'client' && o.state === 'serving' ? 0.55 : 0;
     });
+    workers.forEach((w, wi) => {
+      adminLanes[wi].setAttribute('d', arc(w.top(), coord.top(), 26));
+      adminLanes[wi].style.opacity = mode === 'app' && coord.state === 'serving' ? 0.28 : 0;
+    });
+    adminSock.setAttribute('d', arc(coord.top(), primary.top(), 36));
+    adminSock.style.opacity = mode === 'app' ? (coord.state === 'asleep' ? 0 : coord.state === 'idle' ? 0.35 : 0.85) : 0;
 
     // particles
     if (!reduce) {
       spawnDebt += (Math.min(rate, 180) / 7) * dt;
       while (spawnDebt >= 1) { spawnDebt -= 1; spawn(false); }
-      // About one heartbeat per serving object per second.
-      beatDebt += objects.filter((o) => o.state === 'serving').length * 0.8 * dt;
-      while (beatDebt >= 1) { beatDebt -= 1; const serving = objects.filter((o) => o.state === 'serving'); if (serving.length) spawn(serving[Math.floor(Math.random() * serving.length)]); }
+      if (mode === 'client') {
+        // About one heartbeat per serving object per second.
+        beatDebt += objects.filter((o) => o.state === 'serving').length * 0.8 * dt;
+        while (beatDebt >= 1) { beatDebt -= 1; const serving = objects.filter((o) => o.state === 'serving'); if (serving.length) spawn(serving[Math.floor(Math.random() * serving.length)]); }
+      } else {
+        // Admin requests go to their own object, even when every pool object is full.
+        beatDebt += (coord.state === 'serving' ? 1.2 : 0) * dt;
+        while (beatDebt >= 1) { beatDebt -= 1; spawn(null, true); }
+      }
     }
     for (let k = parts.length - 1; k >= 0; k--) {
       const p = parts[k];
@@ -322,14 +362,17 @@
   function readouts() {
     const awake = objects.filter((o) => o.state !== 'asleep').length;
     const serving = objects.filter((o) => o.state === 'serving').length;
-    const conns = objects.reduce((n, o) => n + connectionsOf(o), 0);
+    const conns = objects.reduce((n, o) => n + connectionsOf(o), 0) + (mode === 'app' && coord.state !== 'asleep' ? (coord.state === 'serving' ? 2 : 1) : 0);
     const users = Math.round(rate * 42);
     $('m-awake').textContent = String(awake);
     $('m-awake-s').textContent = awake === 0 ? 'nothing billed' : `of ${SIZE} objects`;
     $('m-conn').textContent = String(conns);
     $('m-wait').textContent = nf.format(Math.round(waiting));
+    $('m-side-k').textContent = mode === 'client' ? 'Coordinator' : 'Admin object';
     $('m-coord').textContent = coord.awake ? 'awake' : 'asleep';
-    $('m-coord-s').textContent = coord.awake ? `${serving} heartbeat${serving === 1 ? '' : 's'}/s` : 'sleeps with the pool';
+    $('m-coord-s').textContent = mode === 'client'
+      ? (coord.awake ? `${serving} heartbeat${serving === 1 ? '' : 's'}/s` : 'sleeps with the pool')
+      : (coord.state === 'serving' ? `${ADMIN_RATE}/s, never refused` : coord.awake ? 'idle, then sleeps' : 'sleeps without admins');
     crowd.set(`${nf.format(users)} users`);
     workers.forEach((w, i) => workerBadges[i].set(`${w.colo} · ${Math.round(rate * WEIGHTS[i])}/s`));
     objects.forEach((o, i) => {
@@ -341,15 +384,16 @@
       const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : regime === 'full' ? '--rose' : o.i === 0 ? '--blue' : '--orange-2';
       objBadges[i].set(label, color);
     });
-    coordBadge.set(coord.awake ? `coordinator · ${serving}/s` : 'coordinator · asleep', coord.awake ? '--violet' : '--sleep');
+    if (mode === 'client') coordBadge.set(coord.awake ? `coordinator · ${serving}/s` : 'coordinator · asleep', coord.awake ? '--violet' : '--sleep');
+    else coordBadge.set(coord.state === 'serving' ? `admin · ${ADMIN_RATE}/s` : coord.state === 'asleep' ? 'admin · asleep' : `admin · ${coord.state}`, coord.state === 'serving' ? '--violet' : coord.state === 'connecting' ? '--cyan' : '--sleep');
     dbBadge.set(`primary · ${conns} conns`);
     const share = rampTo > 0 && target[0] > RAMP ? Math.round(Math.min(1, (target[0] - RAMP) / (BUSY - RAMP)) * 100) : 0;
     const text = {
-      idle: 'No traffic. Every object and the coordinator are asleep: nothing is billed.',
+      idle: `No traffic. Every object and the ${mode === 'client' ? 'coordinator' : 'admin object'} are asleep: nothing is billed.`,
       fill: 'Fill first. pool-0 serves everything on one warm connection; the rest sleep.',
       ramp: `Ramp. pool-0 is past 60%, so ${share}% of new calls start on the next object.`,
       'round robin': 'Round robin. Every object is busy, so calls spread by free capacity.',
-      full: `Every object is full. ${nf.format(Math.round(waiting))} calls/s wait their turn, round robin, instead of failing.`,
+      full: `Every object is full. ${nf.format(Math.round(waiting))} calls/s wait their turn, round robin, instead of failing.${mode === 'app' ? ' Admin requests still go straight through.' : ''}`,
     }[regime];
     $('timing').innerHTML = `<span class="h">routing:</span> <span class="d">${text}</span>`;
   }
@@ -366,10 +410,27 @@
   const rateInput = $('rate');
   function setRate(v) {
     rate = v; rateInput.value = String(v); $('rate-out').textContent = String(v);
-    document.querySelectorAll('.presets button').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === v)));
+    document.querySelectorAll('[data-rate]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === v)));
   }
   rateInput.addEventListener('input', () => setRate(Number(rateInput.value)));
-  document.querySelectorAll('.presets button').forEach((b) => b.addEventListener('click', () => setRate(Number(b.dataset.rate))));
+  document.querySelectorAll('[data-rate]').forEach((b) => b.addEventListener('click', () => setRate(Number(b.dataset.rate))));
+  function setMode(m) {
+    mode = m;
+    poolSub.textContent = m === 'client' ? 'pool-0 to pool-4, coordinator' : 'pool-0 to pool-4, admin object';
+    coord.state = 'asleep'; coord.quiet = 0;
+    document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === m)));
+    const note = document.getElementById('mode-note');
+    if (note) note.innerHTML = m === 'client'
+      ? 'Your Worker calls <code>mongoEdge(…).db()</code>; pool objects run the queries and report their load to a coordinator that sleeps with the pool. <a href="docs/database-client/">Database client</a>'
+      : 'Your whole app (Mongoose, Express, Hono) runs in the pool; no query changes. Admin requests get their own object, served even when the pool is full. <a href="docs/existing-app/">Move an existing app</a>';
+  }
+  document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
+  // Links can open a view: ?setup=app&rate=560
+  const params = new URLSearchParams(location.search);
+  if (params.get('setup') === 'app') setMode('app');
+  const linkedRate = Number(params.get('rate'));
+  if (Number.isFinite(linkedRate) && linkedRate >= 0 && linkedRate <= 600 && params.has('rate')) setRate(Math.round(linkedRate / 5) * 5);
 
   // Settle into a running state, then animate.
   for (let i = 0; i < 40; i++) frame(0.05);

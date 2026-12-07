@@ -891,3 +891,9 @@ main > .section#simulator { border-top: 0; margin-top: 0; padding-top: 40px; }
 .beat { fill: none; stroke: var(--violet); stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 3 5; animation: flow 1.4s linear infinite; transition: opacity 0.4s; }
 .codebox pre { min-height: 236px; }
 @media (max-width: 900px) { .codebox pre { min-height: 0; } }
+
+.presets.modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.mode-note { font-size: 13px; color: var(--fg-muted); line-height: 1.5; }
+.mode-note code { font-size: 12px; }
+
+.timing { white-space: normal; line-height: 1.55; }

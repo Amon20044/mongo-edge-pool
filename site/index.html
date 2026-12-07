@@ -31,7 +31,7 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
   <section class="wrap section" id="simulator" aria-labelledby="scene-title">
     <div class="section-head">
       <h2 id="scene-title">Watch it balance.</h2>
-      <p class="lead">Drag the traffic. The same routing rules as the library, sped up.</p>
+      <p class="lead">Drag the traffic, and switch between the two setups. The same routing rules as the library, sped up.</p>
     </div>
     <div class="shell scene-card">
       <div class="scene-scroll">
@@ -47,13 +47,18 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
             <button type="button" data-rate="300">{{ICON:rocket}}Launch</button>
             <button type="button" data-rate="560">{{ICON:flame}}Peak</button>
           </div>
+          <div class="presets modes" role="group" aria-label="Setup">
+            <button type="button" data-mode="client" aria-pressed="true">{{ICON:code}}Worker client</button>
+            <button type="button" data-mode="app">{{ICON:boxes}}Existing app</button>
+          </div>
+          <p class="mode-note" id="mode-note">Your Worker calls <code>mongoEdge(…).db()</code>; pool objects run the queries and report their load to a coordinator that sleeps with the pool. <a href="{{BASE}}docs/database-client/">Database client</a></p>
         </div>
         <div class="panel readout">
           <div class="meters">
             <div class="meter"><div class="k">{{ICON:boxes}}Awake</div><div class="v" id="m-awake">0</div><div class="s" id="m-awake-s">of 5 objects</div></div>
             <div class="meter"><div class="k">{{ICON:cable}}Connections</div><div class="v" id="m-conn">0</div><div class="s">8 per object at most</div></div>
             <div class="meter"><div class="k">{{ICON:hourglass}}Waiting</div><div class="v" id="m-wait">0</div><div class="s">calls/s in a queue</div></div>
-            <div class="meter"><div class="k">{{ICON:network}}Coordinator</div><div class="v" id="m-coord">asleep</div><div class="s" id="m-coord-s">no heartbeats</div></div>
+            <div class="meter"><div class="k">{{ICON:network}}<span id="m-side-k">Coordinator</span></div><div class="v" id="m-coord">asleep</div><div class="s" id="m-coord-s">no heartbeats</div></div>
           </div>
           <div class="timing" id="timing" aria-live="polite"></div>
         </div>
