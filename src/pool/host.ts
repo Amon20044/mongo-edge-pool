@@ -60,6 +60,8 @@ export interface TryRunOptions {
    * every object full and chose to wait rather than fail. Default 0.
    */
   extra?: number | undefined;
+  /** A lower ceiling than maxInFlight for this call (a low-priority lane's share). Default maxInFlight. */
+  cap?: number | undefined;
 }
 
 export interface PoolHost<T> {
@@ -147,8 +149,9 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
 
     run: (fn) => idle.run(async () => fn(await connection.get())),
 
-    tryRun<R>(fn: (client: T) => Promise<R>, { extra = 0 }: TryRunOptions = {}): Promise<R> | null {
-      if (idle.active >= maxInFlight + Math.max(0, extra)) return null;
+    tryRun<R>(fn: (client: T) => Promise<R>, { extra = 0, cap }: TryRunOptions = {}): Promise<R> | null {
+      const ceiling = Math.min(maxInFlight, cap ?? maxInFlight) + Math.max(0, extra);
+      if (idle.active >= ceiling) return null;
       idle.begin(); // reserved before any await
       return (async () => {
         try {

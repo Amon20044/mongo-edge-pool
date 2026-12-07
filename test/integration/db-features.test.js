@@ -256,3 +256,70 @@ test('overload: 1,500 concurrent calls on objects limited to 8 in flight: spread
   const s = edge.stats();
   assert.equal(s.counters.calls, 1500);
 });
+
+test('a timed-out read is stopped in MongoDB too (maxTimeMS from the deadline)', async () => {
+  const c = client(namespace(), { timeoutMs: 300 }).db('it_deadline').collection('slow');
+  await c.insertMany(Array.from({ length: 40 }, (_, i) => ({ i })));
+  const marker = `deadline-${Date.now()}`;
+  const t0 = Date.now();
+  // $where runs JavaScript on the server: 50 ms per document, about 2 s in all.
+  await assert.rejects(c.find({ $where: 'sleep(50) || true' }, { comment: marker }).toArray(), (e) => e.name === 'MongoEdgeTimeoutError' || e.codeName === 'MaxTimeMSExpired');
+  assert.ok(Date.now() - t0 < 1500, 'the caller got its answer near its deadline');
+  await sleep(500);
+  const ops = await direct.db('admin').command({ currentOp: 1, 'command.comment': marker });
+  assert.equal(ops.inprog.length, 0, 'no query left running on the server after the deadline');
+});
+
+test('idempotency keys work inside batches and interactive transactions', async () => {
+  const db = client(namespace()).db('it_idem2');
+  const orders = db.collection('orders');
+  const send = () => db.batch([db.call('orders', 'insertOne', { sku: 'pen' }, { idempotencyKey: 'batch-1' }), db.call('orders', 'countDocuments', {})]);
+  const [a] = await send();
+  const [b] = await send();
+  assert.ok(a.insertedId.equals(b.insertedId), 'the batch replays the stored result');
+  const inTx = () => db.batch([db.call('orders', 'insertOne', { sku: 'cap' }, { idempotencyKey: 'tx-1' })], { transaction: true });
+  await inTx();
+  await inTx();
+  const interactive = () => db.transaction(async (tx) => tx.collection('orders').insertOne({ sku: 'ink' }, { idempotencyKey: 'itx-1' }));
+  const x = await interactive();
+  const y = await interactive();
+  assert.ok(x.insertedId.equals(y.insertedId));
+  assert.deepEqual((await orders.find({}).sort({ sku: 1 })).map((d) => d.sku), ['cap', 'ink', 'pen'], 'each keyed write ran once');
+});
+
+test('a stream sorted by _id resumes after its object loses the cursor: nothing lost or repeated', async () => {
+  const pool = namespace();
+  const c = client(pool, { batchSize: 10 }).db('it_resume').collection('rows');
+  await c.insertMany(Array.from({ length: 95 }, (_, i) => ({ _id: i, i })));
+  const seen = [];
+  let dropped = 0;
+  for await (const doc of c.find({ i: { $gte: 0 } }).sort({ _id: 1 }).limit(90)) {
+    seen.push(doc._id);
+    if (seen.length === 25 || seen.length === 61) {
+      // Simulate a restart: every pool object forgets its open cursors.
+      for (const obj of pool.instances.values()) obj.cursors?.clear();
+      dropped += 1;
+    }
+  }
+  assert.equal(dropped, 2);
+  assert.deepEqual(seen, Array.from({ length: 90 }, (_, i) => i), 'all 90 (the limit), in order, once each');
+  const desc = [];
+  for await (const doc of c.find({}).sort({ _id: -1 }).batchSize(7)) {
+    desc.push(doc._id);
+    if (desc.length === 10) for (const obj of pool.instances.values()) obj.cursors?.clear();
+  }
+  assert.deepEqual(desc, Array.from({ length: 95 }, (_, i) => 94 - i), 'descending too');
+});
+
+test('a stream in another order fails clearly when its object loses the cursor', async () => {
+  const pool = namespace();
+  const c = client(pool, { batchSize: 5 }).db('it_resume').collection('rows2');
+  await c.insertMany(Array.from({ length: 20 }, (_, i) => ({ i })));
+  await assert.rejects(
+    (async () => {
+      let n = 0;
+      for await (const _ of c.find({}).sort({ i: 1 })) if (++n === 6) for (const obj of pool.instances.values()) obj.cursors?.clear();
+    })(),
+    (e) => e.name === 'MongoEdgeCursorLost' && e.details.delivered >= 6 && /sorted by _id/.test(e.message)
+  );
+});

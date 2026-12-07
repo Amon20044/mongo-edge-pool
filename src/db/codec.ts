@@ -24,6 +24,8 @@ export interface BsonLike {
   };
   serialize?(doc: Record<string, unknown>): Uint8Array;
   deserialize?(bytes: Uint8Array, options?: Record<string, unknown>): Record<string, unknown>;
+  /** BSON size of a document in bytes, used to keep cursor pages under the RPC limit. */
+  calculateObjectSize?(doc: Record<string, unknown>): number;
 }
 
 /**

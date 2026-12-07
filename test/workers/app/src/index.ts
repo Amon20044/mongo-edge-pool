@@ -10,6 +10,14 @@ export class MongoPool extends defineMongoObject({ base: DurableObject, MongoCli
   async hello(): Promise<string> {
     return 'hello from the pool object';
   }
+
+  /** Test hook: forget every open cursor, as a restart would. */
+  async dropCursors(): Promise<number> {
+    const cursors = (this as unknown as { cursors: Map<string, unknown> }).cursors;
+    const n = cursors.size;
+    cursors.clear();
+    return n;
+  }
 }
 
 /** The same pool without the driver's BSON injected, to see what a bundle does by default. */
@@ -140,7 +148,9 @@ export default {
           check('break stops early', early === 15, early);
           const chained = await rows.find({ run }).sort({ i: -1 }).skip(1).limit(2).project<{ i: number }>({ _id: 0, i: 1 });
           check('chained sort, skip, limit, project', chained.map((d) => d.i).join() === '1048,1047', chained);
-          const first = await rows.find({ run }).sort({ i: 1 }).next();
+          const one = rows.find({ run }).sort({ i: 1 });
+          const first = await one.next();
+          await one.close(); // like the driver: close a cursor you stop reading
           check('next() returns the first document', first?.i === 0);
           await new Promise((r) => setTimeout(r, 50));
           const stats = await env.MONGO_POOL.get(env.MONGO_POOL.idFromName(`mongo-${clusterId(env.MONGODB_URI)}-0`)).stats();
@@ -228,6 +238,45 @@ export default {
           check('450 calls: no errors, no refusals', after.errors === before.errors && after.busy === before.busy, { errors: after.errors - before.errors, busy: after.busy - before.busy, waits: after.waits - before.waits });
           break;
         }
+        case '/limits': {
+          // Deadline: a slow read stops on the server.
+          const slow = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, timeoutMs: 300 }).db('mep_e2e').collection(`slow_${run}`);
+          await slow.insertMany(Array.from({ length: 40 }, (_, i) => ({ i })));
+          const t0 = Date.now();
+          let timedOut = false;
+          try {
+            await slow.find({ $where: 'sleep(50) || true' }).toArray();
+          } catch (error) {
+            timedOut = (error as Error).name === 'MongoEdgeTimeoutError' || (error as MongoEdgeError).codeName === 'MaxTimeMSExpired';
+          }
+          check('a slow read times out near its deadline', timedOut && Date.now() - t0 < 1500, { ms: Date.now() - t0 });
+          // Admin lane: served while user calls fill the pool.
+          const users = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, size: 1, timeoutMs: 20_000 }).db('mep_e2e').collection(`slow_${run}`);
+          const admin = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, size: 1, lane: 'admin' }).db('mep_e2e');
+          const flood = Promise.allSettled(Array.from({ length: 90 }, () => users.find({ $where: 'sleep(2) || true' }).limit(5).toArray()));
+          await new Promise((r) => setTimeout(r, 50));
+          const ta = Date.now();
+          const pong = await admin.command({ ping: 1 });
+          check('an admin call is served while user calls fill the object', pong['ok'] === 1, { ms: Date.now() - ta });
+          await flood;
+          // Resume: a stream sorted by _id survives its cursor being dropped.
+          const rows = db.collection<{ _id: number }>(`resume_${run}`);
+          await rows.insertMany(Array.from({ length: 60 }, (_, i) => ({ _id: i })));
+          const seen: number[] = [];
+          for await (const doc of rows.find({}).sort({ _id: 1 }).batchSize(10)) {
+            seen.push(doc._id);
+            if (seen.length === 15) {
+              for (let i = 0; i < 3; i += 1) await env.MONGO_POOL.get(env.MONGO_POOL.idFromName(`mongo-${clusterId(env.MONGODB_URI)}-${i}`)).dropCursors();
+            }
+          }
+          check('a stream sorted by _id resumes after its cursor is lost', seen.length === 60 && seen.every((v, i) => v === i), { n: seen.length });
+          // Idempotency inside a transaction.
+          const once = () => db.transaction(async (tx) => tx.collection(`keyed_${run}`).insertOne({ a: 1 }, { idempotencyKey: `k-${run}` }));
+          await once();
+          await once();
+          check('a keyed write in a transaction runs once', (await db.collection(`keyed_${run}`).countDocuments({})) === 1);
+          break;
+        }
         case '/board': {
           const items = db.collection('board');
           await Promise.all(Array.from({ length: 100 }, (_, i) => items.countDocuments({ i })));
@@ -275,7 +324,7 @@ export default {
           return Response.json({ ok: errors === 0, lat, busy, errors, counters: e.stats().counters, checks: [] });
         }
         default:
-          return new Response('routes: /crud /concurrent /rpc /nobson /busy /cursor /tx /idem /dynamic /coordinator /board /auto /load', { status: 404 });
+          return new Response('routes: /crud /concurrent /rpc /nobson /busy /cursor /tx /idem /dynamic /coordinator /limits /board /auto /load', { status: 404 });
       }
     } catch (error) {
       check('route threw', false, { name: (error as Error)?.name, message: (error as Error)?.message, stack: (error as Error)?.stack?.split('\n').slice(0, 4) });

@@ -4,11 +4,18 @@
  * query arguments and results are encoded by the codec (Extended JSON text by default, or BSON
  * bytes), so BSON types (ObjectId, Date, Decimal128, Long, Binary) arrive intact.
  *
- * Version 2. A pool object refuses a request with a different `v`, so a deploy that changes the
- * protocol never mixes versions silently.
+ * Version 2. A pool object answers versions MIN_PROTOCOL_VERSION to PROTOCOL_VERSION and refuses
+ * any other, so a deploy never mixes incompatible versions silently.
  */
 
 export const PROTOCOL_VERSION = 2;
+
+/**
+ * The oldest request version a pool object still answers. Version 1 requests are a subset of
+ * version 2 (no cursor chains, no db target), so an object of this release serves a Worker of the
+ * previous one during a gradual deployment.
+ */
+export const MIN_PROTOCOL_VERSION = 1;
 
 /** Reads with no side effects: safe to share (consolidate) and to send twice (hedge). */
 export const READ_OPS: ReadonlySet<string> = new Set([

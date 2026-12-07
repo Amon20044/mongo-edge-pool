@@ -130,13 +130,16 @@ function rpcNamespace({ c, env: envIn = { MONGODB_URI: 'mongodb://env-cluster' }
         instances.set(id, new Pool({}, env));
       }
       const obj = instances.get(id);
-      return {
-        execute: async (req) => structuredClone(await obj.execute(structuredClone(req))),
-        warm: async (uri) => {
-          log.warms.push(id);
-          return obj.warm(uri);
-        },
-      };
+      return new Proxy(
+        {},
+        {
+          get: (_, method) => {
+            if (method === 'then') return undefined;
+            if (method === 'warm') return async (uri) => (log.warms.push(id), obj.warm(uri));
+            return async (...args) => structuredClone(await obj[method](...structuredClone(args)));
+          },
+        }
+      );
     },
   };
 }
@@ -362,4 +365,60 @@ test('two pool object instances never share a client, even in one isolate', asyn
   assert.equal((await b.execute(req)).ok, true);
   assert.equal(c.stats.clients, 2, 'one client per object instance');
   assert.equal((await a.stats()).clusters.length, 1);
+});
+
+// ── lanes at the door, size cap, protocol window ────────────────────────────────────────────────
+
+test('admin calls get into an object that user calls have filled; background stops at half', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c, { delayMs: 60 }) });
+  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x', POOL_MAX_INFLIGHT: '4', MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) });
+  const req = (lane, i) => ({ v: PROTOCOL_VERSION, db: 'shop', lane, consolidate: false, calls: [{ coll: 'items', op: 'findOne', args: `[{"_id":1},{"comment":"${lane}${i}"}]` }] });
+  const users = Array.from({ length: 4 }, (_, i) => obj.execute(req('user', i)));
+  await sleep(5);
+  const userOver = await obj.execute(req('user', 9));
+  assert.equal(userOver.busy, true, 'a fifth user call is refused: the object is full');
+  const admins = await Promise.all(Array.from({ length: 4 }, (_, i) => obj.execute(req('admin', i))));
+  assert.ok(admins.every((r) => r.ok), 'four admin calls get in above the limit (adminReserve 4)');
+  assert.equal((await obj.execute(req('admin', 9))).ok, true, 'and more once the first have finished');
+  await Promise.all(users);
+
+  const bg = Array.from({ length: 2 }, (_, i) => obj.execute(req('background', i)));
+  await sleep(5);
+  assert.equal((await obj.execute(req('background', 9))).busy, true, 'background stops at 50% of 4 = 2');
+  assert.equal((await obj.execute(req('user', 10))).ok, true, 'while user calls still get in');
+  await Promise.all(bg);
+});
+
+test('a version 1 request is still answered (gradual deploys); anything else is refused', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1, n: 7 });
+  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c), coordinator: false, board: false });
+  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x' });
+  const v1 = await obj.execute({ v: 1, db: 'shop', calls: [{ coll: 'items', op: 'findOne', args: '[{"_id":1}]' }] });
+  assert.equal(v1.ok, true);
+  assert.equal(EJSON.parse(v1.data).n, 7);
+  for (const v of [0, 3, '2', undefined]) assert.equal((await obj.execute({ v, db: 'shop', calls: [] })).error?.name, 'MongoEdgeProtocolError', String(v));
+});
+
+test('a reply over maxReplyBytes fails with MongoEdgeResultTooLarge, not a transport error', async () => {
+  const c = cluster();
+  for (let i = 0; i < 40; i += 1) c.coll('shop', 'big').push({ _id: i, blob: 'x'.repeat(10_000) });
+  const pool = rpcNamespace({ c, objectOptions: { maxReplyBytes: 100_000 } });
+  const big = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('big');
+  await assert.rejects(big.find({}).toArray(), (e) => e.name === 'MongoEdgeResultTooLarge' && /stream it/.test(e.message));
+  assert.equal((await big.find({}, { limit: 5 }).toArray()).length, 5, 'a smaller result passes');
+});
+
+test('cursor next(), hasNext() and close() follow the driver: one document at a time', async () => {
+  const c = cluster();
+  for (let i = 0; i < 5; i += 1) c.coll('shop', 'seq').push({ _id: i });
+  const pool = rpcNamespace({ c });
+  const cur = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('seq').find({});
+  assert.equal(await cur.hasNext(), true);
+  assert.equal((await cur.next())._id, 0);
+  assert.equal((await cur.next())._id, 1);
+  await cur.close();
+  assert.equal(await cur.next(), null, 'closed');
 });

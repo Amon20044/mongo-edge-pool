@@ -30,7 +30,7 @@ let failed = 0;
 try {
   await waitForServer();
   const run = `r${Date.now()}`;
-  for (const route of ['/rpc', '/crud', '/concurrent', '/nobson', '/busy', '/cursor', '/tx', '/idem', '/dynamic', '/coordinator', '/board', '/auto']) {
+  for (const route of ['/rpc', '/crud', '/concurrent', '/nobson', '/busy', '/cursor', '/tx', '/idem', '/dynamic', '/coordinator', '/limits', '/board', '/auto']) {
     const res = await fetch(`${base}${route}?run=${run}`);
     const body = await res.json().catch(async () => ({ ok: false, checks: [{ name: 'response was not JSON', ok: false, detail: await res.text() }] }));
     console.log(`\n${body.ok ? '✔' : '✖'} ${route}`);

@@ -192,8 +192,30 @@ export interface EdgeCursor<T> extends PromiseLike<T[]>, AsyncIterable<T> {
   map<U>(fn: (doc: T) => U): EdgeCursor<U>;
   /** Every document, in one round trip (capped at the object's maxDocuments). */
   toArray(): Promise<T[]>;
-  /** The first document, or null (sends limit 1). */
+  /** The next document of the stream, or null at the end (as the driver's `next()`). */
   next(): Promise<T | null>;
+  /** True when `next()` will return a document. */
+  hasNext(): Promise<boolean>;
+  /** Stops the stream and closes the server cursor. */
+  close(): Promise<void>;
+}
+
+/** 'promise': cursors are thenable (`await cursor` is an array). 'driver': like the driver, not thenable. */
+type CursorStyle = 'promise' | 'driver';
+interface DbOptions {
+  cursors?: CursorStyle | undefined;
+}
+
+/** One interactive transaction (internal: db.transaction() drives it). */
+interface TransactionHandle {
+  /** Collections and database methods whose calls run inside the transaction. */
+  readonly tx: EdgeTransaction;
+  /** False once committed or aborted. */
+  readonly active: boolean;
+  /** Commits; retries on UnknownTransactionCommitResult. */
+  commit(): Promise<void>;
+  /** Aborts; never throws. */
+  abort(): Promise<void>;
 }
 
 /** Collection methods. Any other driver method runs with `run(name, ...args)`. */
@@ -628,59 +650,95 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
 
   // ── cursors ────────────────────────────────────────────────────────────────────────────────────
 
+  /** What a cursor needs to (re)build its call. */
+  interface CursorSpec {
+    dbName: string;
+    target: 'collection' | 'db';
+    coll: string;
+    op: string;
+    args: unknown[];
+    chain: Array<[string, unknown[]]>;
+  }
+
   /**
-   * A lazy cursor. Chain methods record steps; nothing is sent until it is awaited, toArray() is
-   * called, or it is iterated. Iterating streams server-side pages from the object that opened the
-   * cursor (outside a transaction); awaiting fetches every document in one round trip.
+   * A lazy cursor. Chain methods record steps; nothing is sent until it is read. `toArray()` (or
+   * `await`, in the default style) fetches every document in one round trip; `for await` and
+   * `next()` stream server-side pages from the object that opened the cursor. In 'driver' style the
+   * cursor is not thenable, exactly like the MongoDB driver's (what Mongoose expects).
    */
-  function cursor<T>(dbName: string, target: 'collection' | 'db', coll: string, op: string, args: unknown[], exec: (call: OpCall) => Promise<unknown>, streaming: boolean): EdgeCursor<T> {
-    const chain: Array<[string, unknown[]]> = [];
+  function cursor<T>(dbName: string, target: 'collection' | 'db', coll: string, op: string, args: unknown[], exec: (call: OpCall) => Promise<unknown>, streaming: boolean, style: CursorStyle): EdgeCursor<T> {
+    const spec: CursorSpec = { dbName, target, coll, op, args, chain: [] };
     const transforms: Array<(doc: unknown) => unknown> = [];
     let pageSize = batchSize;
+    let iterator: AsyncIterator<unknown> | null = null;
+    let peeked: IteratorResult<unknown> | null = null;
     const transform = (doc: unknown): unknown => {
       let d = doc;
       for (const f of transforms) d = f(d);
       return d;
     };
     const add = (method: string, a: unknown[]): EdgeCursor<T> => {
-      chain.push([method, trim(a)]);
-      return self;
+      if (iterator) throw new MongoEdgeError('this cursor has already started; chain methods before reading', { name: 'MongoEdgeCursorStarted' });
+      spec.chain.push([method, trim(a)]);
+      return self as unknown as EdgeCursor<T>;
     };
-    const self: EdgeCursor<T> = {
-      sort: (s, direction) => add('sort', [s, direction]),
-      limit: (n) => add('limit', [n]),
-      skip: (n) => add('skip', [n]),
-      project: <P>(p: Document) => add('project', [p]) as unknown as EdgeCursor<P>,
-      hint: (h) => add('hint', [h]),
-      collation: (c) => add('collation', [c]),
-      comment: (c) => add('comment', [c]),
-      maxTimeMS: (ms) => add('maxTimeMS', [ms]),
-      batchSize: (n) => {
+    const iterate = (): AsyncIterator<unknown> => (streaming ? pages(spec, pageSize, transform) : arrayIterator(self.toArray()));
+    const step = async (): Promise<IteratorResult<unknown>> => {
+      if (peeked) {
+        const p = peeked;
+        peeked = null;
+        return p;
+      }
+      iterator ??= iterate();
+      return iterator.next();
+    };
+    const self = {
+      sort: (s: unknown, direction?: 1 | -1) => add('sort', [s, direction]),
+      limit: (n: number) => add('limit', [n]),
+      skip: (n: number) => add('skip', [n]),
+      project: (p: Document) => add('project', [p]),
+      hint: (h: unknown) => add('hint', [h]),
+      collation: (c: Document) => add('collation', [c]),
+      comment: (c: unknown) => add('comment', [c]),
+      maxTimeMS: (ms: number) => add('maxTimeMS', [ms]),
+      batchSize: (n: number) => {
         pageSize = Math.max(1, Math.floor(n));
         return add('batchSize', [n]);
       },
       allowDiskUse: (allow = true) => add('allowDiskUse', [allow]),
-      min: (m) => add('min', [m]),
-      max: (m) => add('max', [m]),
-      apply: (method, ...a) => add(method, a),
-      map: <U>(fn: (doc: T) => U) => {
-        transforms.push(fn as (d: unknown) => unknown);
-        return self as unknown as EdgeCursor<U>;
+      min: (m: Document) => add('min', [m]),
+      max: (m: Document) => add('max', [m]),
+      apply: (method: string, ...a: unknown[]) => add(method, a),
+      map: (fn: (doc: unknown) => unknown) => {
+        transforms.push(fn);
+        return self as unknown as EdgeCursor<T>;
       },
       toArray: async () => {
-        const docs = (await exec(makeCall(target, coll, op, args, chain))) as unknown[];
-        return (transforms.length ? docs.map(transform) : docs) as T[];
+        const docs = (await exec(makeCall(target, coll, op, args, spec.chain))) as unknown[];
+        return transforms.length ? docs.map(transform) : docs;
       },
       next: async () => {
-        const docs = (await exec(makeCall(target, coll, op, args, [...chain, ['limit', [1]]]))) as unknown[];
-        return docs.length ? (transform(docs[0]) as T) : null;
+        const r = await step();
+        return r.done ? null : r.value;
       },
-      then(onFulfilled, onRejected) {
-        return self.toArray().then(onFulfilled, onRejected);
+      hasNext: async () => {
+        peeked ??= await step();
+        return !peeked.done;
       },
-      [Symbol.asyncIterator]: () => (streaming ? pages(dbName, makeCall(target, coll, op, args, chain), pageSize, transform) : arrayIterator(self.toArray())) as AsyncIterator<T>,
+      close: async () => {
+        peeked = { done: true, value: undefined };
+        await iterator?.return?.();
+      },
+      [Symbol.asyncIterator]: () => iterate(),
+      ...(style === 'promise'
+        ? {
+            then(onFulfilled?: ((v: unknown[]) => unknown) | null, onRejected?: ((e: unknown) => unknown) | null) {
+              return self.toArray().then(onFulfilled, onRejected);
+            },
+          }
+        : {}),
     };
-    return self;
+    return self as unknown as EdgeCursor<T>;
   }
 
   function arrayIterator(all: Promise<unknown[]>): AsyncIterator<unknown> {
@@ -691,57 +749,151 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
         items ??= await all;
         return i < items.length ? { value: items[i++], done: false } : { value: undefined, done: true };
       },
+      async return() {
+        items = [];
+        return { value: undefined, done: true };
+      },
     };
   }
 
   /**
-   * Streams a server-side cursor page by page. The first page comes with the open (one round trip);
-   * later pages go to the same object, which holds the cursor. Breaking out of the loop closes it;
-   * an abandoned cursor is closed by the object after its idle time. O(page) memory.
+   * The order a `find` streams in, when it is by `_id` alone (1 or -1), else null. Only such streams
+   * can resume exactly after the object holding the cursor restarts. O(chain).
    */
-  function pages(dbName: string, call: OpCall, pageSize: number, transform: (d: unknown) => unknown): AsyncIterator<unknown> {
+  function idOrder(spec: CursorSpec): 1 | -1 | null {
+    if (spec.op !== 'find' || spec.target !== 'collection') return null;
+    const opts = (spec.args[1] ?? {}) as Document;
+    let sort: unknown = opts['sort'];
+    let projection: unknown = opts['projection'];
+    for (const [m, a] of spec.chain) {
+      if (m === 'sort') sort = typeof a[0] === 'string' ? { [a[0]]: a[1] ?? 1 } : a[0];
+      if (m === 'project') projection = a[0];
+    }
+    if (projection && typeof projection === 'object' && ((projection as Document)['_id'] === 0 || (projection as Document)['_id'] === false)) return null;
+    let entries: Array<[string, unknown]> = [];
+    if (Array.isArray(sort)) entries = sort.map((e) => (Array.isArray(e) ? [String(e[0]), e[1] ?? 1] : [String(e), 1]));
+    else if (typeof sort === 'string') entries = [[sort, 1]];
+    else if (sort && typeof sort === 'object') entries = Object.entries(sort as Document);
+    if (entries.length !== 1 || entries[0]?.[0] !== '_id') return null;
+    const d = entries[0][1];
+    return d === -1 || d === 'desc' || d === 'descending' ? -1 : 1;
+  }
+
+  /** The same find, continued after `lastId`: skip dropped, limit reduced by what was delivered. */
+  function resumed(spec: CursorSpec, order: 1 | -1, lastId: unknown, delivered: number): OpCall | null {
+    const [filter, opts] = spec.args as [Document | undefined, Document | undefined];
+    const after = { _id: { [order === 1 ? '$gt' : '$lt']: lastId } };
+    const nextOpts: Document = { ...(opts ?? {}) };
+    delete nextOpts['skip'];
+    if (typeof nextOpts['limit'] === 'number' && (nextOpts['limit'] as number) > 0) {
+      const left = (nextOpts['limit'] as number) - delivered;
+      if (left <= 0) return null;
+      nextOpts['limit'] = left;
+    }
+    const chain: Array<[string, unknown[]]> = [];
+    for (const [m, a] of spec.chain) {
+      if (m === 'skip') continue;
+      if (m === 'limit' && typeof a[0] === 'number' && a[0] > 0) {
+        const left = a[0] - delivered;
+        if (left <= 0) return null;
+        chain.push([m, [left]]);
+      } else chain.push([m, a]);
+    }
+    return makeCall('collection', spec.coll, 'find', [filter && Object.keys(filter).length ? { $and: [filter, after] } : after, nextOpts], chain);
+  }
+
+  /**
+   * Streams a server-side cursor page by page. The first page comes with the open (one round trip);
+   * later pages go to the object that holds the cursor. If that object restarts (a deploy, an
+   * eviction) or the page times out, a stream sorted by `_id` reopens after the last `_id` it
+   * delivered, on any object, so no document is lost or repeated; other streams fail with
+   * MongoEdgeCursorLost. Breaking out of the loop closes the cursor. O(page) memory.
+   */
+  function pages(spec: CursorSpec, pageSize: number, transform: (d: unknown) => unknown): AsyncIterator<unknown> {
+    const dbName = spec.dbName;
+    let call: OpCall | null = makeCall(spec.target, spec.coll, spec.op, spec.args, spec.chain);
+    const order = idOrder(spec);
     let buffer: unknown[] = [];
     let i = 0;
     let cursorId: string | null = null;
     let stub: MongoObjectStub | null = null;
-    let opened = false;
-    const started = now();
+    let open = false;
+    let finished = false;
+    let delivered = 0;
+    let lastId: unknown;
+    let resumes = 0;
+    const openOn = async (c: OpCall): Promise<void> => {
+      await resolvePlacement();
+      st.counters.calls += 1;
+      st.router.onRequest();
+      const started = now();
+      try {
+        const { reply, index } = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.cursorOpen({ ...base(dbName), call: c, batchSize: pageSize, budgetMs, from, ...(wait ? { wait } : {}) }), now() + timeoutMs, { done: false });
+        stub = stubAt(index);
+        cursorId = reply.cursorId;
+        buffer = codec.decode(reply.docs) as unknown[];
+        record({ db: dbName, call: c }, started, 'ok', index, false);
+      } catch (error) {
+        record({ db: dbName, call: c }, started, countFailure(error), -1, false);
+        throw error;
+      }
+    };
+    const lost = (cause: unknown): MongoEdgeError => {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      return new MongoEdgeError(`the pool object holding this cursor is gone after ${delivered} documents (${reason}); a stream sorted by _id alone resumes by itself`, { name: 'MongoEdgeCursorLost', details: { delivered } });
+    };
     return {
       async next() {
         while (i >= buffer.length) {
-          if (opened && !cursorId) return { value: undefined, done: true };
-          if (!opened) {
-            opened = true;
-            await resolvePlacement();
-            st.counters.calls += 1;
-            st.router.onRequest();
-            try {
-              const { reply, index } = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.cursorOpen({ ...base(dbName), call, batchSize: pageSize, budgetMs, from, ...(wait ? { wait } : {}) }), now() + timeoutMs, { done: false });
-              stub = stubAt(index);
-              cursorId = reply.cursorId;
-              buffer = codec.decode(reply.docs) as unknown[];
-              record({ db: dbName, call }, started, 'ok', index, false);
-            } catch (error) {
-              record({ db: dbName, call }, started, countFailure(error), -1, false);
-              throw error;
-            }
+          if (finished) return { value: undefined, done: true };
+          if (!open) {
+            open = true;
+            await openOn(call as OpCall);
+          } else if (!cursorId) {
+            finished = true;
+            return { value: undefined, done: true };
           } else {
-            const reply = await withDeadline((stub as MongoObjectStub).cursorNext(cursorId as string, pageSize), now() + timeoutMs, 'page');
-            if (!reply.ok) {
-              cursorId = null;
-              throw replyError(reply, codec.decode);
+            let failure: unknown = null;
+            try {
+              const reply = await withDeadline((stub as MongoObjectStub).cursorNext(cursorId, pageSize), now() + timeoutMs, 'page');
+              if (reply.ok) {
+                cursorId = reply.cursorId;
+                buffer = codec.decode(reply.docs) as unknown[];
+              } else if (!reply.busy && reply.error.name === 'MongoEdgeCursorNotFound') failure = replyError(reply, codec.decode);
+              else {
+                cursorId = null;
+                throw replyError(reply, codec.decode);
+              }
+            } catch (error) {
+              // A Mongo error from the cursor itself is final; a lost object or a timed-out page is not.
+              if (error instanceof MongoEdgeError && !(error instanceof MongoEdgeTimeoutError) && error.name !== 'MongoEdgeCursorNotFound') throw error;
+              failure = error;
             }
-            cursorId = reply.cursorId;
-            buffer = codec.decode(reply.docs) as unknown[];
+            if (failure !== null) {
+              cursorId = null;
+              if (order === null || delivered === 0 || resumes >= 3) throw lost(failure);
+              resumes += 1;
+              call = resumed(spec, order, lastId, delivered);
+              if (!call) {
+                finished = true;
+                return { value: undefined, done: true };
+              }
+              await openOn(call);
+            }
           }
           i = 0;
+          if (!cursorId && buffer.length === 0) finished = true;
         }
-        return { value: transform(buffer[i++]), done: false };
+        const doc = buffer[i++];
+        delivered += 1;
+        if (order !== null && doc && typeof doc === 'object') lastId = (doc as Document)['_id'];
+        return { value: transform(doc), done: false };
       },
       async return() {
         const id = cursorId;
         cursorId = null;
         buffer = [];
+        finished = true;
         if (id && stub) background(stub.cursorClose(id));
         return { value: undefined, done: true };
       },
@@ -750,10 +902,10 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
 
   // ── collections, databases, transactions ───────────────────────────────────────────────────────
 
-  function collection<T extends object>(dbName: string, name: string, exec: (call: OpCall) => Promise<unknown>, streaming: boolean): EdgeCollection<T> {
+  function collection<T extends object>(dbName: string, name: string, exec: (call: OpCall) => Promise<unknown>, streaming: boolean, style: CursorStyle = 'promise'): EdgeCollection<T> {
     if (typeof name !== 'string' || !name) throw new TypeError('collection() needs a collection name');
     const run = <R>(op: string, args: unknown[]): Promise<R> => exec(makeCall('collection', name, op, args)) as Promise<R>;
-    const cur = <R>(op: string, args: unknown[]): EdgeCursor<R> => cursor<R>(dbName, 'collection', name, op, args, exec, streaming);
+    const cur = <R>(op: string, args: unknown[]): EdgeCursor<R> => cursor<R>(dbName, 'collection', name, op, args, exec, streaming, style);
     const byName = (method: string, args: unknown[]): unknown => (CURSOR_OPS.has(method) ? cur(method, args) : run(method, args));
     const api: EdgeCollection<T> = {
       collectionName: name,
@@ -792,9 +944,9 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     return dynamic(api, byName);
   }
 
-  function dbMethods(dbName: string, exec: (call: OpCall) => Promise<unknown>, streaming: boolean): EdgeDbMethods {
+  function dbMethods(dbName: string, exec: (call: OpCall) => Promise<unknown>, streaming: boolean, style: CursorStyle = 'promise'): EdgeDbMethods {
     const run = <R>(op: string, args: unknown[]): Promise<R> => exec(makeCall('db', '', op, args)) as Promise<R>;
-    const cur = <R>(op: string, args: unknown[]): EdgeCursor<R> => cursor<R>(dbName, 'db', '', op, args, exec, streaming);
+    const cur = <R>(op: string, args: unknown[]): EdgeCursor<R> => cursor<R>(dbName, 'db', '', op, args, exec, streaming, style);
     return {
       command: (command, opts) => run('command', [command, opts]),
       aggregate: (pipeline, opts) => cur('aggregate', [pipeline, opts]),
@@ -807,14 +959,16 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     };
   }
 
-  function db(dbName: string): EdgeDb {
+  function db(dbName: string, dbOptions: DbOptions = {}): EdgeDb {
+    // Internal option: driver-style cursors are kept for libraries that await find() before toArray().
     if (typeof dbName !== 'string' || !dbName) throw new TypeError('db() needs a database name');
+    const style: CursorStyle = dbOptions.cursors === 'driver' ? 'driver' : 'promise';
     const exec = (call: OpCall): Promise<unknown> => send({ ...base(dbName), consolidate, calls: [call] }, isReadOnly([call], codec.decode));
-    const methods = dbMethods(dbName, exec, true);
+    const methods = dbMethods(dbName, exec, true, style);
     const api: EdgeDb = {
       ...methods,
       databaseName: dbName,
-      collection: <T extends object = Document>(coll: string) => collection<T>(dbName, coll, exec, true),
+      collection: <T extends object = Document>(coll: string) => collection<T>(dbName, coll, exec, true, style),
       call: (coll, op, ...args) => makeCall('collection', coll, op, args),
       batch: (calls, { transaction: inTx = false } = {}) => send({ ...base(dbName), calls, transaction: inTx, consolidate: false }, !inTx && isReadOnly(calls, codec.decode)) as Promise<unknown[]>,
       transaction: (fn, opts) => transaction(dbName, fn, opts),
@@ -823,62 +977,81 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   }
 
   /**
-   * Interactive transaction, pinned to the object that began it (the session lives there).
-   * Round trips: 1 to begin, 1 per call, 1 to commit. The object aborts it if no step arrives for
-   * its transactionIdleMs, so a crashed Worker never holds locks for long.
+   * Begins one interactive transaction on a pool object and returns its handle: the collections
+   * (every call runs on that object, in the transaction), commit and abort. Round trips: 1 to
+   * begin, 1 per call, 1 to commit. The object aborts it after transactionIdleMs without a call.
    */
-  async function transaction<R>(dbName: string, fn: (tx: EdgeTransaction) => Promise<R>, { maxRetries = 3, options: txOptions }: TransactionOptions = {}): Promise<R> {
-    if (typeof fn !== 'function') throw new TypeError('transaction() needs an async callback');
+  async function beginTransaction(dbName: string, txOptions?: Document, style: CursorStyle = 'promise'): Promise<TransactionHandle> {
     await resolvePlacement();
-    for (let round = 0; ; round += 1) {
-      st.counters.calls += 1;
-      st.router.onRequest();
-      const started = now();
-      let began: { reply: { ok: true; txId: string; load: WireLoad }; index: number };
-      try {
-        began = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.txBegin({ ...base(dbName), budgetMs, from, ...(wait ? { wait } : {}), ...(txOptions ? { options: codec.encode(txOptions) } : {}) }), started + timeoutMs, { done: false });
-      } catch (error) {
-        record({ db: dbName }, started, countFailure(error), -1, false);
-        throw error;
-      }
-      const stub = stubAt(began.index);
-      const txId = began.reply.txId;
-      let ended = false;
-      const exec = async (call: OpCall): Promise<unknown> => {
-        if (ended) throw new MongoEdgeError('this transaction has ended; use the tx passed to the current callback', { name: 'MongoEdgeTransactionEnded' });
-        const r = await withDeadline(stub.txExecute(txId, { ...base(dbName), calls: [call], budgetMs: timeoutMs }), now() + timeoutMs);
-        learn(began.index, r.load, false);
-        if (!r.ok) throw replyError(r, codec.decode);
-        return codec.decode(r.data);
-      };
-      const tx: EdgeTransaction = {
-        ...dbMethods(dbName, exec, false),
-        collection: <T extends object = Document>(coll: string) => collection<T>(dbName, coll, exec, false),
-      };
-      try {
-        const result = await fn(tx);
+    st.counters.calls += 1;
+    st.router.onRequest();
+    const started = now();
+    let began: { reply: { ok: true; txId: string; load: WireLoad }; index: number };
+    try {
+      began = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.txBegin({ ...base(dbName), budgetMs, from, ...(wait ? { wait } : {}), ...(txOptions ? { options: codec.encode(txOptions) } : {}) }), started + timeoutMs, { done: false });
+    } catch (error) {
+      record({ db: dbName }, started, countFailure(error), -1, false);
+      throw error;
+    }
+    const stub = stubAt(began.index);
+    const txId = began.reply.txId;
+    let ended = false;
+    const exec = async (call: OpCall): Promise<unknown> => {
+      if (ended) throw new MongoEdgeError('this transaction has ended', { name: 'MongoEdgeTransactionEnded' });
+      const r = await withDeadline(stub.txExecute(txId, { ...base(dbName), calls: [call], budgetMs: timeoutMs }), now() + timeoutMs);
+      learn(began.index, r.load, false);
+      if (!r.ok) throw replyError(r, codec.decode);
+      return codec.decode(r.data);
+    };
+    const tx: EdgeTransaction = {
+      ...dbMethods(dbName, exec, false, style),
+      collection: <T extends object = Document>(coll: string) => collection<T>(dbName, coll, exec, false, style),
+    };
+    return {
+      tx,
+      get active() {
+        return !ended;
+      },
+      async commit() {
+        if (ended) throw new MongoEdgeError('this transaction has ended', { name: 'MongoEdgeTransactionEnded' });
         for (let tries = 0; ; tries += 1) {
           const r = await withDeadline(stub.txCommit(txId), now() + timeoutMs, 'commit answer');
           if (r.ok) {
             ended = true;
             record({ db: dbName }, started, 'ok', began.index, false);
-            return result;
+            return;
           }
           const error = replyError(r, codec.decode);
           // The commit may have applied: committing again is safe and tells us which.
           if (error.hasErrorLabel('UnknownTransactionCommitResult') && tries < 3) continue;
           throw error;
         }
-      } catch (error) {
+      },
+      async abort() {
+        if (ended) return;
         ended = true;
-        background(stub.txAbort(txId));
+        await stub.txAbort(txId).catch(() => false);
+      },
+    };
+  }
+
+  /** Runs `fn` in a transaction; retries it on TransientTransactionError, with a short backoff. */
+  async function transaction<R>(dbName: string, fn: (tx: EdgeTransaction) => Promise<R>, { maxRetries = 3, options: txOptions }: TransactionOptions = {}): Promise<R> {
+    if (typeof fn !== 'function') throw new TypeError('transaction() needs an async callback');
+    for (let round = 0; ; round += 1) {
+      const handle = await beginTransaction(dbName, txOptions);
+      try {
+        const result = await fn(handle.tx);
+        await handle.commit();
+        return result;
+      } catch (error) {
+        background(handle.abort());
         const transient = error instanceof MongoEdgeError && error.hasErrorLabel('TransientTransactionError');
         if (transient && round < maxRetries) {
           st.counters.txRetries += 1;
           await new Promise((r) => setTimeout(r, Math.min(1000, 10 * 2 ** round + Math.random() * 10)));
           continue;
         }
-        record({ db: dbName }, started, countFailure(error), began.index, false);
         throw error;
       }
     }

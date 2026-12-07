@@ -26,7 +26,7 @@ import { readPoolConfig } from '../pool/config.js';
 import { planConnections } from '../pool/budget.js';
 import { edgeClientOptions } from '../mongo.js';
 import { Gate } from '../admission/gate.js';
-import { OverloadError, type Lane, type AcquireOptions } from '../admission/admission.js';
+import { OverloadError, DEFAULT_LANES, type Lane, type AcquireOptions } from '../admission/admission.js';
 import { SingleFlight } from '../core/single-flight.js';
 import { Batcher } from '../core/batcher.js';
 import { fnv1a } from '../admission/router.js';
@@ -37,6 +37,7 @@ import { ejsonCodec, bsonCodec, type BsonLike, type Codec } from './codec.js';
 import { toWire } from './errors.js';
 import {
   PROTOCOL_VERSION,
+  MIN_PROTOCOL_VERSION,
   CURSOR_METHODS,
   isReadOnly,
   payloadKey,
@@ -167,6 +168,23 @@ export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableOb
    * its deadline. 0 turns waiting off (full means refused). Default 8.
    */
   waitQueue?: number | undefined;
+  /**
+   * In-flight calls a lane may use, as a share of maxInFlight, so low-priority work is refused
+   * first and spills or waits elsewhere. Lanes not listed use 1. Default { batch: 0.75, background: 0.5 }.
+   */
+  laneShares?: Readonly<Record<string, number>> | undefined;
+  /**
+   * Extra in-flight calls only strict lanes (admin) may use, above maxInFlight: an admin call gets
+   * into an object that user traffic has filled. Default 4.
+   */
+  adminReserve?: number | undefined;
+  /**
+   * Largest encoded reply, in bytes. Workers RPC carries at most 32 MiB per message; a larger result
+   * fails with MongoEdgeResultTooLarge instead of a transport error. Default 30 MiB.
+   */
+  maxReplyBytes?: number | undefined;
+  /** Target size of one streamed cursor page, in bytes (needs `bson` to measure). Default 4 MiB. */
+  pageBytes?: number | undefined;
   /** The driver's BSON (`import { BSON } from 'mongodb'`), so values use the driver's classes. Optional. */
   bson?: BsonLike | undefined;
   /** Encoding of arguments and results. Must match the client's. Default relaxed Extended JSON. */
@@ -239,6 +257,9 @@ const OPTIONS_INDEX: Readonly<Record<string, number>> = {
   dropCollection: 1, drop: 0,
 };
 
+/** Reads that take maxTimeMS: the caller's deadline is passed to MongoDB for these. */
+const TIMED_OPS: ReadonlySet<string> = new Set(['findOne', 'find', 'aggregate', 'countDocuments', 'estimatedDocumentCount', 'distinct', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete']);
+
 /** Never callable: change streams hold a connection open for the stream, which a hibernating pool cannot. */
 const ALWAYS_DENIED = new Set(['watch', 'constructor']);
 
@@ -291,6 +312,8 @@ interface Held<T> {
 
 type Env = Record<string, unknown>;
 type AsyncCursor = AsyncIterable<unknown> & { close?(): Promise<void> };
+/** A server-side cursor and the one iterator every page reads from. */
+type HeldCursor = { cursor: AsyncCursor; it: AsyncIterator<unknown> };
 type TxValue = { session: SessionLike; client: MongoClientLike; db: string };
 
 /**
@@ -328,6 +351,10 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     coordinator = 'MONGO_COORDINATOR',
     beatMs = 1000,
     waitQueue = 8,
+    laneShares = { batch: 0.75, background: 0.5 },
+    adminReserve = 4,
+    maxReplyBytes = 30 * 1024 * 1024,
+    pageBytes = 4 * 1024 * 1024,
     bson,
   } = options;
   const boardSpec = board === false || (board === undefined && coordinator !== false) ? null : (board ?? {});
@@ -474,18 +501,82 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   }
 
   /** Runs one call to completion and returns its plain result (cursors collected). */
-  async function perform(client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike | null = null): Promise<unknown> {
-    const out = await invoke(client, db, call, args, session);
+  /**
+   * Runs one call to completion and returns its plain result (cursors collected). With a deadline,
+   * reads get `maxTimeMS` = the time the caller still waits, so MongoDB stops work nobody will
+   * read; a read that would start after the deadline is not started. Writes are never cut short:
+   * use an idempotency key to retry them safely.
+   */
+  async function perform(client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike | null = null, deadline: number | null = null): Promise<unknown> {
+    const timed = deadline !== null && call.target !== 'db' && TIMED_OPS.has(String(call.op)) ? withMaxTime(call, args, deadline) : args;
+    const out = await invoke(client, db, call, timed, session);
     return 'cursor' in out ? collect(out.cursor) : out.value;
   }
 
+  /** Copies `args` with maxTimeMS set to the lower of the caller's and the time left. O(1). */
+  function withMaxTime(call: OpCall, args: unknown[], deadline: number): unknown[] {
+    const left = Math.floor(deadline - Date.now());
+    if (left <= 0) throw Object.assign(new Error('the caller stopped waiting before this read started'), { name: 'MongoEdgeTimeoutError' });
+    if (call.op === 'aggregate') {
+      const [pipeline] = args as [unknown];
+      if (Array.isArray(pipeline) && pipeline.some((st) => st && typeof st === 'object' && ('$out' in st || '$merge' in st))) return args;
+    }
+    const at = OPTIONS_INDEX[String(call.op)] ?? args.length;
+    const out = [...args];
+    while (out.length < at) out.push(undefined);
+    const opts = { ...((out[at] as Record<string, unknown> | undefined) ?? {}) };
+    const own = typeof opts['maxTimeMS'] === 'number' ? (opts['maxTimeMS'] as number) : Infinity;
+    opts['maxTimeMS'] = Math.min(own, left);
+    out[at] = opts;
+    return out;
+  }
+
+  /** Runs a call inside a session's transaction; an idempotency key is checked and stored in it. */
+  async function performKeyed(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike, deadline: number | null): Promise<unknown> {
+    if (!call.idempotencyKey) return perform(client, db, call, args, session, deadline);
+    const store = client.db(db).collection(idempotencyCollection);
+    ensureTtl(rt, client, db);
+    const prev = (await (store['findOne'] as (f: unknown, o: unknown) => Promise<unknown>).call(store, { _id: call.idempotencyKey }, { session })) as { result?: unknown } | null;
+    if (prev) return codec.decode(storedPayload(prev.result));
+    const value = await perform(client, db, call, args, session, deadline);
+    await (store['insertOne'] as (d: unknown, o: unknown) => Promise<unknown>).call(store, { _id: call.idempotencyKey, op: call.op, coll: call.coll, result: encodeResult(value), at: new Date() }, { session });
+    return value;
+  }
+
+  /** The idempotency store's TTL index, created once per database in the background. */
+  function ensureTtl(rt: Runtime, client: MongoClientLike, db: string): void {
+    if (rt.ttlIndexed.has(db)) return;
+    rt.ttlIndexed.add(db);
+    const store = client.db(db).collection(idempotencyCollection);
+    void (store['createIndex'] as (k: unknown, o: unknown) => Promise<unknown>).call(store, { at: 1 }, { expireAfterSeconds: idempotencyTtlSec }).catch(() => rt.ttlIndexed.delete(db));
+  }
+
+  /** Bytes a payload takes on the wire (UTF-8 for text). O(n), no allocation. */
+  function payloadBytes(p: Payload): number {
+    if (typeof p !== 'string') return p.byteLength;
+    if (p.length * 3 <= maxReplyBytes) return p.length; // cannot exceed the cap: skip the count
+    let n = 0;
+    for (let i = 0; i < p.length; i += 1) {
+      const c = p.charCodeAt(i);
+      n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdbff ? (i++, 4) : 3;
+    }
+    return n;
+  }
+
   function encodeResult(value: unknown): Payload {
+    let payload: Payload;
     try {
-      return codec.encode(value);
+      payload = codec.encode(value);
     } catch (error) {
       throw Object.assign(new Error(`the result cannot be sent back (${(error as Error)?.message ?? error}); return plain data`), { name: 'MongoEdgeUnserializable' });
     }
+    const bytes = payloadBytes(payload);
+    if (bytes > maxReplyBytes) {
+      throw Object.assign(new Error(`the result is ${(bytes / 1048576).toFixed(1)} MiB, over maxReplyBytes (${(maxReplyBytes / 1048576).toFixed(0)} MiB; Workers RPC carries at most 32 MiB): stream it with for await, or add a limit or a projection`), { name: 'MongoEdgeResultTooLarge' });
+    }
+    return payload;
   }
+
 
   /** A stored result: text as is; bytes come back as a BSON Binary (its used length is `position`). */
   function storedPayload(r: unknown): Payload {
@@ -499,11 +590,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   async function idempotent(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[]): Promise<Payload> {
     if (typeof client.startSession !== 'function') throw invalid('idempotency keys need sessions (a replica set)');
     const store = client.db(db).collection(idempotencyCollection);
-    if (!rt.ttlIndexed.has(db)) {
-      rt.ttlIndexed.add(db);
-      // Background, best effort: the TTL index removes old keys; lookups use _id and do not need it.
-      void (store['createIndex'] as (k: unknown, o: unknown) => Promise<unknown>).call(store, { at: 1 }, { expireAfterSeconds: idempotencyTtlSec }).catch(() => rt.ttlIndexed.delete(db));
-    }
+    ensureTtl(rt, client, db);
     const key = call.idempotencyKey as string;
     const session = client.startSession();
     let payload: Payload | null = null;
@@ -610,14 +697,27 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
    * deadline, and skips the CoDel refusal. Requests not marked `wait` are refused at once, so they
    * spill to a free object first.
    */
-  const admitOptions = (rt: Runtime, request: { wait?: boolean | undefined }): { extra: number } | undefined => (request.wait ? { extra: rt.host.limit * waitQueue } : undefined);
+  const strictLanes = new Set((lanes ?? DEFAULT_LANES).filter((l) => l.strict).map((l) => l.name));
+  /**
+   * Admission at the door, by lane: strict lanes (admin) may go `adminReserve` above maxInFlight;
+   * low-priority lanes stop at their share of it; a call marked `wait` may queue `waitQueue` times
+   * maxInFlight more. O(1).
+   */
+  const admitOptions = (rt: Runtime, request: { wait?: boolean | undefined; lane?: string | undefined }): { extra: number; cap: number } => {
+    const lane = request.lane ?? 'user';
+    const share = laneShares[lane] ?? 1;
+    const cap = Math.max(1, Math.floor(rt.host.limit * Math.min(1, Math.max(0, share))));
+    let extra = request.wait ? Math.ceil(cap * waitQueue) : 0;
+    if (strictLanes.has(lane)) extra += Math.max(0, adminReserve);
+    return { extra, cap };
+  };
   const gateOptions = (request: { wait?: boolean | undefined; budgetMs?: number | undefined }): AcquireOptions => ({ timeoutMs: request.budgetMs ?? 30_000, patient: request.wait === true });
 
   const abortTx = async (h: Held<TxValue>): Promise<void> => {
     await h.value.session.abortTransaction?.();
     await h.value.session.endSession();
   };
-  const closeCursor = async (h: Held<{ cursor: AsyncCursor }>): Promise<void> => {
+  const closeCursor = async (h: Held<HeldCursor>): Promise<void> => {
     await h.value.cursor.close?.();
   };
 
@@ -626,7 +726,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private readonly storage: StorageLike | null;
     /** This object's clients, one per cluster. Never shared with another object. */
     private readonly runtimes = new Map<string, Runtime>();
-    private readonly cursors = new Map<string, Held<{ cursor: AsyncCursor }>>();
+    private readonly cursors = new Map<string, Held<HeldCursor>>();
     private readonly txs = new Map<string, Held<TxValue>>();
     private claim: { token: string; until: number } | null = null;
     /** The pool and slot Workers address this object by (learned from requests). */
@@ -740,8 +840,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
 
     /** Common entry: version, cluster, deadline. Returns the runtime, or a reply to send at once. */
     private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
-      if (!request || request.v !== PROTOCOL_VERSION) {
-        return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: this.load(null) } };
+      if (!request || typeof request.v !== 'number' || request.v < MIN_PROTOCOL_VERSION || request.v > PROTOCOL_VERSION) {
+        return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not between ${MIN_PROTOCOL_VERSION} and ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: this.load(null) } };
       }
       let rt: Runtime;
       try {
@@ -763,14 +863,15 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       const { rt } = entered;
       const lane = request.lane ?? 'user';
       const wait = gateOptions(request);
+      const deadline = Date.now() + (request.budgetMs ?? 30_000);
       try {
         const calls = request.calls;
         if (!Array.isArray(calls) || calls.length === 0) throw invalid('no operations');
         const parsed = calls.map(argsOf);
         // Admission and reservation in one synchronous step: refused here means nothing ran.
         const work = rt.host.tryRun(async (client) => {
-          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate !== false);
-          return this.many(rt, client, request.db, calls, parsed, lane, wait, request.transaction === true);
+          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate !== false, deadline);
+          return this.many(rt, client, request.db, calls, parsed, lane, wait, request.transaction === true, deadline);
         }, admitOptions(rt, request));
         if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: this.load(rt) };
         const data = await work;
@@ -781,7 +882,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     }
 
     /** One call: idempotency, consolidation and batching first, then the gate. Returns the encoded result. */
-    private single(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], lane: string, wait: AcquireOptions, share: boolean): Promise<Payload> {
+    private single(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], lane: string, wait: AcquireOptions, share: boolean, deadline: number): Promise<Payload> {
       if (call.idempotencyKey) return rt.gate.run(lane, () => idempotent(rt, client, db, call, args), wait);
       if (rt.finder && call.op === 'findOne') {
         const target = byIdTarget(call, args);
@@ -790,7 +891,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       if (rt.inserter && call.op === 'insertOne' && call.target !== 'db' && args.length === 1 && args[0] && typeof args[0] === 'object') {
         return rt.inserter.add(`${db}\0${call.coll}\0${lane}`, { doc: args[0] as Record<string, unknown> });
       }
-      const run = (): Promise<Payload> => rt.gate.run(lane, async () => encodeResult(await perform(client, db, call, args)), wait);
+      const run = (): Promise<Payload> => rt.gate.run(lane, async () => encodeResult(await perform(client, db, call, args, null, deadline)), wait);
       if (share && consolidate && isReadOnly([call], codec.decode)) {
         const chainKey = (call.chain ?? []).map(([m, a]) => `${m}:${payloadKey(a)}`).join('|');
         return rt.flights.run(`${db}\0${call.target ?? 'c'}\0${call.coll}\0${call.op}\0${lane}\0${payloadKey(call.args)}\0${chainKey}`, run);
@@ -799,13 +900,18 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     }
 
     /** Several calls in order, in one gate slot, optionally in one transaction. Stops at the first error. */
-    private many(rt: Runtime, client: MongoClientLike, db: string, calls: OpCall[], parsed: unknown[][], lane: string, wait: AcquireOptions, transaction: boolean): Promise<Payload> {
+    private many(rt: Runtime, client: MongoClientLike, db: string, calls: OpCall[], parsed: unknown[][], lane: string, wait: AcquireOptions, transaction: boolean, deadline: number): Promise<Payload> {
       return rt.gate.run(
         lane,
         async () => {
           const results: unknown[] = [];
           if (!transaction) {
-            for (let i = 0; i < calls.length; i += 1) results.push(await perform(client, db, calls[i] as OpCall, parsed[i] as unknown[]));
+            for (let i = 0; i < calls.length; i += 1) {
+              const call = calls[i] as OpCall;
+              const args = parsed[i] as unknown[];
+              // A keyed write runs at most once: in its own transaction, with its key.
+              results.push(call.idempotencyKey ? codec.decode(await idempotent(rt, client, db, call, args)) : await perform(client, db, call, args, null, deadline));
+            }
             return encodeResult(results);
           }
           if (typeof client.startSession !== 'function') throw invalid('this client does not support sessions');
@@ -813,7 +919,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           try {
             await session.withTransaction(async () => {
               results.length = 0; // withTransaction may retry the whole callback
-              for (let i = 0; i < calls.length; i += 1) results.push(await perform(client, db, calls[i] as OpCall, parsed[i] as unknown[], session));
+              for (let i = 0; i < calls.length; i += 1) results.push(await performKeyed(rt, client, db, calls[i] as OpCall, parsed[i] as unknown[], session, deadline));
             });
           } finally {
             await session.endSession();
@@ -837,13 +943,16 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
 
     // ── server-side cursors ───────────────────────────────────────────────────────────────────────
 
-    private async readBatch(cursor: AsyncCursor, n: number): Promise<{ docs: unknown[]; done: boolean }> {
-      const it = cursor[Symbol.asyncIterator]();
+    /** Up to n documents, and fewer once the page reaches pageBytes (measured when bson is given). */
+    private async readBatch(it: AsyncIterator<unknown>, n: number): Promise<{ docs: unknown[]; done: boolean }> {
       const docs: unknown[] = [];
-      while (docs.length < n) {
+      const size = typeof bson?.calculateObjectSize === 'function' ? bson.calculateObjectSize.bind(bson) : null;
+      let bytes = 0;
+      while (docs.length < n && bytes < pageBytes) {
         const step = await it.next();
         if (step.done) return { docs, done: true };
         docs.push(step.value);
+        if (size && step.value && typeof step.value === 'object') bytes += size(step.value as Record<string, unknown>);
       }
       return { docs, done: false };
     }
@@ -862,8 +971,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
             async (): Promise<{ cursorId: string | null; docs: Payload }> => {
               const out = await invoke(client, request.db, request.call, args, null);
               if (!('cursor' in out)) return { cursorId: null, docs: encodeResult(Array.isArray(out.value) ? out.value : [out.value]) };
-              const held: Held<{ cursor: AsyncCursor }> = { value: { cursor: out.cursor }, rt, lane, timer: null, release: rt.host.hold() };
-              const first = await this.readBatch(out.cursor, size);
+              const held: Held<HeldCursor> = { value: { cursor: out.cursor, it: out.cursor[Symbol.asyncIterator]() }, rt, lane, timer: null, release: rt.host.hold() };
+              const first = await this.readBatch(held.value.it, size);
               if (first.done) {
                 held.release();
                 return { cursorId: null, docs: encodeResult(first.docs) };
@@ -892,7 +1001,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       try {
         this.arm(this.cursors, cursorId, held, cursorIdleMs, closeCursor);
         const n = Math.max(1, Math.min(batchSize, maxDocuments));
-        const { docs, done } = await rt.host.run(() => rt.gate.run(held.lane, () => this.readBatch(held.value.cursor, n)));
+        const { docs, done } = await rt.host.run(() => rt.gate.run(held.lane, () => this.readBatch(held.value.it, n)));
         if (done) {
           this.cursors.delete(cursorId);
           if (held.timer) clearTimeout(held.timer);
@@ -957,7 +1066,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
             held.lane,
             async () => {
               const results: unknown[] = [];
-              for (let i = 0; i < calls.length; i += 1) results.push(await perform(held.value.client, held.value.db, calls[i] as OpCall, parsed[i] as unknown[], held.value.session));
+              const deadline = Date.now() + (request.budgetMs ?? 30_000);
+              for (let i = 0; i < calls.length; i += 1) results.push(await performKeyed(rt, held.value.client, held.value.db, calls[i] as OpCall, parsed[i] as unknown[], held.value.session, deadline));
               return encodeResult(calls.length === 1 ? results[0] : results);
             },
             { timeoutMs: request.budgetMs ?? 30_000 }
