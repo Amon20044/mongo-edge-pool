@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Routing work to a small, fixed set of database executors (Durable Objects that each own one
  * MongoDB client), so connections stay bounded however many Workers scale out:
@@ -134,4 +132,4 @@ class ExecutorRouter {
   }
 }
 
-module.exports = { ExecutorRouter, CircuitBreaker, fnv1a };
+export { ExecutorRouter, CircuitBreaker, fnv1a };

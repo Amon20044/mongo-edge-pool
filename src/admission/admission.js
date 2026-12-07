@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Priority admission: a bounded number of database operations in flight, shared by lanes of
  * different priority, with capacity reserved for the important ones and no starvation of the rest.
@@ -35,7 +33,7 @@ class OverloadError extends Error {
 const DEFAULT_LANES = Object.freeze([
   { name: 'admin', weight: 8, reserve: 2, strict: true, maxQueue: 200, maxWaitMs: 10000 },
   { name: 'user', weight: 6, reserve: 0, maxQueue: 1000, maxWaitMs: 5000 },
-  { name: 'rating', weight: 3, reserve: 0, maxQueue: 100, maxWaitMs: 30000 },
+  { name: 'batch', weight: 3, reserve: 0, maxQueue: 100, maxWaitMs: 30000 },
   { name: 'background', weight: 1, reserve: 0, maxQueue: 100, maxWaitMs: 60000 },
 ]);
 
@@ -292,4 +290,4 @@ class PriorityAdmission {
   }
 }
 
-module.exports = { PriorityAdmission, OverloadError, DEFAULT_LANES };
+export { PriorityAdmission, OverloadError, DEFAULT_LANES };

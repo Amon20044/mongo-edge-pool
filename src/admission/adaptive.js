@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Adaptive concurrency: finds how many operations the database serves well at once, from what it
  * observes, and moves the admission limit there (AIMD with a latency signal).
@@ -82,4 +80,4 @@ function isOverloadError(error) {
   );
 }
 
-module.exports = { AdaptiveLimit, isOverloadError };
+export { AdaptiveLimit, isOverloadError };

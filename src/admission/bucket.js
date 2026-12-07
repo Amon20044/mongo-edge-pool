@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Token bucket: an operations-per-second budget (for example the 500 ops/s of an Atlas Flex
  * cluster), shared by lanes with weights, borrowing allowed.
@@ -70,4 +68,4 @@ class TokenBuckets {
   }
 }
 
-module.exports = { TokenBuckets };
+export { TokenBuckets };

@@ -1,25 +1,15 @@
-'use strict';
-
 /**
- * Cloudflare Workers adapter.
+ * A global budget over every pool object, leased from one coordinator Durable Object.
  *
- * Topology (Hyperdrive does not support MongoDB, so this is the equivalent built from Durable
- * Objects):
+ *   pool object ─ Gate (its in-flight limit = its lease) ─► coordinator Durable Object (LeaseTable)
  *
- *   Worker request ──► executor Durable Object (one of N, ExecutorRouter.forKey / pick)
- *                         └─ one MongoClient (edgeClientOptions) + one Gate (lanes, adaptive limit)
- *                         └─ its limit is a lease from ──► coordinator Durable Object (LeaseTable)
- *
- * - N executors bound the database connections at N × maxPoolSize, whatever the Worker traffic.
- * - Each executor's in-flight limit is leased from the coordinator, so the sum over executors never
- *   exceeds the global budget (for example a share of the cluster's connection or ops limit).
- * - The admin lane is strict and has reserved slots in every executor's gate.
- *
- * `createLeaseCoordinator()` returns the coordinator Durable Object class; `LeaseClient` is what an
- * executor uses to hold its lease. Both keep O(executors) state.
+ * The sum of the leases never exceeds the budget (for example a share of the cluster's connection or
+ * operations limit). A dead object's lease is reclaimed after its TTL; a stale object's renewal is
+ * refused by epoch. `createLeaseCoordinator()` returns the coordinator class; `LeaseClient` is what a
+ * pool object uses to hold its lease. Both keep O(objects) state.
  */
 
-const { LeaseTable } = require('./leases');
+import { LeaseTable } from './leases.js';
 
 /**
  * The coordinator Durable Object class. Leases are kept in its storage, so a restart (deploy,
@@ -129,4 +119,4 @@ class LeaseClient {
   }
 }
 
-module.exports = { createLeaseCoordinator, LeaseClient };
+export { createLeaseCoordinator, LeaseClient };

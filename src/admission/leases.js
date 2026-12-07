@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Hierarchical admission: one coordinator holds the global budget (connections or operations in
  * flight across every executor) and grants it to executors in leased blocks, so a database
@@ -79,4 +77,4 @@ class LeaseTable {
   }
 }
 
-module.exports = { LeaseTable };
+export { LeaseTable };

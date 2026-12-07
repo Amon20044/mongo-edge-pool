@@ -1,25 +1,14 @@
-'use strict';
+// mongo-edge-pool: MongoDB on Cloudflare Workers through a scale-to-zero pool of Durable Objects.
 
-const { PriorityAdmission, OverloadError, DEFAULT_LANES } = require('./admission');
-const { AdaptiveLimit, isOverloadError } = require('./adaptive');
-const { TokenBuckets } = require('./bucket');
-const { ExecutorRouter, CircuitBreaker } = require('./router');
-const { LeaseTable } = require('./leases');
-const { Gate, edgeClientOptions } = require('./gate');
-const { createLeaseCoordinator, LeaseClient } = require('./cloudflare');
+// The pool (Worker side and Durable Object side)
+export { createPool } from './pool/pool.js';
+export { createPoolHost } from './pool/host.js';
+export { readPoolConfig, describePoolConfig, LOCATION_HINTS } from './pool/config.js';
 
-module.exports = {
-  PriorityAdmission,
-  OverloadError,
-  DEFAULT_LANES,
-  AdaptiveLimit,
-  isOverloadError,
-  TokenBuckets,
-  ExecutorRouter,
-  CircuitBreaker,
-  LeaseTable,
-  Gate,
-  edgeClientOptions,
-  createLeaseCoordinator,
-  LeaseClient,
-};
+// MongoDB
+export { createConnection, edgeClientOptions } from './mongo.js';
+
+// Building blocks (used by the above; exported for custom setups)
+export { createOverflowRouter, routeWithOverflow, busyResponse, withLoad, stripPoolHeaders, parseLoad, LOAD_HEADER, BUSY_HEADER } from './pool/router.js';
+export { createIdleShutdown } from './pool/idle.js';
+export { startClock, elapsed, withServerTiming, objectLocation, resetObjectLocation } from './timing.js';

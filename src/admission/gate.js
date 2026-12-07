@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * The gate in front of one MongoDB client: rate budget, then priority admission, with the limit
  * adapted to what the database actually serves.
@@ -12,14 +10,14 @@
  *     3. fn()         the database work; its latency and overload errors feed AdaptiveLimit, which
  *                     moves the admission limit (AIMD).
  *
- * One gate per MongoClient (per executor Durable Object). Its limit should not exceed the client's
+ * One gate per MongoClient (per pool object). Its limit should not exceed the client's
  * maxPoolSize: queueing in the gate (bounded, prioritized, observable) is better than queueing in the
  * driver's pool (unbounded, FIFO, invisible).
  */
 
-const { PriorityAdmission, OverloadError, DEFAULT_LANES } = require('./admission');
-const { AdaptiveLimit, isOverloadError } = require('./adaptive');
-const { TokenBuckets } = require('./bucket');
+import { PriorityAdmission, OverloadError, DEFAULT_LANES } from './admission.js';
+import { AdaptiveLimit, isOverloadError } from './adaptive.js';
+import { TokenBuckets } from './bucket.js';
 
 class Gate {
   constructor({ lanes = DEFAULT_LANES, limit = {}, opsPerSec = null, now = () => Date.now(), onLimit = null } = {}) {
@@ -55,24 +53,4 @@ class Gate {
   }
 }
 
-/**
- * MongoDB driver options for a client owned by one Durable Object (Cloudflare guidance: reuse one
- * client per object, keep pools small). The gate's limit should match maxPoolSize.
- */
-function edgeClientOptions({ maxPoolSize = 4, appName = 'edge', idleMs = 20000, waitMs = 5000 } = {}) {
-  return {
-    appName,
-    maxPoolSize,
-    minPoolSize: 0, // no idle sockets kept: an idle object can be evicted, and nothing bills while idle
-    maxIdleTimeMS: idleMs,
-    maxConnecting: Math.min(2, maxPoolSize), // Workers allow a few connections opening at once
-    waitQueueTimeoutMS: waitMs,
-    serverSelectionTimeoutMS: 10000,
-    connectTimeoutMS: 10000,
-    socketTimeoutMS: 30000,
-    retryWrites: true,
-    retryReads: true,
-  };
-}
-
-module.exports = { Gate, edgeClientOptions };
+export { Gate };

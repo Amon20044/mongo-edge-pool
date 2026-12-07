@@ -1,8 +1,6 @@
-'use strict';
-
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { PriorityAdmission, OverloadError, AdaptiveLimit, TokenBuckets, ExecutorRouter, CircuitBreaker, LeaseTable, Gate, isOverloadError } = require('../src');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PriorityAdmission, OverloadError, AdaptiveLimit, TokenBuckets, ExecutorRouter, CircuitBreaker, LeaseTable, Gate, isOverloadError } from '../src/admission/index.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const lanes = [

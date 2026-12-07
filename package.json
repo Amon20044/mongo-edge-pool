@@ -1,14 +1,73 @@
 {
   "name": "mongo-edge-pool",
-  "version": "0.1.0",
-  "description": "MongoDB connection pooling and admission control for Cloudflare Workers and Durable Objects: bounded executors, priority lanes with an admin reserve, adaptive concurrency, ops budgets and leased global capacity.",
-  "main": "src/index.js",
-  "files": ["src", "README.md", "LICENSE"],
-  "scripts": {
-    "test": "node --test test/*.test.js"
+  "version": "1.0.0",
+  "description": "MongoDB on Cloudflare Workers: a scale-to-zero pool of Durable Objects that keep warm connections, overflow to the next object under load, and close MongoDB when idle so nothing is billed.",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./admission": {
+      "types": "./types/admission.d.ts",
+      "default": "./src/admission/index.js"
+    },
+    "./package.json": "./package.json"
   },
-  "keywords": ["mongodb", "cloudflare", "workers", "durable-objects", "connection-pool", "admission-control", "rate-limit", "backpressure", "hyperdrive"],
+  "files": [
+    "src",
+    "types",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "llms.txt"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:integration": "node --test test/integration/*.test.js",
+    "test:all": "npm test && npm run test:integration",
+    "typecheck": "tsc -p tsconfig.json",
+    "check": "npm run typecheck && npm run test:all",
+    "site": "node scripts/build-site.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "marked": "^18.2.0",
+    "mongodb": "^7.10.0",
+    "mongodb-memory-server": "^11.4.0",
+    "typescript": "^5.9.3"
+  },
+  "keywords": [
+    "mongodb",
+    "mongoose",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "connection-pool",
+    "scale-to-zero",
+    "serverless",
+    "edge",
+    "admission-control",
+    "backpressure",
+    "hyperdrive-alternative",
+    "load-balancing",
+    "connection-pooling",
+    "mongodb-atlas",
+    "workers"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Amon20044/mongo-edge-pool.git"
+  },
+  "homepage": "https://amon20044.github.io/mongo-edge-pool/",
+  "bugs": {
+    "url": "https://github.com/Amon20044/mongo-edge-pool/issues"
+  },
   "license": "MIT",
-  "engines": { "node": ">=18" },
-  "sideEffects": false
+  "engines": {
+    "node": ">=20"
+  }
 }
