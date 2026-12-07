@@ -52,6 +52,10 @@ All notable changes to this project are listed here. The format follows
 - `location: 'auto'` (and `POOL_LOCATION=auto`): measures the 9 location hints once per deployment
   and keeps the lowest round trip.
 - `bsonBinaryCodec(BSON)`: BSON bytes on the wire instead of Extended JSON.
+- **The HTTP pool waits too.** `createPool` / `routeWithOverflow` send one last attempt marked
+  `x-edge-pool-wait` when every object tried is full, and `createPoolHost` queues it FIFO
+  (`waitQueue`, `maxWaitMs`) instead of a 503. Bodies over `maxBufferBytes` (1 MiB) stream to one
+  object instead of being buffered. `label` names objects in Server-Timing.
 - `keepWarm(n)` for cron triggers;
   `analytics` for Workers Analytics Engine; more counters in `stats()`.
 - `LeaseClient` fails open: keeps its lease or falls back to `failOpen.permits`, backs off, renews

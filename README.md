@@ -260,11 +260,14 @@ Written in strict TypeScript; types are included.
 | Option | Default | |
 |---|---|---|
 | `size` | `4` | Most objects that may wake. A ceiling, not a number of always-on servers. |
-| `maxAttempts` | `2` | Objects one request may try before the caller gets the last `503`. |
+| `maxAttempts` | `2` | Objects one request tries before it waits in a queue. |
 | `busyRatio` | `0.85` | Load (`active / limit`) at which the router starts skipping an object. |
 | `hintTtlMs` | `2000` | How long a busy hint is trusted. |
 | `location` | none | [Location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) for new objects. Use the one nearest your cluster. |
 | `prefix` | `'pool'` | Object names: `pool-0`, `pool-1`, … |
+| `waitWhenFull` | `true` | When every object tried is full, send once more marked to wait in that object's queue, instead of returning the `503`. |
+| `waitMs` | `10000` | How long that request may wait for a slot. |
+| `maxBufferBytes` | `1 MiB` | Bodies up to this size are buffered so a refused request can be retried; larger or unknown-length bodies stream to one object, marked to wait. |
 
 Returns `{ fetch(request), object(name), stub(index), strip(response), warm(url?), size }`:
 
@@ -283,7 +286,9 @@ the same isolate may not use them.
 | `open` | required | `() => Promise<client>`, for example `new MongoClient(...)` plus `connect()`. |
 | `close` | required | `(client) => Promise<void>`, for example `client.close()` or `conn.close()` for a Mongoose `createConnection()`. |
 | `idleMs` | `60000` | Quiet time before closing so the object can hibernate. |
-| `maxInFlight` | `64` | Requests run at once. The next one is refused with `503` before it runs. |
+| `maxInFlight` | `64` | Requests run at once. The next one is refused with `503` before it runs, unless it is marked to wait. |
+| `waitQueue` | `8` | A request marked to wait (every object was full) queues FIFO for a slot; at most `waitQueue × maxInFlight` wait. `0` refuses. |
+| `maxWaitMs` | `10000` | The longest a marked request waits before it gets the `503`. |
 | `busyBody` | generic | `({ active, limit, request }) => body`: the refusal in your API's error format. |
 | `timing` | `true` | Add `object;dur` and `queue;dur` to `Server-Timing`. |
 | `onEvent` | no-op | `'closed'` after an idle close, `'close-failed'` with `{ error }`. |
