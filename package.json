@@ -32,7 +32,11 @@
     "typecheck": "tsc -p tsconfig.json",
     "check": "npm run typecheck && npm run test:all",
     "site": "node scripts/build-site.mjs",
-    "site:dev": "node scripts/dev-site.mjs"
+    "site:dev": "node scripts/dev-site.mjs",
+    "bench": "node bench/connect-vs-pool.mjs --duration 3 --warmup 1 && node bench/overflow.mjs --step 3",
+    "bench:connect": "node bench/connect-vs-pool.mjs",
+    "bench:overflow": "node bench/overflow.mjs",
+    "bench:remote": "node bench/remote.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260702.1",

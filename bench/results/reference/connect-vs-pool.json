@@ -1,0 +1,962 @@
+{
+  "benchmark": "connect-vs-pool",
+  "environment": {
+    "node": "v24.22.2",
+    "os": "Darwin 27.0.0 (darwin/arm64)",
+    "cpuModel": "Apple M5",
+    "cpuCount": 10,
+    "totalMemoryGiB": 16,
+    "loadAverage": [
+      4.24,
+      7.14,
+      6.35
+    ],
+    "listenBacklog": 128,
+    "ephemeralPorts": "49152-65535",
+    "ci": false,
+    "gitCommit": "417d4d0f0ebd866705c1d96cfa667753a7f294a0",
+    "gitDirty": true,
+    "startedAt": "2026-12-07T13:14:05.903Z",
+    "mongodbServer": "8.2.6",
+    "storageEngine": "wiredTiger",
+    "topology": "standalone mongod (mongodb-memory-server), 127.0.0.1, no TLS, no auth",
+    "mongodbDriver": "7.10.0",
+    "mongodbMemoryServer": "11.4.0"
+  },
+  "parameters": {
+    "durationSeconds": 10,
+    "warmupSeconds": 2,
+    "modeA": {
+      "durationSeconds": 3,
+      "warmupSeconds": 0.5,
+      "why": "closed sockets hold ephemeral ports in TIME_WAIT; a longer run exhausts them"
+    },
+    "concurrency": [
+      1,
+      16,
+      64,
+      256
+    ],
+    "ops": [
+      "find",
+      "insert"
+    ],
+    "modes": [
+      "A connect-per-request",
+      "B shared-client",
+      "C pool-host"
+    ],
+    "maxInFlight": 64,
+    "seededDocs": 10000,
+    "clientOptions": {
+      "A": "new MongoClient(uri) with driver defaults, per request",
+      "B": "new MongoClient(uri) with driver defaults, shared",
+      "C": {
+        "appName": "bench-pool-host",
+        "maxPoolSize": 8,
+        "minPoolSize": 0,
+        "maxIdleTimeMS": 20000,
+        "maxConnecting": 2,
+        "waitQueueTimeoutMS": 5000,
+        "serverSelectionTimeoutMS": 8000,
+        "connectTimeoutMS": 10000,
+        "socketTimeoutMS": 30000,
+        "retryWrites": true,
+        "retryReads": true
+      }
+    },
+    "loop": "closed loop; refused requests wait Retry-After (1 s); failed requests wait 10 ms"
+  },
+  "cases": [
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "find",
+      "concurrency": 1,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 2889,
+      "rps": 963,
+      "latencyMs": {
+        "p50": 0.98,
+        "p95": 1.64,
+        "p99": 2.87,
+        "min": 0.59,
+        "max": 8.86,
+        "mean": 1.04
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 6596,
+        "createdWhileMeasured": 5776,
+        "createdPerOkRequest": 2,
+        "peakOpen": 4,
+        "peakOpenAboveBaseline": 2,
+        "timeWaitBefore": 6,
+        "timeWaitAfter": 6599
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "find",
+      "concurrency": 1,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 87873,
+      "rps": 8787,
+      "latencyMs": {
+        "p50": 0.1,
+        "p95": 0.19,
+        "p99": 0.34,
+        "min": 0.07,
+        "max": 4.35,
+        "mean": 0.11
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 3,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 5,
+        "peakOpenAboveBaseline": 3,
+        "timeWaitBefore": 5,
+        "timeWaitAfter": 4
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "find",
+      "concurrency": 1,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 78177,
+      "rps": 7818,
+      "latencyMs": {
+        "p50": 0.11,
+        "p95": 0.22,
+        "p99": 0.38,
+        "min": 0.07,
+        "max": 8.34,
+        "mean": 0.13
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 3,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 5,
+        "peakOpenAboveBaseline": 3,
+        "timeWaitBefore": 6,
+        "timeWaitAfter": 7
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "find",
+      "concurrency": 16,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 3968,
+      "rps": 1323,
+      "latencyMs": {
+        "p50": 11.13,
+        "p95": 18.85,
+        "p99": 23.56,
+        "min": 7.28,
+        "max": 32.88,
+        "mean": 12.12
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 9408,
+        "createdWhileMeasured": 7936,
+        "createdPerOkRequest": 2,
+        "peakOpen": 34,
+        "peakOpenAboveBaseline": 32,
+        "timeWaitBefore": 9,
+        "timeWaitAfter": 9417
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "find",
+      "concurrency": 16,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 158945,
+      "rps": 15895,
+      "latencyMs": {
+        "p50": 0.87,
+        "p95": 1.89,
+        "p99": 2.7,
+        "min": 0.49,
+        "max": 7.07,
+        "mean": 1.01
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 18,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 20,
+        "peakOpenAboveBaseline": 18,
+        "timeWaitBefore": 5,
+        "timeWaitAfter": 7
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "find",
+      "concurrency": 16,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 128728,
+      "rps": 12873,
+      "latencyMs": {
+        "p50": 1.11,
+        "p95": 2.04,
+        "p99": 2.79,
+        "min": 0.59,
+        "max": 27.15,
+        "mean": 1.24
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 12,
+        "peakOpenAboveBaseline": 10,
+        "timeWaitBefore": 24,
+        "timeWaitAfter": 23
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "find",
+      "concurrency": 64,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 5020,
+      "rps": 1673,
+      "latencyMs": {
+        "p50": 37.86,
+        "p95": 48.34,
+        "p99": 57.27,
+        "min": 24.63,
+        "max": 74.84,
+        "mean": 38.34
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 12288,
+        "createdWhileMeasured": 10072,
+        "createdPerOkRequest": 2.01,
+        "peakOpen": 130,
+        "peakOpenAboveBaseline": 128,
+        "timeWaitBefore": 32,
+        "timeWaitAfter": 12320
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "find",
+      "concurrency": 64,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 137067,
+      "rps": 13707,
+      "latencyMs": {
+        "p50": 4.14,
+        "p95": 7.5,
+        "p99": 10.18,
+        "min": 3.17,
+        "max": 23.24,
+        "mean": 4.67
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 66,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 68,
+        "peakOpenAboveBaseline": 66,
+        "timeWaitBefore": 11,
+        "timeWaitAfter": 10
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "find",
+      "concurrency": 64,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 126828,
+      "rps": 12683,
+      "latencyMs": {
+        "p50": 4.67,
+        "p95": 7.29,
+        "p99": 9.43,
+        "min": 3.44,
+        "max": 53.76,
+        "mean": 5.05
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 12,
+        "peakOpenAboveBaseline": 10,
+        "timeWaitBefore": 75,
+        "timeWaitAfter": 68
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "find",
+      "concurrency": 256,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 4984,
+      "rps": 1661,
+      "latencyMs": {
+        "p50": 119.7,
+        "p95": 155.08,
+        "p99": 672.34,
+        "min": 71.42,
+        "max": 2203.93,
+        "mean": 138.53
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 310,
+      "errorSamples": {
+        "MongoNetworkError: connect ECONNRESET 127.0.0.1:57283": 529
+      },
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 12969,
+        "createdWhileMeasured": 10534,
+        "createdPerOkRequest": 2.11,
+        "peakOpen": 231,
+        "peakOpenAboveBaseline": 229,
+        "timeWaitBefore": 77,
+        "timeWaitAfter": 13047
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "find",
+      "concurrency": 256,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 129365,
+      "rps": 12937,
+      "latencyMs": {
+        "p50": 19.24,
+        "p95": 26.26,
+        "p99": 30.62,
+        "min": 14.45,
+        "max": 40.19,
+        "mean": 19.79
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 102,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 104,
+        "peakOpenAboveBaseline": 102,
+        "timeWaitBefore": 6,
+        "timeWaitAfter": 2
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "find",
+      "concurrency": 256,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 124370,
+      "rps": 12437,
+      "latencyMs": {
+        "p50": 4.82,
+        "p95": 7.14,
+        "p99": 8.48,
+        "min": 3.71,
+        "max": 33.48,
+        "mean": 5.15
+      },
+      "refused": 1923,
+      "refusalLatencyMs": {
+        "p50": 0.01,
+        "p95": 0.02,
+        "p99": 0.05,
+        "min": 0.01,
+        "max": 0.14,
+        "mean": 0.01
+      },
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 12,
+        "peakOpenAboveBaseline": 10,
+        "timeWaitBefore": 103,
+        "timeWaitAfter": 104
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "insert",
+      "concurrency": 1,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 3857,
+      "rps": 1286,
+      "latencyMs": {
+        "p50": 0.7,
+        "p95": 1.15,
+        "p99": 2.31,
+        "min": 0.56,
+        "max": 6.09,
+        "mean": 0.78
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 9270,
+        "createdWhileMeasured": 7711,
+        "createdPerOkRequest": 2,
+        "peakOpen": 4,
+        "peakOpenAboveBaseline": 2,
+        "timeWaitBefore": 113,
+        "timeWaitAfter": 9383
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "insert",
+      "concurrency": 1,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 111935,
+      "rps": 11194,
+      "latencyMs": {
+        "p50": 0.08,
+        "p95": 0.12,
+        "p99": 0.21,
+        "min": 0.06,
+        "max": 2.95,
+        "mean": 0.09
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 3,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 5,
+        "peakOpenAboveBaseline": 3,
+        "timeWaitBefore": 763,
+        "timeWaitAfter": 1
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "insert",
+      "concurrency": 1,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 104571,
+      "rps": 10457,
+      "latencyMs": {
+        "p50": 0.09,
+        "p95": 0.12,
+        "p99": 0.22,
+        "min": 0.07,
+        "max": 2.19,
+        "mean": 0.1
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 3,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 5,
+        "peakOpenAboveBaseline": 3,
+        "timeWaitBefore": 3,
+        "timeWaitAfter": 4
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "insert",
+      "concurrency": 16,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 4167,
+      "rps": 1389,
+      "latencyMs": {
+        "p50": 10.78,
+        "p95": 18.12,
+        "p99": 22.59,
+        "min": 5.49,
+        "max": 38.44,
+        "mean": 11.52
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10328,
+        "createdWhileMeasured": 8330,
+        "createdPerOkRequest": 2,
+        "peakOpen": 34,
+        "peakOpenAboveBaseline": 32,
+        "timeWaitBefore": 6,
+        "timeWaitAfter": 10334
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "insert",
+      "concurrency": 16,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 145155,
+      "rps": 14516,
+      "latencyMs": {
+        "p50": 0.91,
+        "p95": 2,
+        "p99": 3.04,
+        "min": 0.33,
+        "max": 18.98,
+        "mean": 1.1
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 18,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 20,
+        "peakOpenAboveBaseline": 18,
+        "timeWaitBefore": 547,
+        "timeWaitAfter": 4
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "insert",
+      "concurrency": 16,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 128619,
+      "rps": 12862,
+      "latencyMs": {
+        "p50": 1.06,
+        "p95": 2.15,
+        "p99": 3.06,
+        "min": 0.5,
+        "max": 31.61,
+        "mean": 1.24
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 12,
+        "peakOpenAboveBaseline": 10,
+        "timeWaitBefore": 21,
+        "timeWaitAfter": 20
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "insert",
+      "concurrency": 64,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 4411,
+      "rps": 1470,
+      "latencyMs": {
+        "p50": 40.83,
+        "p95": 59.35,
+        "p99": 97.92,
+        "min": 34.5,
+        "max": 149.39,
+        "mean": 43.4
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10306,
+        "createdWhileMeasured": 8811,
+        "createdPerOkRequest": 2,
+        "peakOpen": 130,
+        "peakOpenAboveBaseline": 128,
+        "timeWaitBefore": 29,
+        "timeWaitAfter": 10334
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "insert",
+      "concurrency": 64,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 165416,
+      "rps": 16542,
+      "latencyMs": {
+        "p50": 3.54,
+        "p95": 5.85,
+        "p99": 8.08,
+        "min": 0.81,
+        "max": 31.32,
+        "mean": 3.87
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 66,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 68,
+        "peakOpenAboveBaseline": 66,
+        "timeWaitBefore": 7,
+        "timeWaitAfter": 9
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "insert",
+      "concurrency": 64,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 141211,
+      "rps": 14121,
+      "latencyMs": {
+        "p50": 4.15,
+        "p95": 6.71,
+        "p99": 8.39,
+        "min": 3.22,
+        "max": 35.95,
+        "mean": 4.53
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 12,
+        "peakOpenAboveBaseline": 10,
+        "timeWaitBefore": 74,
+        "timeWaitAfter": 74
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    },
+    {
+      "mode": "A",
+      "modeName": "connect-per-request",
+      "op": "insert",
+      "concurrency": 256,
+      "measuredSeconds": 3,
+      "warmupSeconds": 0.5,
+      "requestsOk": 5057,
+      "rps": 1686,
+      "latencyMs": {
+        "p50": 115.37,
+        "p95": 151.61,
+        "p99": 630.94,
+        "min": 74.14,
+        "max": 1680.63,
+        "mean": 132.04
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 354,
+      "errorSamples": {
+        "MongoNetworkError: connect ECONNRESET 127.0.0.1:57283": 640
+      },
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 12572,
+        "createdWhileMeasured": 10712,
+        "createdPerOkRequest": 2.12,
+        "peakOpen": 482,
+        "peakOpenAboveBaseline": 480,
+        "timeWaitBefore": 83,
+        "timeWaitAfter": 12652
+      },
+      "host": null
+    },
+    {
+      "mode": "B",
+      "modeName": "shared-client",
+      "op": "insert",
+      "concurrency": 256,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 150679,
+      "rps": 15068,
+      "latencyMs": {
+        "p50": 16.45,
+        "p95": 22.16,
+        "p99": 26.03,
+        "min": 12.28,
+        "max": 36.68,
+        "mean": 17
+      },
+      "refused": 0,
+      "refusalLatencyMs": null,
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 102,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 104,
+        "peakOpenAboveBaseline": 102,
+        "timeWaitBefore": 11,
+        "timeWaitAfter": 9
+      },
+      "host": null
+    },
+    {
+      "mode": "C",
+      "modeName": "pool-host",
+      "op": "insert",
+      "concurrency": 256,
+      "measuredSeconds": 10,
+      "warmupSeconds": 2,
+      "requestsOk": 149669,
+      "rps": 14967,
+      "latencyMs": {
+        "p50": 4.02,
+        "p95": 6.03,
+        "p99": 7.96,
+        "min": 3.24,
+        "max": 34.88,
+        "mean": 4.28
+      },
+      "refused": 1927,
+      "refusalLatencyMs": {
+        "p50": 0.01,
+        "p95": 0.01,
+        "p99": 0.03,
+        "min": 0.01,
+        "max": 0.11,
+        "mean": 0.01
+      },
+      "errors": 0,
+      "errorSamples": {},
+      "connections": {
+        "baselineOpen": 2,
+        "createdTotal": 10,
+        "createdWhileMeasured": 1,
+        "createdPerOkRequest": 0,
+        "peakOpen": 12,
+        "peakOpenAboveBaseline": 10,
+        "timeWaitBefore": 110,
+        "timeWaitAfter": 103
+      },
+      "host": {
+        "active": 0,
+        "limit": 64,
+        "idleTimerArmed": true,
+        "closing": false,
+        "connection": {
+          "open": true,
+          "opens": 1,
+          "closes": 0
+        }
+      }
+    }
+  ]
+}

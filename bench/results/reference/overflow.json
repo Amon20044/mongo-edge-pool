@@ -1,0 +1,424 @@
+{
+  "benchmark": "overflow",
+  "environment": {
+    "node": "v24.22.2",
+    "os": "Darwin 27.0.0 (darwin/arm64)",
+    "cpuModel": "Apple M5",
+    "cpuCount": 10,
+    "totalMemoryGiB": 16,
+    "loadAverage": [
+      4.41,
+      5.1,
+      5.61
+    ],
+    "listenBacklog": 128,
+    "ephemeralPorts": "49152-65535",
+    "ci": false,
+    "gitCommit": "417d4d0f0ebd866705c1d96cfa667753a7f294a0",
+    "gitDirty": true,
+    "startedAt": "2026-12-07T13:23:34.771Z",
+    "mongodbServer": "8.2.6",
+    "storageEngine": "wiredTiger",
+    "topology": "standalone mongod (mongodb-memory-server), 127.0.0.1, no TLS, no auth",
+    "mongodbDriver": "7.10.0",
+    "mongodbMemoryServer": "11.4.0"
+  },
+  "parameters": {
+    "steps": [
+      1,
+      4,
+      8,
+      16,
+      32,
+      48,
+      4
+    ],
+    "stepSeconds": 5,
+    "afterSeconds": 6,
+    "pool": {
+      "size": 4,
+      "maxInFlight": 8,
+      "maxAttempts": 2,
+      "busyRatio": 0.85,
+      "hintTtlMs": 2000,
+      "idleMs": 2000
+    },
+    "clientOptions": {
+      "appName": "bench-pool-N",
+      "maxPoolSize": 4,
+      "minPoolSize": 0,
+      "maxIdleTimeMS": 20000,
+      "maxConnecting": 2,
+      "waitQueueTimeoutMS": 5000,
+      "serverSelectionTimeoutMS": 8000,
+      "connectTimeoutMS": 10000,
+      "socketTimeoutMS": 30000,
+      "retryWrites": true,
+      "retryReads": true
+    },
+    "handler": "findOne by _id + 25 ms delay",
+    "seededDocs": 1000,
+    "loop": "closed loop per step; a final 503 waits Retry-After (1 s); errors wait 10 ms",
+    "simulation": "one process; one router (one Worker isolate); each object has its own pool host and MongoClient"
+  },
+  "baselineConnections": 2,
+  "steps": [
+    {
+      "concurrency": 1,
+      "startedAtS": 0,
+      "seconds": 5,
+      "responses": 184,
+      "ok": 184,
+      "rps": 37,
+      "overflowPct": 0,
+      "busyPct": 0,
+      "errors": 0,
+      "p50": 27.2,
+      "p95": 28.66,
+      "p99": 30.82,
+      "awakeMax": 1,
+      "awakeAtEnd": 1,
+      "openMax": 2,
+      "servedBy": {
+        "pool-0": 184
+      }
+    },
+    {
+      "concurrency": 4,
+      "startedAtS": 5.01,
+      "seconds": 5,
+      "responses": 723,
+      "ok": 723,
+      "rps": 145,
+      "overflowPct": 0,
+      "busyPct": 0,
+      "errors": 0,
+      "p50": 27.67,
+      "p95": 29.23,
+      "p99": 30,
+      "awakeMax": 1,
+      "awakeAtEnd": 1,
+      "openMax": 5,
+      "servedBy": {
+        "pool-0": 723
+      }
+    },
+    {
+      "concurrency": 8,
+      "startedAtS": 10.01,
+      "seconds": 5,
+      "responses": 1428,
+      "ok": 1428,
+      "rps": 286,
+      "overflowPct": 0,
+      "busyPct": 0,
+      "errors": 0,
+      "p50": 27.76,
+      "p95": 30.18,
+      "p99": 31.87,
+      "awakeMax": 2,
+      "awakeAtEnd": 2,
+      "openMax": 9,
+      "servedBy": {
+        "pool-0": 1121,
+        "pool-1": 307
+      }
+    },
+    {
+      "concurrency": 16,
+      "startedAtS": 15.02,
+      "seconds": 5,
+      "responses": 2909,
+      "ok": 2909,
+      "rps": 582,
+      "overflowPct": 10.4,
+      "busyPct": 0,
+      "errors": 0,
+      "p50": 27.4,
+      "p95": 30.12,
+      "p99": 31.75,
+      "awakeMax": 3,
+      "awakeAtEnd": 3,
+      "openMax": 16,
+      "servedBy": {
+        "pool-0": 1258,
+        "pool-1": 1234,
+        "pool-2": 417
+      }
+    },
+    {
+      "concurrency": 32,
+      "startedAtS": 20.02,
+      "seconds": 5,
+      "responses": 4501,
+      "ok": 4460,
+      "rps": 892,
+      "overflowPct": 13.2,
+      "busyPct": 0.9,
+      "errors": 0,
+      "p50": 27.32,
+      "p95": 29.62,
+      "p99": 30.87,
+      "awakeMax": 4,
+      "awakeAtEnd": 4,
+      "openMax": 22,
+      "servedBy": {
+        "pool-0": 1306,
+        "pool-1": 1328,
+        "pool-2": 1212,
+        "pool-3": 655
+      }
+    },
+    {
+      "concurrency": 48,
+      "startedAtS": 25.02,
+      "seconds": 5,
+      "responses": 5021,
+      "ok": 4915,
+      "rps": 983,
+      "overflowPct": 14.7,
+      "busyPct": 2.1,
+      "errors": 0,
+      "p50": 27.4,
+      "p95": 29.61,
+      "p99": 30.64,
+      "awakeMax": 4,
+      "awakeAtEnd": 4,
+      "openMax": 23,
+      "servedBy": {
+        "pool-0": 1322,
+        "pool-1": 1354,
+        "pool-2": 1328,
+        "pool-3": 1017
+      }
+    },
+    {
+      "concurrency": 4,
+      "startedAtS": 30.02,
+      "seconds": 5,
+      "responses": 737,
+      "ok": 737,
+      "rps": 147,
+      "overflowPct": 0,
+      "busyPct": 0,
+      "errors": 0,
+      "p50": 26.95,
+      "p95": 28.14,
+      "p99": 28.66,
+      "awakeMax": 4,
+      "awakeAtEnd": 1,
+      "openMax": 24,
+      "servedBy": {
+        "pool-0": 736,
+        "pool-2": 1
+      }
+    }
+  ],
+  "lifecycle": [
+    {
+      "object": "pool-0",
+      "type": "opened",
+      "atS": 0.02,
+      "clients": "1",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-1",
+      "type": "opened",
+      "atS": 10.04,
+      "clients": "8",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-2",
+      "type": "opened",
+      "atS": 15.03,
+      "clients": "16",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-3",
+      "type": "opened",
+      "atS": 20.03,
+      "clients": "32",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-2",
+      "type": "closed",
+      "atS": 32.18,
+      "clients": "4",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-3",
+      "type": "closed",
+      "atS": 32.28,
+      "clients": "4",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-1",
+      "type": "closed",
+      "atS": 32.35,
+      "clients": "4",
+      "afterStopS": null
+    },
+    {
+      "object": "pool-0",
+      "type": "closed",
+      "atS": 37.23,
+      "clients": "stopped",
+      "afterStopS": 2.21
+    }
+  ],
+  "afterStop": {
+    "stoppedAtS": 35.02,
+    "timeline": [
+      {
+        "afterStopS": 0.1,
+        "awake": 1,
+        "awakeObjects": "pool-0",
+        "openConnections": 6
+      },
+      {
+        "afterStopS": 0.6,
+        "awake": 1,
+        "awakeObjects": "pool-0",
+        "openConnections": 6
+      },
+      {
+        "afterStopS": 1.2,
+        "awake": 1,
+        "awakeObjects": "pool-0",
+        "openConnections": 6
+      },
+      {
+        "afterStopS": 1.7,
+        "awake": 1,
+        "awakeObjects": "pool-0",
+        "openConnections": 6
+      },
+      {
+        "afterStopS": 2.2,
+        "awake": 1,
+        "awakeObjects": "pool-0",
+        "openConnections": 6
+      },
+      {
+        "afterStopS": 2.7,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      },
+      {
+        "afterStopS": 3.2,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      },
+      {
+        "afterStopS": 3.7,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      },
+      {
+        "afterStopS": 4.2,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      },
+      {
+        "afterStopS": 4.7,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      },
+      {
+        "afterStopS": 5.3,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      },
+      {
+        "afterStopS": 5.8,
+        "awake": 0,
+        "awakeObjects": "(none)",
+        "openConnections": 0
+      }
+    ],
+    "closes": [
+      {
+        "object": "pool-0",
+        "type": "closed",
+        "atS": 37.23,
+        "clients": "stopped",
+        "afterStopS": 2.21
+      }
+    ],
+    "openConnectionsAtEnd": 0
+  },
+  "objects": {
+    "pool-0": {
+      "open": false,
+      "opens": 1,
+      "closes": 1,
+      "events": [
+        {
+          "type": "opened",
+          "at": 0.02
+        },
+        {
+          "type": "closed",
+          "at": 37.23
+        }
+      ]
+    },
+    "pool-1": {
+      "open": false,
+      "opens": 1,
+      "closes": 1,
+      "events": [
+        {
+          "type": "opened",
+          "at": 10.04
+        },
+        {
+          "type": "closed",
+          "at": 32.35
+        }
+      ]
+    },
+    "pool-2": {
+      "open": false,
+      "opens": 1,
+      "closes": 1,
+      "events": [
+        {
+          "type": "opened",
+          "at": 15.03
+        },
+        {
+          "type": "closed",
+          "at": 32.18
+        }
+      ]
+    },
+    "pool-3": {
+      "open": false,
+      "opens": 1,
+      "closes": 1,
+      "events": [
+        {
+          "type": "opened",
+          "at": 20.03
+        },
+        {
+          "type": "closed",
+          "at": 32.28
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,65 @@
+name: Benchmarks
+
+# Runs the local benchmarks against a real MongoDB (mongodb-memory-server) on a GitHub runner.
+# Shared runners are noisy: compare runs with each other for trends, not with numbers from your
+# own machine. See docs/benchmarks.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Measured seconds per connect-vs-pool case
+        default: '3'
+      step:
+        description: Seconds per overflow load step
+        default: '3'
+  schedule:
+    - cron: '17 4 * * 1' # Mondays 04:17 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: Local benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DURATION: ${{ inputs.duration || '3' }}
+      STEP: ${{ inputs.step || '3' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Connect per request vs shared client vs pool host
+        run: node bench/connect-vs-pool.mjs --duration "$DURATION" --warmup 1
+
+      - name: Progressive overflow and scale to zero
+        run: node bench/overflow.mjs --step "$STEP" --after 6
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Benchmarks"
+            echo
+            echo "GitHub-hosted runner, local mongod from mongodb-memory-server. Numbers are for comparing runs, not for capacity planning."
+            echo
+            node bench/summary.mjs
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results-${{ github.run_id }}
+          path: bench/results/*.json
+          if-no-files-found: warn
+          retention-days: 90
