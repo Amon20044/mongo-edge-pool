@@ -113,6 +113,9 @@ batches `_id` lookups, and bounds its queue. The coordinator tells every object,
 every Worker, how loaded the others are. See [Database client](docs/database-client.md),
 [Architecture](docs/architecture.md#the-coordinator) and [Algorithms](docs/algorithms.md).
 
+**Already have an app** (Mongoose, Express, Hono)? Run the whole app inside the pool and keep every
+query as it is: [Move an existing app](docs/existing-app.md) is the recommended setup.
+
 Prefer to write the Durable Object yourself? The lower-level `createPool` and `createPoolHost` API
 below gives you the same pool around your own handler. A complete example is in
 [`examples/worker-mongodb`](examples/worker-mongodb).

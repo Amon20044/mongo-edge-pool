@@ -5,12 +5,17 @@ and your code keeps the driver's calls. This page is for the lower-level API, wh
 Durable Object to run your own router (the MongoDB driver, Mongoose, Hono or Express) next to the
 connection.
 
+> [!TIP]
+> Moving a whole existing app (many routes, Mongoose's default connection)? Follow
+> [Move an existing app](existing-app.md): the recommended setup, step by step.
+
 > [!IMPORTANT]
-> **One host per Durable Object instance, never at module scope.** Cloudflare ties sockets to the
-> Durable Object that opened them; another object in the same isolate may not use them, and fails
-> with "Cannot perform I/O on behalf of a different Durable Object". Make the host a field of your
-> class, and never keep a client or a connection in a module-level variable. The same goes for
-> Mongoose's global connection: use `mongoose.createConnection()`.
+> **A connection belongs to one Durable Object.** Cloudflare ties sockets to the Durable Object
+> that opened them; another object in the same isolate may not use them, and fails with "Cannot
+> perform I/O on behalf of a different Durable Object". Either make the host a field of your class
+> (one connection per object, as below), or keep one connection per isolate and let only the
+> isolate's first object use it, the others forwarding to it
+> ([Move an existing app](existing-app.md#a-your-app-uses-the-default-mongoose-connection-most-existing-apps)).
 
 Every example below creates the host as a field:
 

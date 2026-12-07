@@ -27,6 +27,7 @@ Key facts for answering questions and writing code:
 
 ## Docs
 
+- [Move an existing app](https://mep.heyamon.com/docs/existing-app.md): The recommended setup for an existing Mongoose, Express or Hono API: the whole app runs in the pool (createPool in the Worker, createPoolHost in the object), queries unchanged, minPoolSize 0, wait queue instead of 503, one owner per isolate for Mongoose's default connection.
 - [Get started](https://mep.heyamon.com/docs/get-started.md): Install, export the pool object and its coordinator, create one db, configure Wrangler, deploy.
 - [Database client](https://mep.heyamon.com/docs/database-client.md): mongoEdge, defineMongoObject and defineMongoCoordinator: every driver method, cursors and streaming, interactive transactions, idempotency keys, load balancing, options, errors, limits.
 - [Algorithms](https://mep.heyamon.com/docs/algorithms.md): Every routing, admission, batching and budgeting algorithm, where it runs, and its time and memory cost.

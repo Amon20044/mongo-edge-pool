@@ -5,6 +5,11 @@ description: Add MEP to a Cloudflare Worker in four steps. Export the pool objec
 
 # Get started
 
+> [!TIP]
+> **Already have an app** with Mongoose, Express or Hono and many routes? Follow
+> [Move an existing app](existing-app.md) instead: the whole app runs in the pool and no query
+> changes. This page is for new code and Workers that call MongoDB directly.
+
 This guide adds MEP (mongo-edge-pool) to a Cloudflare Worker. At the end, your Worker has a `db`
 that looks like the MongoDB driver's, and every query runs in a pool of Durable Objects that keep the
 connection warm, wake only when traffic needs them, and sleep when traffic stops.

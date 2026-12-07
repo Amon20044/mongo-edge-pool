@@ -31,7 +31,7 @@ const FULL_NAME = 'MEP: Mongo Edge Pool';
 const pkg = JSON.parse(read('package.json'));
 
 const DOC_GROUPS = [
-  ['Start here', ['get-started', 'environment', 'database-client', 'benchmarks']],
+  ['Start here', ['get-started', 'existing-app', 'environment', 'database-client', 'benchmarks']],
   ['Concepts', ['architecture', 'algorithms', 'sizing-and-cost']],
   ['How-to', ['frameworks', 'operations', 'performance', 'custom-domains']],
   ['Reference', ['configuration', 'admission', 'api']],
