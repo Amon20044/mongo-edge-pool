@@ -17,8 +17,8 @@
  *   3. sends the call; a busy reply (nothing ran) moves it to the next object, within a retry budget
  *   4. for reads, hedges to another object after the recent p95, within a 5% budget
  *   5. passes its remaining time budget, so objects never start work the caller will not wait for
- *   6. learns each object's load from the reply, wakes the next object ahead of need, and shares busy
- *      hints with other isolates through the Cache API: all of it in the background (waitUntil)
+ *   6. learns each object's load, and through the coordinator every other object's, from the reply,
+ *      and wakes the next object ahead of need in the background (waitUntil)
  *
  * Routing state lives per Worker isolate and per binding. Nothing on the request path waits for a
  * central service.
@@ -118,8 +118,6 @@ export interface MongoEdgeOptions {
   hedge?: HedgeOptions | false | undefined;
   /** Retry budget for overflow attempts. Default 10% of requests plus 10 per second. */
   retryBudget?: RetryBudgetOptions | false | undefined;
-  /** Share busy hints between isolates in a location through the Cache API. Default true where available. */
-  shareHints?: boolean | undefined;
   /** `ctx.waitUntil`, so background work (warm-ups, hint sharing, cursor cleanup) outlives the response. */
   waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
   /** A Workers Analytics Engine dataset: one data point per call (latency, outcome, object). */
@@ -317,8 +315,6 @@ interface ClientState {
   counters: MongoEdgeCounters;
   placement: Promise<string | undefined> | undefined;
   resolvedLocation: string | null;
-  hintsPulledAt: number;
-  hintsPushedAt: number;
   /** Identifies this client state when claiming the placement measurement. */
   token: string;
   /** Round robin position for calls that wait (every object full). */
@@ -377,8 +373,6 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
   if (location !== undefined && location !== 'auto' && !LOCATION_HINTS.includes(location)) throw new RangeError(`location must be 'auto' or one of ${LOCATION_HINTS.join(', ')}`);
   const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
-  const cacheApi = (globalThis as unknown as { caches?: { default?: CacheLike } }).caches?.default;
-  const shareHints = (options.shareHints ?? true) && !!cacheApi;
   const cluster = uri ? fnv1a(uri).toString(36) : 'env';
 
   let byKey = states.get(pool);
@@ -393,8 +387,6 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
       counters: { calls: 0, retries: 0, hedges: 0, busy: 0, timeouts: 0, errors: 0, warms: 0, waits: 0, txRetries: 0 },
       placement: undefined,
       resolvedLocation: location && location !== 'auto' ? location : null,
-      hintsPulledAt: -Infinity,
-      hintsPushedAt: -Infinity,
       token: crypto.randomUUID(),
       turn: -1,
     };
@@ -473,24 +465,6 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     await st.placement;
   }
 
-  // ── shared busy hints: Cache API, background ───────────────────────────────────────────────────
-
-  const hintsUrl = `https://mep.internal/${encodeURIComponent(prefix)}/${cluster}/busy`;
-  function pullHints(): void {
-    if (!shareHints || !cacheApi || now() - st.hintsPulledAt < 1000) return;
-    st.hintsPulledAt = now();
-    background(
-      cacheApi.match(hintsUrl).then(async (res) => {
-        if (res) st.router.merge((await res.json()) as Array<[number, number]>);
-      })
-    );
-  }
-  function pushHints(): void {
-    if (!shareHints || !cacheApi || now() - st.hintsPushedAt < 500) return;
-    st.hintsPushedAt = now();
-    background(cacheApi.put(hintsUrl, new Response(JSON.stringify(st.router.snapshot()), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=5' } })));
-  }
-
   // ── sending ────────────────────────────────────────────────────────────────────────────────────
 
   function learn(index: number, load: WireLoad | undefined, busy: boolean): void {
@@ -500,7 +474,6 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
       st.counters.warms += 1;
       background(stubAt(seen.warm).warm(uri));
     }
-    if (busy) pushHints();
   }
 
   /**
@@ -582,7 +555,6 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   /** One request: placement, ordering, overflow, retry budget, and for reads a hedge. */
   async function send(request: OpRequest, readOnly: boolean): Promise<unknown> {
     await resolvePlacement();
-    pullHints();
     st.counters.calls += 1;
     st.router.onRequest();
     const started = now();
@@ -1089,10 +1061,6 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   };
 }
 
-interface CacheLike {
-  match(url: string): Promise<Response | undefined>;
-  put(url: string, response: Response): Promise<void>;
-}
 
 /** The region with the lowest ping round trip; ties go to the faster connect. O(regions). */
 export function pickFastest(results: Readonly<Record<string, ProbeResult>>): string | null {

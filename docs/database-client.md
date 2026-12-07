@@ -319,7 +319,6 @@ Cheap to call per request: routing state lives once per isolate and binding.
 | `retryBudget` | 10% + 10/s | Caps overflow retries so a saturated pool cannot multiply its own load. |
 | `batchSize` | `100` | Documents per page when streaming a cursor. |
 | `waitUntil` | none | Pass `ctx.waitUntil` so warm-ups and shared hints outlive the response. |
-| `shareHints` | `true` | Share busy hints with other isolates in the same data center through the Cache API. Cloudflare documents the Cache API for custom domains; on `workers.dev` and in dashboard previews it may do nothing, and then each isolate keeps its own hints. Nothing else changes. |
 | `analytics` | none | A Workers Analytics Engine dataset: one data point per call (latency, outcome, object). |
 | `consolidate` | `true` | Ask objects to share identical concurrent reads. |
 | `codec` | Extended JSON | Must match the objects'. |
@@ -360,7 +359,6 @@ Every error is a `MongoEdgeError`, so one `instanceof` catches them all.
 | [Workers RPC](https://developers.cloudflare.com/durable-objects/best-practices/create-durable-object-stubs-and-send-requests/) | The client calls `execute()`, `cursorNext()`, `txCommit()` on stubs directly. Requires `extends DurableObject`. |
 | [Durable Object storage](https://developers.cloudflare.com/durable-objects/api/storage-api/) | The coordinator stores leases and the placement, so a restart never grants permits twice. |
 | [Location hints](https://developers.cloudflare.com/durable-objects/reference/data-location/) | `POOL_LOCATION` places new objects near your cluster; `auto` measures it. |
-| [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) | Isolates in one location share busy hints, in the background. |
 | [`ctx.waitUntil`](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil) | Warm-ups, heartbeats and hint sharing keep running after your response is sent. |
 | [Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) | Optional per-call metrics. |
 | [Hibernation and billing](https://developers.cloudflare.com/durable-objects/platform/pricing/) | Objects close their connection after `POOL_IDLE_MS` and stop heartbeats, so pool and coordinator leave memory together. |

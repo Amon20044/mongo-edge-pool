@@ -27,7 +27,7 @@ mongoEdge({ pool, uri }).db('shop')     RPC   defineMongoObject({ … })
 
 | Layer | Runs in | Knows | Decides | Cost per query |
 |---|---|---|---|---|
-| Routing | Your Worker, one router per isolate and binding | Each object's load from replies, its peers' load from the coordinator, busy hints shared through the Cache API | Which object first, whether to spill, when to wait | O(size) to order the objects, at most `maxAttempts` calls |
+| Routing | Your Worker, one router per isolate and binding | Each object's load from replies, and every other object's load relayed from the coordinator | Which object first, whether to spill, when to wait | O(size) to order the objects, at most `maxAttempts` calls |
 | Admission and connection | Each pool object | Exactly how much work it runs and queues | Run, queue or refuse; when to close the connection | O(lanes) |
 | Coordination | The coordinator | Every active object's load and lease | Permits per object; where the pool lives | None: about one heartbeat per object per second, beside the queries |
 

@@ -40,7 +40,6 @@ limit) and by the call's deadline.
 |---|---|---|---|
 | Fill, ramp, weighted round robin, rotation | Which object a call tries first (see above). | O(N) | O(N) per isolate |
 | Peer load adoption | Loads relayed from the coordinator replace this isolate's own view of an object only when they are newer. They steer the ramp and the round robin weights, but never set a busy hint: a relayed load is up to a few seconds old, and the object may have drained since. Only an object's own reply marks it busy. | O(P), P peers | O(N) |
-| Shared busy hints | Busy hints are written to and read from the Cache API (per location), at most every 0.5 s and 1 s, in the background. The later expiry wins. | O(N) | O(N) |
 | Placement by measurement | With `location: 'auto'`, one isolate wins a claim in the coordinator, probes the 9 location hints in parallel (connect time, best of 3 pings), stores the fastest; every other isolate waits for that answer. | O(regions) once per deployment | O(regions) |
 | Soft-state busy hints with a TTL | Skip an object for `POOL_BUSY_HINT_MS` after it reports load ≥ `busyRatio` or a queue delay above target. No shared state. | O(1) per reply | O(N) |
 | Proactive warm-up | At 60% load, wake the next object in the background (`waitUntil`) so overflow lands on an open connection. Once per 10 s per object. | O(1) | O(N) |

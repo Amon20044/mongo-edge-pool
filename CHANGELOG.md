@@ -52,7 +52,7 @@ All notable changes to this project are listed here. The format follows
 - `location: 'auto'` (and `POOL_LOCATION=auto`): measures the 9 location hints once per deployment
   and keeps the lowest round trip.
 - `bsonBinaryCodec(BSON)`: BSON bytes on the wire instead of Extended JSON.
-- Busy hints shared between isolates through the Cache API; `keepWarm(n)` for cron triggers;
+- `keepWarm(n)` for cron triggers;
   `analytics` for Workers Analytics Engine; more counters in `stats()`.
 - `LeaseClient` fails open: keeps its lease or falls back to `failOpen.permits`, backs off, renews
   in the background, and exposes `degraded`.

@@ -68,7 +68,7 @@ function namespace({ env: envIn = {}, objectOptions = {}, coordinator = {} } = {
     },
   };
 }
-const client = (pool, extra = {}) => mongoEdge({ pool, uri, bson: BSON, hedge: false, shareHints: false, ...extra });
+const client = (pool, extra = {}) => mongoEdge({ pool, uri, bson: BSON, hedge: false, ...extra });
 
 test('cursor chain: sort, skip, limit, project, map, next', async () => {
   const db = client(namespace()).db('it_cursor');
@@ -224,7 +224,12 @@ test('pool board: one row per object, updated in place, and replies carry the ot
   }
   assert.ok(reply.load.peers?.some(([slot, ratio, age]) => slot === 1 && ratio >= 0 && age >= 0 && age < 5000), 'pool-0 reports pool-1');
   assert.ok(!reply.load.peers.some(([slot]) => slot === 0), 'never itself');
-  const ttl = (await direct.db(db).collection('mep_pool').indexes()).find((i) => i.expireAfterSeconds);
+  // The TTL index is created in the background (never on a request's path): wait for it.
+  let ttl;
+  for (let i = 0; i < 100 && !ttl; i += 1) {
+    ttl = (await direct.db(db).collection('mep_pool').indexes()).find((x) => x.expireAfterSeconds);
+    if (!ttl) await sleep(20);
+  }
   assert.ok(ttl, 'rows of objects gone for an hour are removed by a TTL index');
 });
 

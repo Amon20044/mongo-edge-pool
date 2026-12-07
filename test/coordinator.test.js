@@ -131,7 +131,7 @@ test('end to end: Worker client → pool objects → coordinator, peers steer th
       return new Proxy({}, { get: (_, m) => (m === 'then' ? undefined : async (...a) => structuredClone(await o[m](...structuredClone(a)))) });
     },
   };
-  const edge = mongoEdge({ pool, uri: 'mongodb://x', size: 3, hedge: false, shareHints: false });
+  const edge = mongoEdge({ pool, uri: 'mongodb://x', size: 3, hedge: false });
   const c = edge.db('d').collection('c');
   const results = await Promise.allSettled(Array.from({ length: 200 }, () => c.countDocuments({})));
   assert.equal(results.filter((r) => r.status === 'rejected').length, 0, 'all served (waiting when full)');
