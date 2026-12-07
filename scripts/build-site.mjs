@@ -70,7 +70,7 @@ const sprite = readdirSync(join(root, 'site/icons'))
 const icon = (name) => `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
 // The mark: a pool of three objects, the first one awake.
-const MARK = `<svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="mep-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#26292d"/><stop offset="1" stop-color="#0c0d0e"/></linearGradient><linearGradient id="mep-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffc07a"/><stop offset="1" stop-color="#f6821f"/></linearGradient></defs><rect width="32" height="32" rx="8.5" fill="url(#mep-bg)"/><rect x=".5" y=".5" width="31" height="31" rx="8" fill="none" stroke="#fff" stroke-opacity=".08"/><path d="M7 21.3L16 25.55L16 28.15L7 23.9Z" fill="#24282c"/><path d="M16 25.55L25 21.3L25 23.9L16 28.15Z" fill="#1c1f22"/><path d="M16 17.05L25 21.3L16 25.55L7 21.3Z" fill="#3a3f45"/><path d="M7 14.7L16 18.95L16 21.55L7 17.3Z" fill="#4d5359"/><path d="M16 18.95L25 14.7L25 17.3L16 21.55Z" fill="#3c4146"/><path d="M16 10.45L25 14.7L16 18.95L7 14.7Z" fill="#7d858d"/><path d="M7 14.7L16 10.45L25 14.7" fill="none" stroke="#a9b1b8" stroke-width=".55" stroke-linejoin="round"/><path d="M7 8.1L16 12.35L16 14.95L7 10.7Z" fill="#d9660b"/><path d="M16 12.35L25 8.1L25 10.7L16 14.95Z" fill="#b45309"/><path d="M16 3.85L25 8.1L16 12.35L7 8.1Z" fill="url(#mep-g)"/><path d="M7 8.1L16 3.85L25 8.1" fill="none" stroke="#ffe0bd" stroke-width=".55" stroke-linejoin="round"/></svg>`;
+const MARK = `<svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="mep-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2927"/><stop offset="1" stop-color="#121110"/></linearGradient><linearGradient id="mep-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff9a6b"/><stop offset="1" stop-color="#ff5e1f"/></linearGradient></defs><rect width="32" height="32" rx="8.5" fill="url(#mep-bg)"/><rect x=".5" y=".5" width="31" height="31" rx="8" fill="none" stroke="#f0e3de" stroke-opacity=".1"/><path d="M7 21.3L16 25.55L16 28.15L7 23.9Z" fill="#272422"/><path d="M16 25.55L25 21.3L25 23.9L16 28.15Z" fill="#1e1c1a"/><path d="M16 17.05L25 21.3L16 25.55L7 21.3Z" fill="#3d3936"/><path d="M7 14.7L16 18.95L16 21.55L7 17.3Z" fill="#55504c"/><path d="M16 18.95L25 14.7L25 17.3L16 21.55Z" fill="#433f3c"/><path d="M16 10.45L25 14.7L16 18.95L7 14.7Z" fill="#86807c"/><path d="M7 14.7L16 10.45L25 14.7" fill="none" stroke="#b3aca7" stroke-width=".55" stroke-linejoin="round"/><path d="M7 8.1L16 12.35L16 14.95L7 10.7Z" fill="#d9480f"/><path d="M16 12.35L25 8.1L25 10.7L16 14.95Z" fill="#b23a0b"/><path d="M16 3.85L25 8.1L16 12.35L7 8.1Z" fill="url(#mep-g)"/><path d="M7 8.1L16 3.85L25 8.1" fill="none" stroke="#ffd2bd" stroke-width=".55" stroke-linejoin="round"/></svg>`;
 
 // ── markdown ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -220,7 +220,7 @@ function header(base, current) {
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
   <div class="wrap">
-    <a class="brand" href="${base}" aria-label="${FULL_NAME}, home">${MARK}<span>MEP</span><small class="hide-sm">Mongo Edge Pool</small></a>
+    <a class="brand" href="${base}" aria-label="${FULL_NAME}, home">${MARK}<span>MEP</span></a>
     <nav class="nav" id="site-nav" aria-label="Site">
       ${link(`${base}docs/get-started/`, 'Get started', 'start')}
       ${link(`${base}docs/`, 'Docs', 'docs')}
@@ -243,7 +243,7 @@ function footer(base) {
   return `<footer class="site-footer">
   <div class="wrap cols">
     <div class="about">
-      <a class="brand" href="${base}">${MARK}<span>MEP</span><small>Mongo Edge Pool</small></a>
+      <a class="brand" href="${base}">${MARK}<span>MEP</span></a>
       <p>Warm MongoDB connections for Cloudflare Workers, pooled in Durable Objects. Free and open source under the MIT license.</p>
     </div>
     <div><h4>Product</h4><ul>
@@ -287,7 +287,7 @@ function footer(base) {
 
 const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700&family=Geist+Mono:wght@400;500;600&display=swap">`;
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap">`;
 
 const THEME_INIT = `<script>try{var t=localStorage.getItem('mep-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>`;
 
