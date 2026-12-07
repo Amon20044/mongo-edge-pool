@@ -723,7 +723,7 @@ code, kbd, .cmd, pre { font-family: var(--mono); }
 
 /* hero: plain page, Cloudflare's dotted decor fading out */
 .hero { padding-block: 96px 56px; position: relative; isolation: isolate; }
-.hero::before { content: ""; position: absolute; inset: 0 -40px; z-index: -1; background: radial-gradient(circle at 1px 1px, var(--dots) 1px, transparent 1.4px) 0 0 / 18px 18px; -webkit-mask-image: radial-gradient(70% 80% at 50% 30%, #000 30%, transparent 75%); mask-image: radial-gradient(70% 80% at 50% 30%, #000 30%, transparent 75%); }
+.hero::before { content: ""; position: absolute; inset: 0; z-index: -1; background: radial-gradient(circle at 1px 1px, var(--dots) 1px, transparent 1.4px) 0 0 / 18px 18px; -webkit-mask-image: radial-gradient(70% 80% at 50% 30%, #000 30%, transparent 75%); mask-image: radial-gradient(70% 80% at 50% 30%, #000 30%, transparent 75%); }
 .hero .sub a { color: var(--fg); text-decoration-color: color-mix(in srgb, var(--accent) 60%, transparent); text-decoration-thickness: 1.5px; }
 .cta { position: relative; overflow: hidden; isolation: isolate; }
 .cta::before { content: ""; position: absolute; inset: 0; z-index: -1; background: radial-gradient(circle at 1px 1px, var(--dots) 1px, transparent 1.4px) 0 0 / 18px 18px; -webkit-mask-image: radial-gradient(60% 90% at 50% 50%, #000 20%, transparent 80%); mask-image: radial-gradient(60% 90% at 50% 50%, #000 20%, transparent 80%); }
@@ -756,3 +756,14 @@ main > .section#problem { border-top: 0; margin-top: 0; padding-top: 48px; }
 .tip-pop { box-shadow: var(--shadow-float); border-radius: 10px; }
 .dg-node.k-orange { fill: var(--node-bg); stroke: var(--accent-2); }
 @media (max-width: 720px) { .cmp { background: transparent; gap: 10px; } .cmp-row { gap: 1px; background: var(--border); box-shadow: 0 0 0 1px var(--border); } }
+
+/* phones: setup code fits its content; the AI row stacks */
+@media (max-width: 900px) {
+  .codebox pre { min-height: 0; }
+  .ai-row { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 12px 14px; align-items: start; padding: 18px; }
+  .ai-row > div { min-width: 0; }
+  .ai-row > .btn { grid-column: 1 / -1; width: 100%; }
+}
+
+/* never scroll sideways */
+html, body { overflow-x: clip; }
