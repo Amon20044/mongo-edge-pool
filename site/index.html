@@ -48,10 +48,10 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
             <button type="button" data-rate="560">{{ICON:flame}}Peak</button>
           </div>
           <div class="presets modes" role="group" aria-label="Setup">
-            <button type="button" data-mode="client" aria-pressed="true">{{ICON:code}}Worker client</button>
-            <button type="button" data-mode="app">{{ICON:boxes}}Existing app</button>
+            <button type="button" data-mode="app" aria-pressed="true">{{ICON:boxes}}Existing app</button>
+            <button type="button" data-mode="client">{{ICON:code}}Worker client</button>
           </div>
-          <p class="mode-note" id="mode-note">Your Worker calls <code>mongoEdge(…).db()</code>; pool objects run the queries and report their load to a coordinator that sleeps with the pool. <a href="{{BASE}}docs/database-client/">Database client</a></p>
+          <p class="mode-note" id="mode-note">Your whole app (Mongoose, Express, Hono) runs in the pool; no query changes. Admin requests get their own object, served even when the pool is full. <a href="{{BASE}}docs/existing-app/">Move an existing app</a></p>
         </div>
         <div class="panel readout">
           <div class="meters">

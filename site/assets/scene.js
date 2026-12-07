@@ -179,7 +179,7 @@
 
   // ── model ──
   let rate = 60;
-  let mode = 'client'; // 'client': mongoEdge + coordinator · 'app': the app in the pool + admin object
+  let mode = 'app'; // 'app' (default): the app in the pool + admin object · 'client': mongoEdge + coordinator
   const ADMIN_RATE = 6; // admin requests a second while anyone uses the API
   const KIND = { asleep: 'sleep', connecting: 'cyan', idle: 'sleep' };
   function advance(o, hasWork, dt) {
@@ -428,7 +428,7 @@
 
   // Links can open a view: ?setup=app&rate=560
   const params = new URLSearchParams(location.search);
-  if (params.get('setup') === 'app') setMode('app');
+  setMode(params.get('setup') === 'client' ? 'client' : 'app');
   const linkedRate = Number(params.get('rate'));
   if (Number.isFinite(linkedRate) && linkedRate >= 0 && linkedRate <= 600 && params.has('rate')) setRate(Math.round(linkedRate / 5) * 5);
 
