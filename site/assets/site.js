@@ -51,7 +51,7 @@
   // ── setup steps ──
   const steps = $('[data-steps]');
   if (steps) {
-    const files = ['terminal', 'src/pool-object.js', 'src/index.js', 'wrangler.jsonc'];
+    const files = ['terminal', 'src/index.ts · the pool object', 'src/index.ts · the Worker', 'wrangler.jsonc'];
     let current = 0;
     const show = (i) => {
       current = i;

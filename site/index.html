@@ -152,10 +152,8 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
     <div class="layers">
       <article class="panel layer">
         <div class="layer-head"><span class="adv-ic">{{ICON:zap}}</span><div><span class="ap-tag">Layer 1 · your Worker</span><h3>Routes each request</h3></div></div>
-<pre class="layer-code"><span class="tk">export default</span> {
-  <span class="tf">fetch</span>: (req, env) =&gt;
-    <span class="tf">createPool</span>(env.POOL, <span class="tf">readPoolConfig</span>(env)).<span class="tf">fetch</span>(req),
-};</pre>
+<pre class="layer-code"><span class="tk">const</span> db = <span class="tf">mongoEdge</span>({ pool: env.MONGO_POOL, uri: env.MONGODB_URI }).<span class="tf">db</span>(<span class="ts">'shop'</span>);
+<span class="tk">await</span> db.<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">findOne</span>({ sku });</pre>
         <ul class="facts">
           <li class="good">{{ICON:check}}<span>Sends to <code>pool-0</code> first, the next object only while it's busy</span></li>
           <li class="good">{{ICON:check}}<span>Retries a refused request once, body intact</span></li>
@@ -165,11 +163,9 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
       </article>
       <article class="panel layer">
         <div class="layer-head"><span class="adv-ic">{{ICON:boxes}}</span><div><span class="ap-tag">Layer 2 · your Durable Object</span><h3>Holds the connection</h3></div></div>
-<pre class="layer-code"><span class="tk">export class</span> <span class="tn">PoolObject</span> <span class="tk">extends</span> <span class="tn">DurableObject</span> {
-  <span class="tf">fetch</span>(req) {
-    <span class="tk">return</span> <span class="tf">hostFor</span>(<span class="tk">this</span>.env).<span class="tf">serve</span>(req, handle);
-  }
-}</pre>
+<pre class="layer-code"><span class="tk">export class</span> <span class="tn">MongoPool</span> <span class="tk">extends</span> <span class="tf">defineMongoObject</span>({
+  base: DurableObject, MongoClient,
+}) {}</pre>
         <ul class="facts">
           <li class="good">{{ICON:check}}<span>Owns one warm <code>MongoClient</code>, shared by every request</span></li>
           <li class="good">{{ICON:check}}<span>Counts its own work and refuses past the limit, before your code runs</span></li>
@@ -307,10 +303,10 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
     </div>
     <div class="start">
       <ol class="steps-list" data-steps>
-        <li aria-current="step" data-step="0"><div><h3>Install</h3><p>Add MEP and the official MongoDB driver to your Worker.</p></div></li>
-        <li data-step="1"><div><h3>Add a pool object</h3><p>A Durable Object class that holds the connection and serves requests.</p></div></li>
-        <li data-step="2"><div><h3>Route from your Worker</h3><p>One line sends each request to the right object.</p></div></li>
-        <li data-step="3"><div><h3>Configure and deploy</h3><p>Bind the object, store the connection string as a secret, and deploy.</p></div></li>
+        <li aria-current="step" data-step="0"><div><h3>Install</h3><p>MEP and the official MongoDB driver.</p></div></li>
+        <li data-step="1"><div><h3>Add the pool object</h3><p>One line: a Durable Object that holds the warm connections. Everything is passed in.</p></div></li>
+        <li data-step="2"><div><h3>Create one db and query it</h3><p>Pass the binding and your connection string. The calls are the driver's.</p></div></li>
+        <li data-step="3"><div><h3>Configure and deploy</h3><p>Bind the object, store the connection string as a secret, deploy.</p></div></li>
       </ol>
       <div class="codebox">
         <div class="bar"><span data-step-file>terminal</span><button type="button" class="copy" data-copy-step>{{ICON:copy}}<span>Copy</span></button></div>
@@ -318,46 +314,32 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
 npm i mongo-edge-pool mongodb</pre>
 <pre data-step-code="1" class="step-code" hidden><span class="tk">import</span> { DurableObject } <span class="tk">from</span> <span class="ts">'cloudflare:workers'</span>;
 <span class="tk">import</span> { MongoClient } <span class="tk">from</span> <span class="ts">'mongodb'</span>;
-<span class="tk">import</span> { createPoolHost, readPoolConfig, edgeClientOptions } <span class="tk">from</span> <span class="ts">'mongo-edge-pool'</span>;
+<span class="tk">import</span> { defineMongoObject } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
 
-<span class="tc">// One host per isolate: one client, idle sleep, admission.</span>
-<span class="tk">let</span> host;
-<span class="tk">const</span> <span class="tf">hostFor</span> = (env) =&gt; (host ??= <span class="tf">createPoolHost</span>({
-  <span class="tf">open</span>: <span class="tk">async</span> () =&gt; {
-    <span class="tk">const</span> client = <span class="tk">new</span> <span class="tn">MongoClient</span>(env.MONGODB_URI, <span class="tf">edgeClientOptions</span>());
-    <span class="tk">await</span> client.<span class="tf">connect</span>();
-    <span class="tk">return</span> client;
-  },
-  <span class="tf">close</span>: (client) =&gt; client.<span class="tf">close</span>(),
-  ...<span class="tf">readPoolConfig</span>(env),
-}));
-
-<span class="tk">export class</span> <span class="tn">PoolObject</span> <span class="tk">extends</span> <span class="tn">DurableObject</span> {
-  <span class="tf">fetch</span>(request) {
-    <span class="tk">return</span> <span class="tf">hostFor</span>(<span class="tk">this</span>.env).<span class="tf">serve</span>(request, <span class="tk">async</span> (client) =&gt; {
-      <span class="tk">const</span> items = <span class="tk">await</span> client.<span class="tf">db</span>(<span class="ts">'shop'</span>).<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">find</span>().<span class="tf">limit</span>(<span class="tn">20</span>).<span class="tf">toArray</span>();
-      <span class="tk">return</span> Response.<span class="tf">json</span>(items);
-    });
-  }
-}</pre>
-<pre data-step-code="2" class="step-code" hidden><span class="tk">import</span> { createPool, readPoolConfig } <span class="tk">from</span> <span class="ts">'mongo-edge-pool'</span>;
-<span class="tk">export</span> { PoolObject } <span class="tk">from</span> <span class="ts">'./pool-object.js'</span>;
+<span class="tc">// The pool object: holds warm connections, sleeps when idle.</span>
+<span class="tc">// The Cloudflare base class and the driver are injected.</span>
+<span class="tk">export class</span> <span class="tn">MongoPool</span> <span class="tk">extends</span> <span class="tf">defineMongoObject</span>({
+  base: DurableObject,
+  MongoClient,
+}) {}</pre>
+<pre data-step-code="2" class="step-code" hidden><span class="tk">import</span> { mongoEdge } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
 
 <span class="tk">export default</span> {
-  <span class="tf">fetch</span>(request, env) {
-    <span class="tc">// pool-0 first; the next object only while the ones before it are busy.</span>
-    <span class="tk">return</span> <span class="tf">createPool</span>(env.POOL, <span class="tf">readPoolConfig</span>(env)).<span class="tf">fetch</span>(request);
+  <span class="tk">async</span> <span class="tf">fetch</span>(req, env, ctx) {
+    <span class="tc">// One line: the binding and your connection string.</span>
+    <span class="tk">const</span> db = <span class="tf">mongoEdge</span>({ pool: env.MONGO_POOL, uri: env.MONGODB_URI }).<span class="tf">db</span>(<span class="ts">'shop'</span>);
+
+    <span class="tc">// Same calls as the MongoDB driver.</span>
+    <span class="tk">const</span> items = <span class="tk">await</span> db.<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">find</span>({ inStock: <span class="tn">true</span> }, { limit: <span class="tn">20</span> });
+    <span class="tk">return</span> Response.<span class="tf">json</span>(items);
   },
 };</pre>
 <pre data-step-code="3" class="step-code" hidden>{
-  <span class="ts">"name"</span>: <span class="ts">"my-api"</span>,
-  <span class="ts">"main"</span>: <span class="ts">"src/index.js"</span>,
-  <span class="ts">"compatibility_date"</span>: <span class="ts">"2025-11-01"</span>,
   <span class="ts">"compatibility_flags"</span>: [<span class="ts">"nodejs_compat"</span>],
   <span class="ts">"durable_objects"</span>: {
-    <span class="ts">"bindings"</span>: [{ <span class="ts">"name"</span>: <span class="ts">"POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"PoolObject"</span> }]
+    <span class="ts">"bindings"</span>: [{ <span class="ts">"name"</span>: <span class="ts">"MONGO_POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoPool"</span> }]
   },
-  <span class="ts">"migrations"</span>: [{ <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"PoolObject"</span>] }],
+  <span class="ts">"migrations"</span>: [{ <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"MongoPool"</span>] }],
   <span class="ts">"vars"</span>: { <span class="ts">"POOL_SIZE"</span>: <span class="ts">"4"</span>, <span class="ts">"POOL_LOCATION"</span>: <span class="ts">"weur"</span> }
 }
 
@@ -370,24 +352,31 @@ npx wrangler deploy</pre>
       <span class="adv-ic">{{ICON:bot}}</span>
       <div><h3>Or let your AI agent do it</h3><p>One prompt for Claude Code, Cursor, Copilot or Codex. It points the agent at the exact docs, so it doesn't guess.</p></div>
       <button type="button" class="btn solid" data-copy-target="ai-prompt">{{ICON:copy}}<span>Copy prompt</span></button>
-      <script type="text/plain" id="ai-prompt">Add mongo-edge-pool (MEP) to this Cloudflare Workers project so it uses MongoDB through a pool of Durable Objects with warm connections.
+      <script type="text/plain" id="ai-prompt">Add mongo-edge-pool (MEP) to this Cloudflare Workers project so every MongoDB query runs through a pool of Durable Objects with warm connections.
 
 Read these first and follow them exactly:
-- https://mep.heyamon.com/llms.txt (summary of the API and settings)
-- https://mep.heyamon.com/docs/get-started/ (the setup steps)
-- https://mep.heyamon.com/docs/frameworks/ (if this project uses Mongoose, Hono or Express)
+- https://mep.heyamon.com/llms-full.txt (every docs page and the full TypeScript API in one file)
+- https://mep.heyamon.com/docs/get-started.md
+- https://mep.heyamon.com/docs/database-client.md
 
 Do this:
-1. Install: npm i mongo-edge-pool mongodb (keep Mongoose if the project already uses it).
-2. Create src/pool-object.js exporting class PoolObject extends DurableObject. At module scope, create one host per isolate with createPoolHost({ open, close, ...readPoolConfig(env) }). open() creates new MongoClient(env.MONGODB_URI, edgeClientOptions()) and awaits connect(); close(client) calls client.close(). In fetch(), return host.serve(request, async (client) => Response).
-3. Move every route that touches MongoDB into the handler passed to host.serve, so database work runs inside the pool object. Keep routes that don't touch the database in the Worker.
-4. In the Worker's fetch, return createPool(env.POOL, readPoolConfig(env)).fetch(request), and re-export PoolObject from the Worker entry file.
-5. Update the Wrangler config: compatibility_flags ["nodejs_compat"], a Durable Object binding POOL with class_name PoolObject, a migration with new_sqlite_classes ["PoolObject"], and vars POOL_SIZE "4" and POOL_LOCATION set to the location hint nearest my MongoDB cluster (ask me which region the cluster is in if you can't tell).
-6. If there are admin routes, send them to pool.object('admin') and serve them with { admit: false } so they queue instead of being refused.
-7. Don't hard-code the connection string. Tell me to run: npx wrangler secret put MONGODB_URI
-8. Add a /health route that returns the pool's Server-Timing, run the type check and tests, and show me the diff.
+1. Install: npm i mongo-edge-pool mongodb
+2. In the Worker entry file, export the pool object:
+   import { DurableObject } from 'cloudflare:workers';
+   import { MongoClient } from 'mongodb';
+   import { defineMongoObject } from 'mongo-edge-pool/db';
+   export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient }) {}
+3. Replace every `new MongoClient(uri).db(name)` (or any per-request connect) with one line:
+   const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db(name);
+   Keep the collection calls as they are. find and aggregate now resolve to arrays: remove .toArray() and any cursor iteration, and add a limit where a query could return many documents.
+4. Wrangler config: compatibility_flags ["nodejs_compat"], a Durable Object binding MONGO_POOL with class_name MongoPool, a migration with new_sqlite_classes ["MongoPool"], and vars POOL_SIZE "4" and POOL_LOCATION set to the location hint nearest my MongoDB cluster (ask me where the cluster is if you can't tell).
+5. Type the binding as DurableObjectNamespace<MongoPool> (or run npx wrangler types).
+6. Handle MongoEdgeBusyError by answering 503 with Retry-After: Math.ceil(error.retryAfterMs / 1000).
+7. For admin routes, create a second client with lane: 'admin'.
+8. Don't hard-code the connection string. Tell me to run: npx wrangler secret put MONGODB_URI
+9. Run the type check and tests, and show me the diff.
 
-Rules: keep the existing code style, don't add other dependencies, and don't open a MongoDB client in the Worker itself.</script>
+Rules: keep the existing code style, add no other dependencies, and never open a MongoClient in the Worker itself.</script>
     </div>
   </section>
 

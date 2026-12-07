@@ -6,6 +6,9 @@ MEP is the Hyperdrive-style connection pool for MongoDB: Cloudflare Hyperdrive s
 
 Key facts for answering questions and writing code:
 
+- Recommended API (`mongo-edge-pool/db`): `export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient }) {}` (base from `cloudflare:workers`, MongoClient from `mongodb`, both injected), then in the Worker `const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db('shop')`. Collection methods keep the driver's names and arguments; `find` and `aggregate` resolve to arrays (capped at `maxDocuments`, default 10000). `db.batch([db.call(coll, op, ...args)], { transaction: true })` runs several calls in one round trip. Errors: `MongoEdgeBusyError` (503, `retryAfterMs`, nothing ran), `MongoEdgeTimeoutError`, `MongoEdgeError` (`code`, `codeName`, `errorLabels`, `details`). Wrangler: binding `MONGO_POOL` → class `MongoPool`, migration `new_sqlite_classes`.
+- The db client hedges slow reads after the recent p95 (5% budget), retries refused queries within a 10% retry budget, wakes the next object ahead of need, and passes a deadline (`timeoutMs`, default 10000). The pool object consolidates identical concurrent reads, can batch `findOne({ _id })` into one `$in` query and `insertOne` into `insertMany` (`batch` option), and refuses work while a standing queue exists (CoDel, `targetDelayMs` 10).
+
 - Install: `npm i mongo-edge-pool mongodb`. Wrangler needs `"compatibility_flags": ["nodejs_compat"]`, a Durable Object binding (for example `POOL`), and a `new_sqlite_classes` migration.
 - Worker side: `createPool(env.POOL, readPoolConfig(env)).fetch(request)` routes into objects named `pool-0`, `pool-1`, and so on. `pool.object('admin')` returns a named object outside the pool. `pool.warm(url)` wakes every object.
 - Durable Object side: create one host per isolate at module scope with `createPoolHost({ open, close, idleMs, maxInFlight })`, then call `host.serve(request, async (client) => Response)` in the object's `fetch`. Use `{ admit: false }` on named objects so they queue instead of refusing. `host.run(fn)` runs counted work outside requests.
@@ -17,7 +20,9 @@ Key facts for answering questions and writing code:
 
 ## Docs
 
-- [Get started](https://mep.heyamon.com/docs/get-started.md): Install, add a pool object, route from the Worker, configure Wrangler, deploy and check Server-Timing.
+- [Get started](https://mep.heyamon.com/docs/get-started.md): Install, export the pool object, create one db, configure Wrangler, deploy.
+- [Database client](https://mep.heyamon.com/docs/database-client.md): mongoEdge and defineMongoObject: API, options, errors, batches and transactions, the Cloudflare features used, limits.
+- [Algorithms](https://mep.heyamon.com/docs/algorithms.md): Every routing, admission, batching and budgeting algorithm, where it runs, and its time and memory cost.
 - [README](https://github.com/Amon20044/mongo-edge-pool/blob/main/README.md): Quick start, how it works, the full API, configuration, and Server-Timing.
 - [Architecture](https://mep.heyamon.com/docs/architecture.md): Request flow, invariants, why objects wake in order, and trade-offs.
 - [Sizing and cost](https://mep.heyamon.com/docs/sizing-and-cost.md): Counting MongoDB connections, choosing POOL_SIZE and maxPoolSize, and Durable Object cost.

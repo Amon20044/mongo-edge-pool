@@ -6,6 +6,32 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `mongo-edge-pool/db`: a dependency-injected, driver-shaped client. `defineMongoObject({ base:
+  DurableObject, MongoClient })` returns the pool object class; `mongoEdge({ pool, uri }).db(name)`
+  returns collections with the driver's methods. Queries cross Workers RPC as Extended JSON.
+  Batches and transactions with `db.batch()`. Typed and untyped bindings both work, and the class
+  keeps the Durable Object brand.
+- Algorithms on the db path: query consolidation (single flight), micro-batching of `_id` lookups
+  and inserts, CoDel-style refusal while a standing queue exists, hedged reads after the recent p95
+  within a 5% budget, a retry budget for overflow, deadline propagation, and warm-up of the next
+  object ahead of need.
+- Building blocks in `mongo-edge-pool/admission`: `Semaphore` (weighted, FIFO), `SojournMonitor`,
+  `LatencyHistogram`, `SingleFlight`, `Batcher`, `RetryBudget`, `MinHeap`, `selectKth`, `quantile`.
+- `planConnections()` and the `POOL_MAX_CONNECTIONS` and `POOL_REPLICA_MEMBERS` settings: derive
+  `maxPoolSize` from a cluster-wide connection budget, counting deploy overlap.
+- `PoolHost.tryRun()`, `active` and `limit`; `parseLoad`/`formatLoad` with queue delay; router
+  `observeLoad`, warm-ahead and retry budget.
+- Docs: Database client, Algorithms, Configuration.
+
+### Changed
+
+- `AdaptiveLimit` finds its p90 by quickselect: expected O(n) per window instead of O(n log n).
+- `LeaseTable` keeps a running total and a lazy-deletion min-heap of expiries: grant and renew are
+  O(log E) instead of O(E).
+- `ExecutorRouter.pick()` samples healthy executors: expected O(1) instead of O(K).
+
 ### Changed
 
 - The source is now strict TypeScript 7 (`isolatedDeclarations`, `exactOptionalPropertyTypes`,

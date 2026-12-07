@@ -51,52 +51,42 @@ an esports platform, where it carries the backend's MongoDB traffic.
 npm install mongo-edge-pool mongodb
 ```
 
+**`src/index.ts`**: one class for the Durable Object side, one line for the `db`.
+
+```ts
+import { DurableObject } from 'cloudflare:workers';
+import { MongoClient } from 'mongodb';
+import { readPoolConfig } from 'mongo-edge-pool';
+import { defineMongoObject, mongoEdge } from 'mongo-edge-pool/db';
+
+// The pool object: holds warm connections, sleeps when idle. Cloudflare's base class and the driver
+// are injected, so MEP imports neither.
+export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient }) {}
+
+export default {
+  async fetch(request, env, ctx) {
+    // Before: const db = new MongoClient(env.MONGODB_URI).db('shop');   (a new connection per request)
+    const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db('shop');
+
+    // The driver's methods. find and aggregate resolve to arrays.
+    const items = await db.collection('items').find({ inStock: true }, { limit: 20 });
+    return Response.json(items);
+  },
+};
+```
+
 **`wrangler.jsonc`**
 
 ```jsonc
 {
   "name": "my-api",
-  "main": "src/index.js",
+  "main": "src/index.ts",
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],          // the MongoDB driver needs Node.js APIs
-  "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "PoolObject" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
+  "durable_objects": { "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
   "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "weur" } // put objects near your cluster
 }
-```
-
-**`src/index.js`**
-
-```js
-import { DurableObject } from 'cloudflare:workers';
-import { MongoClient } from 'mongodb';
-import { createPool, createPoolHost, readPoolConfig, edgeClientOptions } from 'mongo-edge-pool';
-
-// One host per isolate (module scope): one MongoClient, idle shutdown and admission.
-let host;
-const hostFor = (env) =>
-  (host ??= createPoolHost({
-    open: async () => {
-      const client = new MongoClient(env.MONGODB_URI, edgeClientOptions({ appName: 'my-api' }));
-      await client.connect();
-      return client;
-    },
-    close: (client) => client.close(),
-    ...readPoolConfig(env), // idleMs, maxInFlight from POOL_* vars
-  }));
-
-export class PoolObject extends DurableObject {
-  fetch(request) {
-    return hostFor(this.env).serve(request, async (client) => {
-      const items = await client.db('shop').collection('items').find().limit(20).toArray();
-      return Response.json(items);
-    });
-  }
-}
-
-export default {
-  fetch: (request, env) => createPool(env.POOL, readPoolConfig(env)).fetch(request),
-};
 ```
 
 ```sh
@@ -104,7 +94,13 @@ npx wrangler secret put MONGODB_URI
 npx wrangler deploy
 ```
 
-A complete example with writes, an admin lane and a health check is in
+Behind that one line, the client routes each query to `pool-0` first and overflows only when it is
+busy, retries within a budget, hedges slow reads, wakes the next object ahead of need, and passes a
+deadline; the object shares identical reads, batches `_id` lookups, and refuses work before it runs
+when a queue forms. See [Database client](docs/database-client.md) and [Algorithms](docs/algorithms.md).
+
+Prefer to write the Durable Object yourself? The lower-level `createPool` and `createPoolHost` API
+below gives you the same pool around your own handler. A complete example is in
 [`examples/worker-mongodb`](examples/worker-mongodb).
 
 ## How it works
@@ -237,7 +233,13 @@ request ever runs on a connection that is being torn down.
 
 ## API
 
-Everything is exported from `mongo-edge-pool`. Types are included.
+- `mongo-edge-pool/db`: the dependency-injected client (`mongoEdge`, `defineMongoObject`). See
+  [Database client](docs/database-client.md).
+- `mongo-edge-pool`: the pool itself, for your own Durable Object. Documented below.
+- `mongo-edge-pool/admission`: admission control and the algorithm building blocks. See
+  [Admission control](docs/admission.md) and [Algorithms](docs/algorithms.md).
+
+Written in strict TypeScript; types are included.
 
 ### `createPool(namespace, options?)`: Worker side
 
@@ -380,7 +382,12 @@ troubleshooting.
 | | |
 |---|---|
 | [Website](https://mep.heyamon.com/) | An overview with a live model of the pool. |
-| [Architecture](docs/architecture.md) | Design decisions, invariants and trade-offs. |
+| [Get started](docs/get-started.md) | Four steps from install to deploy. |
+| [Database client](docs/database-client.md) | `mongoEdge` and `defineMongoObject`: API, options, errors, batches, the Cloudflare features used. |
+| [Architecture](docs/architecture.md) | Coordination layers, design decisions, invariants and trade-offs. |
+| [Algorithms](docs/algorithms.md) | Every algorithm, where it runs, and its time and memory cost. |
+| [Configuration](docs/configuration.md) | Every setting and its battle-tested default. |
+| [Benchmarks](docs/benchmarks.md) | Measured results, their limits, and how to benchmark your own Worker. |
 | [Sizing and cost](docs/sizing-and-cost.md) | Connections, objects, the Atlas tier, and what scale to zero saves. |
 | [Frameworks](docs/frameworks.md) | Mongoose, Hono, Express, an existing app. |
 | [Operations](docs/operations.md) | Deploys, warm-up, monitoring, troubleshooting. |
