@@ -31,6 +31,12 @@ export interface CreatePoolOptions {
   location?: string | undefined;
   /** Object names are `${prefix}-0`, `${prefix}-1`, … Default 'pool'. */
   prefix?: string | undefined;
+  /** When every object tried is full, wait in one object's queue instead of answering 503. Default true. */
+  waitWhenFull?: boolean | undefined;
+  /** How long a request may wait for a slot, in ms. Default 10000. */
+  waitMs?: number | undefined;
+  /** Bodies up to this size are buffered for a retry; larger ones stream to one object. Default 1 MiB. */
+  maxBufferBytes?: number | undefined;
 }
 
 export interface WarmResult {
@@ -71,7 +77,7 @@ const routers = new WeakMap<object, OverflowRouter>(); // namespace binding → 
  * };
  * ```
  */
-export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, { size = 4, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool' }: CreatePoolOptions = {}): Pool<StubOf<N> & FetchTarget> {
+export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, { size = 4, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool', waitWhenFull = true, waitMs = 10_000, maxBufferBytes = 1024 * 1024 }: CreatePoolOptions = {}): Pool<StubOf<N> & FetchTarget> {
   if (!namespace || typeof namespace.idFromName !== 'function') throw new TypeError('createPool needs a Durable Object namespace binding');
   let router = routers.get(namespace);
   if (!router || router.size !== size) {
@@ -86,7 +92,7 @@ export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, {
 
   return {
     size,
-    fetch: (request) => routeWithOverflow(request, { router: routing, stub, maxAttempts: Math.min(maxAttempts, size) }),
+    fetch: (request) => routeWithOverflow(request, { router: routing, stub, maxAttempts: Math.min(maxAttempts, size), waitWhenFull, waitMs, maxBufferBytes, label: (i) => `${prefix}-${i}` }),
     object: byName,
     stub,
     strip: stripPoolHeaders,

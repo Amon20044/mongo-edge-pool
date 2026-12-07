@@ -17,6 +17,11 @@ import { RetryBudget, type RetryBudgetOptions } from '../core/retry-budget.js';
 export const LOAD_HEADER = 'x-edge-pool-load';
 /** Response header set to `1` when an object refused a request before running it. Internal. */
 export const BUSY_HEADER = 'x-edge-pool-busy';
+/**
+ * Request header: the Worker found every object full, so the object should queue this request for
+ * up to this many ms instead of refusing it. Internal.
+ */
+export const WAIT_HEADER = 'x-edge-pool-wait';
 
 /** An object's load as reported in {@link LOAD_HEADER}. */
 export interface Load {
@@ -296,6 +301,17 @@ export interface RouteOptions {
   maxAttempts?: number | undefined;
   /** Called with an object index worth waking ahead of need (see `warmRatio`). */
   onWarm?: ((index: number) => void) | undefined;
+  /** When every object tried refused, send once more, marked to wait in that object's queue. Default true. */
+  waitWhenFull?: boolean | undefined;
+  /** How long that request may wait in the object's queue, in ms. Default 10000. */
+  waitMs?: number | undefined;
+  /**
+   * Bodies up to this size are buffered so a refused request can be sent again. A larger (or
+   * unknown-length) body is streamed to one object, marked to wait, never buffered. Default 1 MiB.
+   */
+  maxBufferBytes?: number | undefined;
+  /** The name of an object in Server-Timing (`edge;desc=`). Default `pool-<index>`. */
+  label?: ((index: number) => string) | undefined;
 }
 
 /**
@@ -305,29 +321,55 @@ export interface RouteOptions {
  *
  * Time: O(size) to order plus at most `maxAttempts` object calls. Memory: one copy of the body.
  */
-export async function routeWithOverflow(request: Request, { router, stub, maxAttempts = 2, onWarm }: RouteOptions): Promise<Response> {
+export async function routeWithOverflow(request: Request, { router, stub, maxAttempts = 2, onWarm, waitWhenFull = true, waitMs = 10_000, maxBufferBytes = 1024 * 1024, label = (i) => `pool-${i}` }: RouteOptions): Promise<Response> {
   const started = startClock();
   router.onRequest();
-  const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+  const hasBody = request.method !== 'GET' && request.method !== 'HEAD' && request.body !== null;
+  const length = Number(request.headers.get('content-length'));
+  const replayable = !hasBody || (Number.isFinite(length) && length >= 0 && length <= maxBufferBytes);
   const order = router.order().slice(0, Math.max(1, maxAttempts));
-  // A body is buffered only when a retry is possible; a single attempt streams it through.
-  const body = hasBody && order.length > 1 ? await request.arrayBuffer() : null;
+  const make = (body: ArrayBuffer | null, wait: boolean): Request => {
+    if (!wait && !body) return request;
+    const headers = new Headers(request.headers);
+    if (wait) headers.set(WAIT_HEADER, String(waitMs));
+    return body ? new Request(request, { headers, body }) : new Request(request, { headers });
+  };
+  const send = async (index: number, attempt: Request): Promise<{ response: Response; refused: boolean }> => {
+    const response = await stub(index).fetch(attempt);
+    const seen = router.observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), response.headers.get(BUSY_HEADER) === '1');
+    if (seen.warm !== null) onWarm?.(seen.warm);
+    return { response, refused: seen.refused };
+  };
+  const done = (response: Response, index: number, attempts: number, waited: boolean): Response =>
+    withServerTiming(stripPoolHeaders(response), [`edge;dur=${elapsed(started)};desc="${label(index)}"`, attempts > 1 ? `overflow;desc="${attempts}"` : null, waited ? 'wait' : null]);
+
+  // A large or streamed body cannot be sent twice: one object, allowed to wait for a slot.
+  if (!replayable) {
+    const index = order[0] ?? 0;
+    const { response } = await send(index, make(null, waitWhenFull));
+    return done(response, index, 1, waitWhenFull);
+  }
+  const body = hasBody && (order.length > 1 || waitWhenFull) ? await request.arrayBuffer() : null;
   let last: Response | null = null;
   let lastIndex = order[0] ?? 0;
   let attempts = 0;
   for (const index of order) {
     attempts += 1;
-    const attempt = body ? new Request(request, { body }) : request;
-    const response = await stub(index).fetch(attempt);
+    const { response, refused } = await send(index, make(body, false));
     lastIndex = index;
     last = response;
-    const seen = router.observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), response.headers.get(BUSY_HEADER) === '1');
-    if (seen.warm !== null) onWarm?.(seen.warm);
-    if (!seen.refused) break;
+    if (!refused) return done(response, index, attempts, false);
     // A retry is safe (nothing ran) but not free: when every object is full, the budget stops
     // retries from multiplying the load.
     if (attempts >= order.length || !router.allowRetry()) break;
     await response.body?.cancel();
   }
-  return withServerTiming(stripPoolHeaders(last as Response), [`edge;dur=${elapsed(started)};desc="pool-${lastIndex}"`, attempts > 1 ? `overflow;desc="${attempts}"` : null]);
+  if (waitWhenFull) {
+    // Every object tried was full: queue on the next object in rotation instead of failing.
+    await last?.body?.cancel();
+    const index = router.order()[0] ?? lastIndex;
+    const { response } = await send(index, make(body, true));
+    return done(response, index, attempts + 1, true);
+  }
+  return done(last as Response, lastIndex, attempts, false);
 }

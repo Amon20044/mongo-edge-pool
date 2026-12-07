@@ -154,3 +154,79 @@ test('tryRun admits exactly maxInFlight of many simultaneous callers, never more
   assert.equal(host.active, 0);
   assert.notEqual(host.tryRun(async () => 'again'), null, 'room again once they finish');
 });
+
+// ── waiting when full (HTTP path) ───────────────────────────────────────────────────────────────
+
+import { routeWithOverflow as route2, createOverflowRouter as router2, WAIT_HEADER as WAIT } from '../dist/index.js';
+
+const gate = () => {
+  let open;
+  const p = new Promise((r) => (open = r));
+  return { p, open };
+};
+
+test('a full host queues a request marked to wait, FIFO, and runs it when a slot frees', async () => {
+  const host = createPoolHost({ open: async () => ({}), close: async () => {}, maxInFlight: 1, timing: false });
+  const g = gate();
+  const order = [];
+  const first = host.serve(new Request('https://x/1'), async () => (await g.p, order.push(1), new Response('1')));
+  await new Promise((r) => setTimeout(r, 5));
+  const refused = await host.serve(new Request('https://x/2'), async () => new Response('2'));
+  assert.equal(refused.status, 503, 'not marked: refused at once');
+  const waitReq = (n) => new Request(`https://x/${n}`, { headers: { [WAIT]: '2000' } });
+  const second = host.serve(waitReq(3), async () => (order.push(3), new Response('3')));
+  const third = host.serve(waitReq(4), async () => (order.push(4), new Response('4')));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(order, [], 'they wait while the slot is taken');
+  g.open();
+  const [a, b, c] = await Promise.all([first, second, third]);
+  assert.deepEqual([a.status, b.status, c.status], [200, 200, 200]);
+  assert.deepEqual(order, [1, 3, 4], 'first in, first out');
+  assert.equal(host.active, 0);
+});
+
+test('the wait queue is bounded and every wait has a deadline', async () => {
+  const host = createPoolHost({ open: async () => ({}), close: async () => {}, maxInFlight: 1, waitQueue: 2, maxWaitMs: 60, timing: false });
+  const g = gate();
+  const busy = host.serve(new Request('https://x/0'), async () => (await g.p, new Response('0')));
+  await new Promise((r) => setTimeout(r, 5));
+  const marked = () => new Request('https://x/w', { headers: { [WAIT]: '10000' } });
+  const waiting = [host.serve(marked(), async () => new Response('a')), host.serve(marked(), async () => new Response('b'))];
+  const overflow = await host.serve(marked(), async () => new Response('c'));
+  assert.equal(overflow.status, 503, 'queue of 2 × 1 full: refused');
+  const timedOut = await Promise.all(waiting);
+  assert.deepEqual(timedOut.map((r) => r.status), [503, 503], 'maxWaitMs (60) caps the 10 s the Worker asked for');
+  g.open();
+  assert.equal((await busy).status, 200);
+});
+
+test('router: every object full → one last attempt marked to wait, which the object queues', async () => {
+  const router = router2({ size: 2 });
+  const seen = [];
+  const stub = (i) => ({
+    async fetch(req) {
+      seen.push([i, req.headers.get(WAIT)]);
+      return req.headers.get(WAIT) ? new Response('queued then served') : new Response('busy', { status: 503, headers: { 'x-edge-pool-busy': '1', 'x-edge-pool-load': '64/64' } });
+    },
+  });
+  const out = await route2(new Request('https://api.test/x', { method: 'POST', body: '{"a":1}', headers: { 'content-length': '7' } }), { router, stub, maxAttempts: 2 });
+  assert.equal(out.status, 200);
+  assert.equal(await out.text(), 'queued then served');
+  assert.deepEqual(seen.map(([, w]) => w), [null, null, '10000'], 'two refusals, then a waiting attempt');
+  assert.match(out.headers.get('server-timing'), /wait/);
+});
+
+test('router: a large or unknown-length body is streamed once, marked to wait, never buffered', async () => {
+  const router = router2({ size: 3 });
+  const seen = [];
+  const stub = (i) => ({
+    async fetch(req) {
+      seen.push(i);
+      return new Response(`${req.headers.get(WAIT)}:${(await req.text()).length}`);
+    },
+  });
+  const big = 'x'.repeat(2 * 1024 * 1024);
+  const out = await route2(new Request('https://api.test/upload', { method: 'POST', body: big, headers: { 'content-length': String(big.length) } }), { router, stub, maxAttempts: 3 });
+  assert.equal(await out.text(), `10000:${big.length}`);
+  assert.deepEqual(seen, [0], 'one object, one attempt');
+});

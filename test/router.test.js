@@ -66,7 +66,7 @@ test('every object busy: the last refusal (503, Retry-After) reaches the caller,
       return busyResponse({ active: 64, limit: 64 });
     },
   });
-  const out = await routeWithOverflow(new Request('https://api.test/items'), { router, stub, maxAttempts: 2 });
+  const out = await routeWithOverflow(new Request('https://api.test/items'), { router, stub, maxAttempts: 2, waitWhenFull: false });
   assert.equal(calls, 2);
   assert.equal(out.status, 503);
   assert.equal(out.headers.get('retry-after'), '1');

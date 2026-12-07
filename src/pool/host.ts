@@ -1,7 +1,8 @@
 // The Durable Object side: one connection, idle shutdown and admission, per Durable Object instance.
 //
 //   request ─► ready()  (a close in progress finishes first)
-//           ─► admit?   (at maxInFlight: refused with 503 + x-edge-pool-busy before anything runs)
+//           ─► admit?   (at maxInFlight: refused with 503 + x-edge-pool-busy before anything runs,
+//                         or, for a request marked x-edge-pool-wait, queued FIFO until a slot frees)
 //           ─► handler(client)
 //           ─► response + x-edge-pool-load + Server-Timing
 //   no work for idleMs ─► close the connection ─► the object hibernates (not billed)
@@ -11,7 +12,7 @@
 
 import { createConnection, type ConnectionStats } from '../mongo.js';
 import { createIdleShutdown } from './idle.js';
-import { busyResponse, withLoad } from './router.js';
+import { busyResponse, withLoad, WAIT_HEADER } from './router.js';
 import { startClock, elapsed, withServerTiming, objectLocation } from '../timing.js';
 
 /** Events the host reports through `onEvent`, for logs or metrics. */
@@ -26,6 +27,14 @@ export interface CreatePoolHostOptions<T> {
   idleMs?: number | undefined;
   /** Requests run at once before the next one is refused with 503. Default 64. */
   maxInFlight?: number | undefined;
+  /**
+   * A request marked `x-edge-pool-wait` (the Worker found every object full) waits in a FIFO queue
+   * for a slot instead of being refused. At most `waitQueue` × maxInFlight wait; more are refused.
+   * Default 8; 0 refuses every request over the limit.
+   */
+  waitQueue?: number | undefined;
+  /** The longest a request waits for a slot, in ms (and never longer than the Worker asked). Default 10000. */
+  maxWaitMs?: number | undefined;
   /** The JSON body of a refusal, in your API's error format. */
   busyBody?: ((info: { active: number; limit: number; request: Request }) => unknown) | undefined;
   /** Add Server-Timing entries (`object;dur`, `queue;dur`). Default true. */
@@ -112,7 +121,7 @@ export interface PoolHost<T> {
  * }
  * ```
  */
-export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 64, busyBody, timing = true, onEvent = () => {} }: CreatePoolHostOptions<T>): PoolHost<T> {
+export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 64, waitQueue = 8, maxWaitMs = 10_000, busyBody, timing = true, onEvent = () => {} }: CreatePoolHostOptions<T>): PoolHost<T> {
   if (!Number.isInteger(maxInFlight) || maxInFlight < 1) throw new RangeError('maxInFlight must be a positive integer');
   const connection = createConnection({ open, close });
   const idle = createIdleShutdown({
@@ -125,6 +134,33 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
     onError: (error) => onEvent({ type: 'close-failed', error }),
   });
 
+  // Requests waiting for a slot, oldest first. A slot is reserved (begin) before the waiter resumes,
+  // so a request that arrives meanwhile cannot take it.
+  const waiters: Array<{ grant: () => void; timer: ReturnType<typeof setTimeout> | null }> = [];
+  const wake = (): void => {
+    while (waiters.length > 0 && idle.active < maxInFlight) {
+      const w = waiters.shift() as (typeof waiters)[number];
+      if (w.timer) clearTimeout(w.timer);
+      idle.begin();
+      w.grant();
+    }
+  };
+  const end = (): void => {
+    idle.end();
+    wake();
+  };
+  /** Waits for a slot; true once one is reserved, false after `ms`. O(1) amortized. */
+  const waitForSlot = (ms: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      const w = { grant: () => resolve(true), timer: null as ReturnType<typeof setTimeout> | null };
+      w.timer = setTimeout(() => {
+        const at = waiters.indexOf(w);
+        if (at >= 0) waiters.splice(at, 1);
+        resolve(false);
+      }, ms);
+      waiters.push(w);
+    });
+
   return {
     client: () => connection.get(),
 
@@ -132,22 +168,37 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
       const started = startClock();
       await idle.ready();
       const queued = elapsed(started);
+      let reserved = false;
       if (admit && idle.active >= maxInFlight) {
-        const info = { active: idle.active, limit: maxInFlight, request };
-        return busyResponse({ active: info.active, limit: maxInFlight, requestId: request.headers.get('x-request-id'), body: busyBody?.(info) });
+        const asked = Number(request.headers.get(WAIT_HEADER));
+        const room = waitQueue > 0 && waiters.length < maxInFlight * waitQueue;
+        reserved = asked > 0 && room ? await waitForSlot(Math.min(asked, maxWaitMs)) : false;
+        if (!reserved) {
+          const info = { active: idle.active, limit: maxInFlight, request };
+          return busyResponse({ active: info.active, limit: maxInFlight, requestId: request.headers.get('x-request-id'), body: busyBody?.(info) });
+        }
       }
-      idle.begin();
+      if (!reserved) idle.begin();
+      const waited = reserved ? elapsed(started) : queued; // time before the handler started
       try {
         const response = await handler(await connection.get());
         const location = timing ? objectLocation() : null;
-        const timed = timing ? withServerTiming(response, [`object;dur=${elapsed(started)}${location ? `;desc="${location}"` : ''}`, queued > 0 ? `queue;dur=${queued}` : null]) : response;
+        const timed = timing ? withServerTiming(response, [`object;dur=${elapsed(started)}${location ? `;desc="${location}"` : ''}`, waited > 0 ? `queue;dur=${waited}` : null]) : response;
         return admit ? withLoad(timed, idle.active, maxInFlight) : timed;
       } finally {
-        idle.end();
+        end();
       }
     },
 
-    run: (fn) => idle.run(async () => fn(await connection.get())),
+    async run(fn) {
+      await idle.ready();
+      idle.begin();
+      try {
+        return await fn(await connection.get());
+      } finally {
+        end();
+      }
+    },
 
     tryRun<R>(fn: (client: T) => Promise<R>, { extra = 0, cap }: TryRunOptions = {}): Promise<R> | null {
       const ceiling = Math.min(maxInFlight, cap ?? maxInFlight) + Math.max(0, extra);
@@ -158,7 +209,7 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
           await idle.ready();
           return await fn(await connection.get());
         } finally {
-          idle.end();
+          end();
         }
       })();
     },
@@ -176,7 +227,7 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
       return () => {
         if (released) return;
         released = true;
-        idle.end();
+        end();
       };
     },
 
