@@ -1,0 +1,15 @@
+// The MEP website, served as static assets from a Worker on mep.heyamon.com.
+// Build first (npm run site), then: npx wrangler deploy -c site/wrangler.jsonc
+{
+  "name": "mep-site",
+  "compatibility_date": "2025-11-01",
+  "assets": {
+    "directory": "../_site",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [{ "pattern": "mep.heyamon.com", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true }
+}
