@@ -189,6 +189,70 @@ refused the request and the next object ran it. **503 %** is the share where eve
 full. **Open connections** counts every connection from the pool objects to `mongod`, monitoring
 connections included.
 
+## Under load in workerd
+
+These runs use Cloudflare's own runtime: `npm run test:workers` starts the end-to-end app under
+`wrangler dev` 4.171.1 (workerd, real Durable Objects and RPC) against a one-member MongoDB replica
+set from `mongodb-memory-server`, all on the same laptop as above, on December 8, 2026. Each wave
+sends 8 Worker invocations at once, each running 100 calls at once (1 `insertOne` to 3 `find` with a
+`limit`), so 800 calls arrive together at a pool of 3 objects that each run 64 at a time.
+
+> [!CAUTION]
+> The latencies below are queueing on one laptop under a burst of 800 simultaneous calls, with the
+> load generator, workerd and `mongod` sharing its cores. Compare them with each other; do not
+> quote them as Cloudflare or Atlas latencies.
+
+### Waiting when every object is full
+
+| Version | Calls | Served | Refused (`MongoEdgeBusyError`) | Other errors |
+|---|---|---|---|---|
+| Before waiting (refuse when every object tried is full) | 8,000 | 2,173 (27%) | 5,827 | 0 |
+| With waiting (default), 6 runs | 91,200 | 91,200 (100%) | 0 | 0 |
+
+Both versions lost nothing: every refused call had not run, and every acknowledged insert was stored
+exactly once. Before, a burst larger than the pool's in-flight limits was mostly refused; with
+waiting, calls queue in the objects in round robin, each until its deadline, and the burst is
+served. The queue is bounded, so a burst far beyond it is still refused cleanly.
+
+### Coordinator vs MongoDB board
+
+The same load, with the three ways to share the pool table, in classes that differ only in that
+option. Modes were interleaved wave by wave, after one warm-up wave each. Runs 1–4 used the first
+version of the coordinator; runs 5–6 the released one (see below). Each run measured 7 waves
+(5,600 calls per mode), except run 3 (3 waves, 2,400 calls). Every call was served in every run.
+
+| Run | Coordinator p50 / p95 / p99 | MongoDB board p50 / p95 / p99 | None p50 / p95 / p99 |
+|---|---|---|---|
+| 1 (first version) | 165 / 655 / 870 ms | 186 / 655 / 784 ms | 179 / 620 / 737 ms |
+| 2 (first version) | 163 / 628 / 727 ms | 154 / 617 / 711 ms | 162 / 613 / 716 ms |
+| 3 (first version) | 184 / 661 / 777 ms | 141 / 558 / 670 ms | 125 / 537 / 613 ms |
+| 4 (first version) | 163 / 640 / 833 ms | 174 / 612 / 711 ms | 149 / 570 / 668 ms |
+| 5 (released) | 141 / 537 / 631 ms | 150 / 584 / 675 ms | 145 / 574 / 674 ms |
+| 6 (released) | 153 / 583 / 684 ms | 135 / 574 / 664 ms | 138 / 554 / 642 ms |
+
+**What changed between the versions.** In the first version, a load relayed by the coordinator
+could mark another object busy. In all four runs the coordinator mode then had the highest p95 and
+p99, 2% to 27% above no shared table: a relayed load is up to a few seconds old, and calls kept
+away from objects that had already drained. In the released version relayed loads only steer the
+ramp and the round-robin weights, and only an object's own reply marks it busy. In runs 5 and 6 the
+coordinator mode was the fastest at every percentile once and 5% to 13% slower once: within the
+spread between runs of the same mode.
+
+**No consistent effect on a call's median.** p50 moved by up to 43 ms between runs of the same mode,
+more than between modes. That is expected: in every mode the table is updated after a reply is
+built and is never awaited by a call.
+
+**The difference is where the cost lands.** By construction (it is not measured here), the MongoDB
+board sends every active pool object's two commands per second to your cluster, and the
+coordinator sends one Durable Object request per active object per second and nothing to your
+cluster. That is why the coordinator is the default and the board is a mirror for dashboards.
+
+**What these runs do not show.** The pool table matters when isolates differ in what they have
+seen, for example a new isolate that has only talked to `pool-0`. One laptop with 8 invocations
+does not reproduce thousands of isolates across locations, and on Cloudflare the objects run on
+separate machines. The router tests check that behavior exactly instead (see
+[Algorithms](algorithms.md#how-it-is-tested)); measure your own deployment with `bench/remote.mjs`.
+
 ## What the numbers mean
 
 **Connecting per request is expensive even in the best case.** Every request in mode A created two

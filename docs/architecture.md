@@ -5,34 +5,74 @@ makes. Read it before you change the pool, or when you need to reason about its 
 
 ## Coordination layers
 
-MEP coordinates work in two layers, both in your own Cloudflare account. Neither calls a central
-service on the request path.
+MEP coordinates work in three layers, all in your own Cloudflare account. Only the first two are
+on the path of a query; the third is updated beside it.
 
 ```txt
-Your Worker (stateless, many isolates)          Your Durable Objects (one per pool slot)
-──────────────────────────────────────          ───────────────────────────────────────────
-createPool(env.POOL, config).fetch(request)  ─►  createPoolHost({ open, close }).serve(request, handler)
-  · orders the objects: pool-0 first             · owns the MongoClient: the warm connection
-  · skips objects with a fresh busy hint         · counts work, refuses at maxInFlight (503)
-  · retries a refused request once               · runs your handler with the open client
-  · removes MEP's internal headers               · closes the client after idleMs, then sleeps
-                                                         │
-Optional third layer:                                    ▼
-coordinator Durable Object ◄── lease, ~once per TTL ── each pool object ──► MongoDB
-  (a global budget across every object)
+Your Worker (stateless, many isolates)        Pool objects (Durable Objects)          MongoDB
+──────────────────────────────────────        ──────────────────────────────          ───────
+mongoEdge({ pool, uri }).db('shop')     RPC   defineMongoObject({ … })
+  · orders the objects:                 ───►   · one MongoClient per object instance ──► query
+    fill → ramp → weighted round robin          · refuses at its in-flight limit, or
+  · overflows a refusal to the next             queues a call marked "wait" (bounded)
+  · every object full: waits, round robin      · gate: lanes, adaptive limit, CoDel
+  · hedges slow reads (5% budget)        ◄───  · reply + its load + its peers' load
+                                                 │  heartbeat ≤ 1/s, only with traffic
+                                                 ▼  (never on a query's path)
+                                         Coordinator (one Durable Object per pool)
+                                           · the pool table: every object's load
+                                           · leases: a global connection budget
+                                           · placement for location 'auto'
 ```
 
-| Layer | Runs in | Knows | Decides | Cost per request |
+| Layer | Runs in | Knows | Decides | Cost per query |
 |---|---|---|---|---|
-| Routing | Your Worker, one router per isolate | Busy hints it learned from responses, for about 2 seconds | Which object to try first, and whether to retry | O(size) to order the objects, plus at most `maxAttempts` calls |
-| Admission and connection | Your Durable Object, one host per object | Exactly how much work it is running | Whether a request runs or is refused, and when to close the connection | O(1) |
-| Global budget (optional) | A coordinator Durable Object | Every object's lease | How many operations each object may run | None: an object renews its lease about once per TTL |
+| Routing | Your Worker, one router per isolate and binding | Each object's load from replies, its peers' load from the coordinator, busy hints shared through the Cache API | Which object first, whether to spill, when to wait | O(size) to order the objects, at most `maxAttempts` calls |
+| Admission and connection | Each pool object | Exactly how much work it runs and queues | Run, queue or refuse; when to close the connection | O(lanes) |
+| Coordination | The coordinator | Every active object's load and lease | Permits per object; where the pool lives | None: about one heartbeat per object per second, beside the queries |
 
-The Worker layer can be wrong for a moment, because its hints are a few seconds old. The Durable
-Object layer is always right, because it counts its own work. That is why a stale hint costs at most
-one refused attempt, never an overloaded object.
+The Worker layer can be wrong for a moment, because its view is a second or two old. The pool
+object layer is always right, because it counts its own work. That is why a stale view costs at
+most one refused attempt (microseconds, nothing ran), never an overloaded object.
+
+## The coordinator
+
+`defineMongoCoordinator` returns a Durable Object class that every pool object of a pool reports
+to. It is required: a pool object without the `MONGO_COORDINATOR` binding answers every request
+with `MongoEdgeConfigError`, so a missing binding is found on the first request after a deploy.
+
+**What it holds.** One row per active pool object, in memory: its load (active, limit, queue
+delay), its location and its lease. Leases (with a budget) and the placement are also written to
+Durable Object storage, on grant and release only, so a restarted coordinator never grants the same
+permits twice.
+
+**How it is updated.** After answering a query, a pool object sends a heartbeat if a second has
+passed since its last one. The heartbeat is not awaited by any query. Its reply holds the other
+objects' load, which the pool object adds to its next replies, and its lease, which caps its gate.
+
+**Why it is a Durable Object and not a MongoDB collection.** We measured both under the same load
+(see [Benchmarks](benchmarks.md#coordinator-vs-mongodb-board)): neither changed a query's latency
+beyond run-to-run noise, because neither is on a query's path. The difference is where the cost lands. A
+heartbeat is one Durable Object request and touches nothing on your cluster; a collection costs
+every active pool object two database commands per second, on the cluster you are trying to
+protect. The table is only meaningful for
+seconds, so it does not need to be durable; the leases do, and Durable Object storage keeps them.
+The MongoDB board (`board` option) remains available as a mirror for dashboards.
+
+**When it sleeps.** Heartbeats flow only while pool objects have traffic. The coordinator sets no
+alarms and holds no connections, so when the pool goes idle it receives nothing and Cloudflare
+removes it from memory like any idle object. With no traffic, neither pool objects nor the
+coordinator run, and neither is billed for duration.
+
+**When it fails.** Queries never wait for it. A pool object whose heartbeat fails keeps its last
+lease and its last view of its peers, retries after 1, 2, 4 … up to 30 seconds, and reports
+`degraded: true` in its stats. The pool keeps serving; during the outage, objects that never got a
+lease run without the budget.
 
 ## Components
+
+The `db` client is built from lower-level parts, which you can also use directly to pool any
+TCP database behind HTTP routes:
 
 | Component | Runs in | Responsibility |
 |---|---|---|
@@ -46,7 +86,7 @@ The Worker side holds no shared state. Each Worker isolate learns about busy obj
 responses it receives. The Durable Object side always makes the final decision about whether a
 request runs.
 
-## Request flow
+## Request flow (lower-level HTTP API)
 
 1. The Worker calls `pool.fetch(request)`.
 2. The router lists the pool objects in order: `pool-0`, `pool-1`, and so on. It moves objects with a
@@ -100,11 +140,14 @@ for three reasons:
 
 | Choice | What you gain | What it costs |
 |---|---|---|
-| Busy hints per isolate | No coordination, no extra requests, no shared state. | A new isolate can send one request to a busy object before it learns. That request is refused and retried, never lost. |
-| Admission in the object | Exact limits, and retries are safe. | A refused attempt adds one round trip between the Worker and the object. |
-| Ordered wake-up | Fewer awake objects and warmer connections. | `pool-0` carries more load than the others. Raise `maxInFlight` if `pool-0` refuses too often. |
-| Idle close | Objects sleep and stop costing money. | The first request after a close pays for a new connection. |
-| One thread per object | No locks inside the object. | CPU-heavy handlers delay every request on that object. Keep handlers I/O bound. |
+| Routing state per isolate, refreshed by every reply | No extra requests on a query's path. | A new isolate can send one call to a busy object before it learns. That call is refused (nothing ran) and moves on. |
+| A required coordinator | Every isolate sees the whole pool's load; an exact global budget; one place to read the pool's state. | One more Durable Object class to bind, and about one heartbeat per active object per second. It sleeps with the pool. |
+| Admission in the object | Exact limits; a refusal means nothing ran, so moving a write is safe. | A refused attempt adds one round trip between the Worker and the object. |
+| Waiting when every object is full | Bursts are served instead of refused. | Calls wait up to their deadline; the queue per object is bounded (`waitQueue`), so a long overload still ends in `MongoEdgeBusyError`. |
+| Fill first, then ramp, then round robin | Few awake objects and warm connections at low load; even spread at high load. | `pool-0` carries more load than the others at low load. |
+| Idle close | Objects sleep and stop costing money. | The first query after a close pays for a new connection (`keepWarm` from a cron removes it). |
+| One thread per object | No locks inside the object. | CPU-heavy work delays every call on that object. Keep handlers I/O bound. |
+| Transactions pinned to one object | The session lives where the calls run. | A transaction's calls cannot spread over the pool. |
 
 ## Location
 

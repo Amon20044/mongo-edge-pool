@@ -30,7 +30,7 @@ Connection pooling means opening a few database connections once and reusing the
 
 ## What is load balancing, and does MEP do it?
 
-Yes, MEP does a simple form of load balancing called progressive overflow. Load balancing means spreading requests across several servers so none is overloaded. MEP fills `pool-0` first and sends traffic to `pool-1` and later objects only while earlier ones are busy, which keeps the fewest objects awake. Read [What is load balancing?](/guides/what-is-load-balancing) for round robin, least connections, and other rules.
+Yes. Load balancing means spreading requests across several servers so none is overloaded. MEP changes how it spreads with the load: at low load it fills `pool-0` and keeps the other objects asleep; at medium load it sends a growing share to the next object before `pool-0` is full; when every object is loaded it uses weighted round robin by free capacity; and when every object is full, calls wait their turn in the objects in round robin instead of failing. The coordinator shares every object's load, so each Worker balances on the whole pool. Read [What is load balancing?](/guides/what-is-load-balancing) for round robin, least connections, and other rules.
 
 ## What is a Durable Object?
 
@@ -102,11 +102,11 @@ At most `(POOL_SIZE + named objects) × (maxPoolSize + 2 × replica set members)
 
 ## Why do callers get a 503 with POOL_BUSY?
 
-Every object the request tried was at its `POOL_MAX_INFLIGHT` limit. The refusal happened before your handler ran, so nothing reached the database. Raise `POOL_MAX_INFLIGHT`, `POOL_SIZE`, or `POOL_OVERFLOW_ATTEMPTS`, or cache more reads. [Operations](/docs/operations) has a troubleshooting table.
+Every object was full, and the request could not get a place in an object's wait queue before its deadline (with the `db` client, calls wait their turn when every object is full; the queue is bounded). Nothing reached the database. Raise `POOL_MAX_INFLIGHT` or `POOL_SIZE`, raise `waitQueue` or `timeoutMs` for bursts, or cache more reads. [Operations](/docs/operations) has a troubleshooting table.
 
 ## Is it safe to retry writes?
 
-Yes, MEP's own retries are safe for writes, because a busy object refuses before your handler runs. A refused write had no effect, so the Worker sends it to the next object. This guarantee covers MEP's busy refusals only, not errors your handler raises after it started.
+Yes, MEP's own retries are safe for writes, because a busy object refuses before your handler runs. A refused write had no effect, so the Worker sends it to the next object. For your own retries (after a timeout, say), add an idempotency key, `insertOne(doc, { idempotencyKey })`, and the write runs at most once however many times it is sent.
 
 ## Why is the first request after a quiet period slower?
 
@@ -130,7 +130,7 @@ Cloudflare restarts each Durable Object with the new code, but busy objects can 
 
 ## Can I use change streams or transactions?
 
-Transactions work inside one handler, because the handler receives the client and the whole operation runs on one object. Long-lived change streams keep an object awake and stop it from hibernating. Run them on a separate named object, or outside the pool.
+Transactions, yes: `db.transaction(async (tx) => …)` runs an interactive transaction (read, decide, write) pinned to one pool object, retries it on transient errors, and aborts it if your Worker stops. `db.batch(calls, { transaction: true })` runs a fixed list in one round trip. Both need a replica set, which every Atlas cluster is. Change streams, no: `watch` is refused, because a stream keeps a connection open and stops the pool from sleeping. Run them on a server or a container.
 
 ## How do I monitor MEP?
 

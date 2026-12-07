@@ -87,6 +87,23 @@ new MongoClient(env.MONGODB_URI, edgeClientOptions({ maxPoolSize: 16, appName: '
 | `busyBody` | a JSON error | The body of the `503` a full object returns, built from `{ active, limit, request }`. |
 | `onEvent` | none | Called with `{ type: 'closed' }` after an idle close, and `{ type: 'close-failed', error }` if closing fails. |
 
+## Routing, waiting and the coordinator
+
+These are options in code, not variables. Their defaults are the ones the tests and the workerd
+load runs use.
+
+| Option | Where | Default | What it controls |
+|---|---|---|---|
+| `rampRatio` | `mongoEdge` | `0.6` | Load at which calls start spilling to the next object. `1` turns the ramp off. |
+| `busyRatio` | `mongoEdge` (`POOL_BUSY_RATIO`) | `0.85` | Load at which an object counts as busy and goes last. |
+| `waitWhenFull` | `mongoEdge` | `true` | When every object is full, wait in one object's queue instead of failing. |
+| `timeoutMs` | `mongoEdge` | `10000` | The deadline of every call, including any wait. |
+| `waitQueue` | `defineMongoObject` | `8` | How many times its in-flight limit an object may queue for waiting calls. `0` refuses instead. |
+| `beatMs` | `defineMongoObject` | `1000` | Least time between two heartbeats of one object to the coordinator. |
+| `coordinator` | `defineMongoObject` | `'MONGO_COORDINATOR'` | The coordinator's binding. Required in production. |
+| `budget` | `defineMongoCoordinator` (`DB_GLOBAL_BUDGET`) | none | Operations every pool object together may run at once. |
+| `leaseTtlMs`, `freshMs` | `defineMongoCoordinator` | `30000`, `5000` | How long a lease lasts without a heartbeat; how old a heartbeat may be to be shared. |
+
 ## When to change the defaults
 
 | You see | Change |

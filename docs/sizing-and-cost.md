@@ -75,6 +75,22 @@ Each request to a pool object is also a Durable Object request. A refused attemp
 the next object counts twice, so a high overflow rate adds request charges. If `overflow` appears on
 many responses, raise `POOL_MAX_INFLIGHT` or `POOL_SIZE`.
 
+### The coordinator
+
+The coordinator is one more Durable Object per pool and cluster. It costs:
+
+- **Requests:** at most one heartbeat per active pool object per `beatMs` (default 1 second), so at
+  most 86,400 per object per day while that object has traffic all day, and none while it is idle.
+  Four objects busy around the clock send at most 345,600 a day.
+- **Duration:** it is in memory while heartbeats arrive, so with traffic all day it is billed like
+  one more awake object (the formula above). When the pool goes idle it receives nothing, holds no
+  connections and sets no alarms, so it leaves memory with the pool objects and costs nothing.
+- **Storage:** one small record per lease and one for the placement, written on grant and release,
+  not on every heartbeat.
+
+It adds nothing to your MongoDB cluster. Raise `beatMs` to send fewer heartbeats; the pool table is
+then refreshed less often.
+
 ## Related
 
 - [Architecture](architecture.md)

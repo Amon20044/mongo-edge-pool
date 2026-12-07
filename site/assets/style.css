@@ -770,6 +770,8 @@ html, body { overflow-x: clip; }
 
 /* coordination layers */
 .layers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.layers.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 1100px) { .layers.three { grid-template-columns: minmax(0, 1fr); } }
 .layer { padding: 20px; display: grid; gap: 14px; align-content: start; }
 .layer-head { display: flex; gap: 12px; align-items: center; }
 .layer-head h3 { font-size: 19px; margin-top: 2px; }

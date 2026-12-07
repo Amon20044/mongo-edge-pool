@@ -35,7 +35,7 @@ A **Durable Object** can keep a connection open. `mongo-edge-pool` turns that in
 |---|---|
 | <img src="docs/assets/icons/cable.svg" width="18" height="18" alt=""> **Warm connections** | Each pool object holds one `MongoClient` and shares it with every request it serves. |
 | <img src="docs/assets/icons/moon.svg" width="18" height="18" alt=""> **Scale to zero** | With no traffic, no object is awake: an idle object closes MongoDB and hibernates, so you pay nothing. |
-| <img src="docs/assets/icons/split.svg" width="18" height="18" alt=""> **Progressive overflow** | Traffic wakes `pool-0` first; `pool-1`, `pool-2`, … wake only while the lower objects are busy. |
+| <img src="docs/assets/icons/split.svg" width="18" height="18" alt=""> **Load balancing** | `pool-0` first; a ramp to the next object at medium load; weighted round robin at high load; a bounded wait, round robin, when all are full. |
 | <img src="docs/assets/icons/layers.svg" width="18" height="18" alt=""> **Bounded connections** | Your cluster sees at most `objects × maxPoolSize` sockets, however far Workers scale. |
 | <img src="docs/assets/icons/circle-slash.svg" width="18" height="18" alt=""> **Backpressure** | A full object refuses work *before running it*, so the Worker safely retries elsewhere, even writes. |
 | <img src="docs/assets/icons/shield-check.svg" width="18" height="18" alt=""> **Lanes** | Admin or write-serializing traffic runs on named objects outside the pool, never queued behind users. |
@@ -51,25 +51,31 @@ an esports platform, where it carries the backend's MongoDB traffic.
 npm install mongo-edge-pool mongodb
 ```
 
-**`src/index.ts`**: one class for the Durable Object side, one line for the `db`.
+**`src/index.ts`**: two classes for the Durable Object side, one line for the `db`.
 
 ```ts
 import { DurableObject } from 'cloudflare:workers';
-import { MongoClient } from 'mongodb';
+import { MongoClient, BSON } from 'mongodb';
 import { readPoolConfig } from 'mongo-edge-pool';
-import { defineMongoObject, mongoEdge } from 'mongo-edge-pool/db';
+import { defineMongoObject, defineMongoCoordinator, mongoEdge } from 'mongo-edge-pool/db';
 
-// The pool object: holds warm connections, sleeps when idle. Cloudflare's base class and the driver
-// are injected, so MEP imports neither.
-export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient }) {}
+// The pool object holds warm connections and sleeps when idle. The coordinator shares every
+// object's load and an optional global budget; it sleeps with the pool. Both are required.
+export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
+export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 
 export default {
   async fetch(request, env, ctx) {
     // Before: const db = new MongoClient(env.MONGODB_URI).db('shop');   (a new connection per request)
-    const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db('shop');
+    const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db('shop');
 
-    // The driver's methods. find and aggregate resolve to arrays.
-    const items = await db.collection('items').find({ inStock: true }, { limit: 20 });
+    // Every driver method: cursors, transactions, commands, indexes.
+    const items = await db.collection('items').find({ inStock: true }).sort({ price: 1 }).limit(20);
+    for await (const log of db.collection('logs').find({ day: '2026-12-08' })) { /* streamed in pages */ }
+    await db.transaction(async (tx) => {
+      await tx.collection('stock').updateOne({ _id: 'pen' }, { $inc: { qty: -1 } });
+      await tx.collection('orders').insertOne({ sku: 'pen' });
+    });
     return Response.json(items);
   },
 };
@@ -83,9 +89,14 @@ export default {
   "main": "src/index.ts",
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],          // the MongoDB driver needs Node.js APIs
-  "durable_objects": { "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
-  "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "weur" } // put objects near your cluster
+  "durable_objects": {
+    "bindings": [
+      { "name": "MONGO_POOL", "class_name": "MongoPool" },
+      { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }],
+  "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "weur" } // near your cluster, or "auto"
 }
 ```
 
@@ -94,10 +105,13 @@ npx wrangler secret put MONGODB_URI
 npx wrangler deploy
 ```
 
-Behind that one line, the client routes each query to `pool-0` first and overflows only when it is
-busy, retries within a budget, hedges slow reads, wakes the next object ahead of need, and passes a
-deadline; the object shares identical reads, batches `_id` lookups, and refuses work before it runs
-when a queue forms. See [Database client](docs/database-client.md) and [Algorithms](docs/algorithms.md).
+Behind that one line, the client sends each query to `pool-0` while it is lightly loaded, spills a
+growing share to the next object at medium load, spreads by weighted round robin at high load, and
+waits its turn in round robin when every object is full, instead of failing. It hedges slow reads,
+wakes the next object ahead of need and passes a deadline. The object shares identical reads,
+batches `_id` lookups, and bounds its queue. The coordinator tells every object, and through it
+every Worker, how loaded the others are. See [Database client](docs/database-client.md),
+[Architecture](docs/architecture.md#the-coordinator) and [Algorithms](docs/algorithms.md).
 
 Prefer to write the Durable Object yourself? The lower-level `createPool` and `createPoolHost` API
 below gives you the same pool around your own handler. A complete example is in
@@ -233,7 +247,7 @@ request ever runs on a connection that is being torn down.
 
 ## API
 
-- `mongo-edge-pool/db`: the dependency-injected client (`mongoEdge`, `defineMongoObject`). See
+- `mongo-edge-pool/db`: the dependency-injected client (`mongoEdge`, `defineMongoObject`, `defineMongoCoordinator`). See
   [Database client](docs/database-client.md).
 - `mongo-edge-pool`: the pool itself, for your own Durable Object. Documented below.
 - `mongo-edge-pool/admission`: admission control and the algorithm building blocks. See
@@ -384,7 +398,7 @@ troubleshooting.
 |---|---|
 | [Website](https://mep.heyamon.com/) | An overview with a live model of the pool. |
 | [Get started](docs/get-started.md) | Four steps from install to deploy. |
-| [Database client](docs/database-client.md) | `mongoEdge` and `defineMongoObject`: API, options, errors, batches, the Cloudflare features used. |
+| [Database client](docs/database-client.md) | `mongoEdge`, `defineMongoObject` and `defineMongoCoordinator`: every driver method, cursors, transactions, idempotency keys, options, errors. |
 | [Architecture](docs/architecture.md) | Coordination layers, design decisions, invariants and trade-offs. |
 | [Algorithms](docs/algorithms.md) | Every algorithm, where it runs, and its time and memory cost. |
 | [Configuration](docs/configuration.md) | Every setting and its battle-tested default. |

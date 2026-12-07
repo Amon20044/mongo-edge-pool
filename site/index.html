@@ -146,38 +146,49 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
 
   <section class="wrap section" id="layers" aria-labelledby="layers-title">
     <div class="section-head">
-      <h2 id="layers-title">Two layers, no central service.</h2>
-      <p class="lead">MEP runs inside your own Worker and Durable Objects. Each layer does one job, and neither waits on the other to decide.</p>
+      <h2 id="layers-title">Three layers, nothing central on a query's path.</h2>
+      <p class="lead">MEP runs inside your own Worker and Durable Objects. Each layer does one job. Queries pass through the first two; the coordinator is updated beside them.</p>
     </div>
-    <div class="layers">
+    <div class="layers three">
       <article class="panel layer">
-        <div class="layer-head"><span class="adv-ic">{{ICON:zap}}</span><div><span class="ap-tag">Layer 1 · your Worker</span><h3>Routes each request</h3></div></div>
-<pre class="layer-code"><span class="tk">const</span> db = <span class="tf">mongoEdge</span>({ pool: env.MONGO_POOL, uri: env.MONGODB_URI }).<span class="tf">db</span>(<span class="ts">'shop'</span>);
-<span class="tk">await</span> db.<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">findOne</span>({ sku });</pre>
+        <div class="layer-head"><span class="adv-ic">{{ICON:zap}}</span><div><span class="ap-tag">Layer 1 · your Worker</span><h3>Balances each call</h3></div></div>
+<pre class="layer-code"><span class="tk">const</span> db = <span class="tf">mongoEdge</span>({ pool, uri, bson }).<span class="tf">db</span>(<span class="ts">'shop'</span>);
+<span class="tk">await</span> db.<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">find</span>(q).<span class="tf">limit</span>(<span class="tn">20</span>);</pre>
         <ul class="facts">
-          <li class="good">{{ICON:check}}<span>Sends to <code>pool-0</code> first, the next object only while it's busy</span></li>
-          <li class="good">{{ICON:check}}<span>Retries a refused request once, body intact</span></li>
-          <li class="good">{{ICON:check}}<span>Learns "busy" from responses: no shared state, no extra calls</span></li>
+          <li class="good">{{ICON:check}}<span><code>pool-0</code> first, a ramp to the next at medium load, weighted round robin at high load</span></li>
+          <li class="good">{{ICON:check}}<span>Every object full: waits its turn, round robin, instead of failing</span></li>
+          <li class="good">{{ICON:check}}<span>Sees the whole pool's load on every reply: no extra calls</span></li>
         </ul>
-        <span class="layer-cost">O(pool size) per request · never touches MongoDB</span>
+        <span class="layer-cost">O(pool size) per call · never touches MongoDB</span>
       </article>
       <article class="panel layer">
-        <div class="layer-head"><span class="adv-ic">{{ICON:boxes}}</span><div><span class="ap-tag">Layer 2 · your Durable Object</span><h3>Holds the connection</h3></div></div>
+        <div class="layer-head"><span class="adv-ic">{{ICON:boxes}}</span><div><span class="ap-tag">Layer 2 · pool objects</span><h3>Hold the connections</h3></div></div>
 <pre class="layer-code"><span class="tk">export class</span> <span class="tn">MongoPool</span> <span class="tk">extends</span> <span class="tf">defineMongoObject</span>({
-  base: DurableObject, MongoClient,
+  base: DurableObject, MongoClient, bson: BSON,
 }) {}</pre>
         <ul class="facts">
-          <li class="good">{{ICON:check}}<span>Owns one warm <code>MongoClient</code>, shared by every request</span></li>
-          <li class="good">{{ICON:check}}<span>Counts its own work and refuses past the limit, before your code runs</span></li>
-          <li class="good">{{ICON:check}}<span>Closes the connection after a quiet minute, then sleeps</span></li>
+          <li class="good">{{ICON:check}}<span>One warm <code>MongoClient</code> per object, shared by every call</span></li>
+          <li class="good">{{ICON:check}}<span>Cursors, transactions and idempotent writes run here</span></li>
+          <li class="good">{{ICON:check}}<span>Refuses or queues past its limit, closes after a quiet minute, sleeps</span></li>
         </ul>
-        <span class="layer-cost">O(1) per request · the only layer that talks to MongoDB</span>
+        <span class="layer-cost">O(lanes) per call · the only layer that talks to MongoDB</span>
+      </article>
+      <article class="panel layer">
+        <div class="layer-head"><span class="adv-ic">{{ICON:network}}</span><div><span class="ap-tag">Layer 3 · coordinator · required</span><h3>Sees the whole pool</h3></div></div>
+<pre class="layer-code"><span class="tk">export class</span> <span class="tn">MongoCoordinator</span> <span class="tk">extends</span>
+  <span class="tf">defineMongoCoordinator</span>({ base: DurableObject }) {}</pre>
+        <ul class="facts">
+          <li class="good">{{ICON:check}}<span>A heartbeat from each busy object, at most once a second, beside the queries</span></li>
+          <li class="good">{{ICON:check}}<span>Shares every object's load; leases a global connection budget</span></li>
+          <li class="good">{{ICON:check}}<span>Sleeps with the pool; if it fails, queries keep running</span></li>
+        </ul>
+        <span class="layer-cost">0 per call · nothing on your cluster</span>
       </article>
     </div>
     <div class="panel layer-opt">
-      <span class="adv-ic">{{ICON:network}}</span>
-      <div><h3>Optional layer 3: one global budget</h3><p>A coordinator Durable Object hands each pool object a renewable lease, so the total across all of them stays under your cluster's limit. Objects talk to it about once per lease, never once per query.</p></div>
-      <a class="btn" href="{{BASE}}docs/architecture/#coordination-layers">{{ICON:book-open}}How the layers work</a>
+      <span class="adv-ic">{{ICON:book-open}}</span>
+      <div><h3>Why a Durable Object and not a MongoDB collection?</h3><p>Both stay off a query's path; in our workerd load runs neither moved latency beyond run-to-run noise. A heartbeat touches nothing on your cluster; a collection would cost every object two database commands a second.</p></div>
+      <a class="btn" href="{{BASE}}docs/architecture/#the-coordinator">{{ICON:book-open}}How the coordinator works</a>
     </div>
   </section>
 
@@ -304,42 +315,51 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
     <div class="start">
       <ol class="steps-list" data-steps>
         <li aria-current="step" data-step="0"><div><h3>Install</h3><p>MEP and the official MongoDB driver.</p></div></li>
-        <li data-step="1"><div><h3>Add the pool object</h3><p>One line: a Durable Object that holds the warm connections. Everything is passed in.</p></div></li>
-        <li data-step="2"><div><h3>Create one db and query it</h3><p>Pass the binding and your connection string. The calls are the driver's.</p></div></li>
-        <li data-step="3"><div><h3>Configure and deploy</h3><p>Bind the object, store the connection string as a secret, deploy.</p></div></li>
+        <li data-step="1"><div><h3>Add the pool and its coordinator</h3><p>Two lines: the Durable Objects that hold the warm connections and share the load. Everything is passed in.</p></div></li>
+        <li data-step="2"><div><h3>Create one db and query it</h3><p>Pass the binding and your connection string. Every driver call works: cursors, transactions, commands.</p></div></li>
+        <li data-step="3"><div><h3>Configure and deploy</h3><p>Bind both objects, store the connection string as a secret, deploy.</p></div></li>
       </ol>
       <div class="codebox">
         <div class="bar"><span data-step-file>terminal</span><button type="button" class="copy" data-copy-step>{{ICON:copy}}<span>Copy</span></button></div>
 <pre data-step-code="0" class="step-code"><span class="tc"># in your Worker project</span>
 npm i mongo-edge-pool mongodb</pre>
 <pre data-step-code="1" class="step-code" hidden><span class="tk">import</span> { DurableObject } <span class="tk">from</span> <span class="ts">'cloudflare:workers'</span>;
-<span class="tk">import</span> { MongoClient } <span class="tk">from</span> <span class="ts">'mongodb'</span>;
-<span class="tk">import</span> { defineMongoObject } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
+<span class="tk">import</span> { MongoClient, BSON } <span class="tk">from</span> <span class="ts">'mongodb'</span>;
+<span class="tk">import</span> { defineMongoObject, defineMongoCoordinator } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
 
 <span class="tc">// The pool object: holds warm connections, sleeps when idle.</span>
-<span class="tc">// The Cloudflare base class and the driver are injected.</span>
 <span class="tk">export class</span> <span class="tn">MongoPool</span> <span class="tk">extends</span> <span class="tf">defineMongoObject</span>({
+  base: DurableObject, MongoClient, bson: BSON,
+}) {}
+
+<span class="tc">// The coordinator: shares the pool's load, sleeps with it. Required.</span>
+<span class="tk">export class</span> <span class="tn">MongoCoordinator</span> <span class="tk">extends</span> <span class="tf">defineMongoCoordinator</span>({
   base: DurableObject,
-  MongoClient,
 }) {}</pre>
 <pre data-step-code="2" class="step-code" hidden><span class="tk">import</span> { mongoEdge } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
 
 <span class="tk">export default</span> {
   <span class="tk">async</span> <span class="tf">fetch</span>(req, env, ctx) {
     <span class="tc">// One line: the binding and your connection string.</span>
-    <span class="tk">const</span> db = <span class="tf">mongoEdge</span>({ pool: env.MONGO_POOL, uri: env.MONGODB_URI }).<span class="tf">db</span>(<span class="ts">'shop'</span>);
+    <span class="tk">const</span> db = <span class="tf">mongoEdge</span>({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON }).<span class="tf">db</span>(<span class="ts">'shop'</span>);
 
     <span class="tc">// Same calls as the MongoDB driver.</span>
-    <span class="tk">const</span> items = <span class="tk">await</span> db.<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">find</span>({ inStock: <span class="tn">true</span> }, { limit: <span class="tn">20</span> });
+    <span class="tk">const</span> items = <span class="tk">await</span> db.<span class="tf">collection</span>(<span class="ts">'items'</span>).<span class="tf">find</span>({ inStock: <span class="tn">true</span> }).<span class="tf">limit</span>(<span class="tn">20</span>);
+    <span class="tk">await</span> db.<span class="tf">transaction</span>(<span class="tk">async</span> (tx) =&gt; {
+      <span class="tk">await</span> tx.<span class="tf">collection</span>(<span class="ts">'stock'</span>).<span class="tf">updateOne</span>({ _id: <span class="ts">'pen'</span> }, { $inc: { qty: <span class="tn">-1</span> } });
+    });
     <span class="tk">return</span> Response.<span class="tf">json</span>(items);
   },
 };</pre>
 <pre data-step-code="3" class="step-code" hidden>{
   <span class="ts">"compatibility_flags"</span>: [<span class="ts">"nodejs_compat"</span>],
   <span class="ts">"durable_objects"</span>: {
-    <span class="ts">"bindings"</span>: [{ <span class="ts">"name"</span>: <span class="ts">"MONGO_POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoPool"</span> }]
+    <span class="ts">"bindings"</span>: [
+      { <span class="ts">"name"</span>: <span class="ts">"MONGO_POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoPool"</span> },
+      { <span class="ts">"name"</span>: <span class="ts">"MONGO_COORDINATOR"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoCoordinator"</span> }
+    ]
   },
-  <span class="ts">"migrations"</span>: [{ <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"MongoPool"</span>] }],
+  <span class="ts">"migrations"</span>: [{ <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"MongoPool"</span>, <span class="ts">"MongoCoordinator"</span>] }],
   <span class="ts">"vars"</span>: { <span class="ts">"POOL_SIZE"</span>: <span class="ts">"4"</span>, <span class="ts">"POOL_LOCATION"</span>: <span class="ts">"weur"</span> }
 }
 
@@ -361,15 +381,16 @@ Read these first and follow them exactly:
 
 Do this:
 1. Install: npm i mongo-edge-pool mongodb
-2. In the Worker entry file, export the pool object:
+2. In the Worker entry file, export the pool object and its coordinator (both required):
    import { DurableObject } from 'cloudflare:workers';
-   import { MongoClient } from 'mongodb';
-   import { defineMongoObject } from 'mongo-edge-pool/db';
-   export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient }) {}
+   import { MongoClient, BSON } from 'mongodb';
+   import { defineMongoObject, defineMongoCoordinator } from 'mongo-edge-pool/db';
+   export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
+   export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 3. Replace every `new MongoClient(uri).db(name)` (or any per-request connect) with one line:
-   const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db(name);
-   Keep the collection calls as they are. find and aggregate now resolve to arrays: remove .toArray() and any cursor iteration, and add a limit where a query could return many documents.
-4. Wrangler config: compatibility_flags ["nodejs_compat"], a Durable Object binding MONGO_POOL with class_name MongoPool, a migration with new_sqlite_classes ["MongoPool"], and vars POOL_SIZE "4" and POOL_LOCATION set to the location hint nearest my MongoDB cluster (ask me where the cluster is if you can't tell).
+   const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db(name);
+   Keep the collection calls as they are: every driver method works. Cursors can be awaited (an array), use .toArray(), or be streamed with for await. Turn read-decide-write sequences into db.transaction(async (tx) => ...). Add { idempotencyKey } to writes a client may retry.
+4. Wrangler config: compatibility_flags ["nodejs_compat"], Durable Object bindings MONGO_POOL (class_name MongoPool) and MONGO_COORDINATOR (class_name MongoCoordinator), a migration with new_sqlite_classes ["MongoPool", "MongoCoordinator"] (if MongoPool already has a migration, add a new tag for MongoCoordinator only), and vars POOL_SIZE "4" and POOL_LOCATION set to the location hint nearest my MongoDB cluster, or "auto" if you can't tell.
 5. Type the binding as DurableObjectNamespace<MongoPool> (or run npx wrangler types).
 6. Handle MongoEdgeBusyError by answering 503 with Retry-After: Math.ceil(error.retryAfterMs / 1000).
 7. For admin routes, create a second client with lane: 'admin'.

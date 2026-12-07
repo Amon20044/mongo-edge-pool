@@ -16,9 +16,10 @@ items.
 |---|---|---|---|
 | `MONGODB_URI`<br><small>Secret</small> | <span class="need req">Required</span> unless you pass `uri` in code | none | Atlas → your cluster → **Connect** → **Drivers**. [How](#mongodb-uri-secret) |
 | `MONGO_POOL`<br><small>Durable Object binding</small> | <span class="need req">Required</span> | none | Name it yourself in `wrangler.jsonc`. [How](#mongo-pool-durable-object-binding) |
+| `MONGO_COORDINATOR`<br><small>Durable Object binding</small> | <span class="need req">Required</span> | none | This exact name, in `wrangler.jsonc`. [How](#mongo-coordinator-durable-object-binding) |
 | `nodejs_compat`<br><small>Compatibility flag</small> | <span class="need req">Required</span> | none | Add it in `wrangler.jsonc`. [How](#nodejs-compat-compatibility-flag) |
 | `new_sqlite_classes`<br><small>Migration</small> | <span class="need req">Required</span> | none | Add it in `wrangler.jsonc`. [How](#migration-new-sqlite-classes) |
-| `POOL_LOCATION`<br><small>Variable</small> | <span class="need rec">Recommended</span> | Cloudflare decides | Your Atlas cluster's region. [Map it](#pool-location) |
+| `POOL_LOCATION`<br><small>Variable</small> | <span class="need rec">Recommended</span> | Cloudflare decides | Your Atlas cluster's region, or `auto`. [Map it](#pool-location) |
 | `POOL_SIZE`<br><small>Variable</small> | <span class="need opt">Optional</span> | `4` | Your peak traffic. [Sizing and cost](sizing-and-cost.md) |
 | `POOL_IDLE_MS`<br><small>Variable</small> | <span class="need opt">Optional</span> | `60000` | How long to keep a connection after the last query |
 | `POOL_MAX_INFLIGHT`<br><small>Variable</small> | <span class="need opt">Optional</span> | `64` | Requests one object runs at once |
@@ -27,7 +28,7 @@ items.
 | `POOL_BUSY_RATIO`<br><small>Variable</small> | <span class="need opt">Optional</span> | `0.85` | Load at which an object counts as busy |
 | `POOL_MAX_CONNECTIONS`<br><small>Variable</small> | <span class="need opt">Optional</span> | unset (8 per object) | Your Atlas tier's limit, minus other apps. [Atlas limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/) |
 | `POOL_REPLICA_MEMBERS`<br><small>Variable</small> | <span class="need opt">Optional</span> | `3` | Members in your replica set (Atlas: 3) |
-| `DB_GLOBAL_BUDGET`<br><small>Variable</small> | <span class="need opt">Optional</span> | the coordinator's `budget` | Only with the [global budget](admission.md#global-budget-across-objects) |
+| `DB_GLOBAL_BUDGET`<br><small>Variable</small> | <span class="need opt">Optional</span> | the coordinator's `budget` (none) | Operations all pool objects may run at once. [How](#optional-global-budget) |
 
 ## Required
 
@@ -80,6 +81,30 @@ match the class you export.
 
 See [Durable Object bindings](https://developers.cloudflare.com/durable-objects/get-started/#4-configure-durable-object-bindings).
 
+### `MONGO_COORDINATOR` — Durable Object binding
+
+The pool's coordinator: every pool object reports its load to it, about once a second while it has
+traffic, and gets back the other objects' load and, with a budget, a lease. Export the class and bind
+it under this name (or pass `coordinator: 'OTHER_NAME'` to `defineMongoObject`):
+
+```ts
+import { defineMongoCoordinator } from 'mongo-edge-pool/db';
+export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
+```
+
+```jsonc
+"durable_objects": {
+  "bindings": [
+    { "name": "MONGO_POOL", "class_name": "MongoPool" },
+    { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
+  ]
+}
+```
+
+Without it, every query fails with `MongoEdgeConfigError` naming the missing binding, so you find out
+on the first request after a deploy. It costs nothing while the pool is idle: it gets no
+heartbeats and leaves memory. See [The coordinator](architecture.md#the-coordinator).
+
 ### `nodejs_compat` — compatibility flag
 
 The MongoDB driver uses Node.js APIs (`net`, `tls`, `crypto`).
@@ -95,8 +120,12 @@ See [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-ap
 Every Durable Object class needs a migration the first time you deploy it.
 
 ```jsonc
-"migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }]
+"migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }]
 ```
+
+Upgrading a Worker that already has `MongoPool`? Keep `v1` unchanged and add
+`{ "tag": "v2", "new_sqlite_classes": ["MongoCoordinator"] }`. A deployed migration must never be
+edited.
 
 See [Durable Object migrations](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 
@@ -106,6 +135,11 @@ See [Durable Object migrations](https://developers.cloudflare.com/durable-object
 
 Where new pool objects are created. Every query travels from the object to your cluster, so put
 them in the same region. An object keeps the location it was created in.
+
+Set it to `auto` to let MEP measure: on the first request, one Worker places a probe object in each
+of the 9 regions, each connects to your cluster and pings it three times, and the region with the
+lowest round trip is stored in the coordinator for the whole deployment. That first request waits
+about one to two seconds; every later one uses the answer.
 
 **Where to find it:** your cluster's region in Atlas (the cluster card shows it, for example
 `AWS / Frankfurt (eu-central-1)`). Map it to a
@@ -155,7 +189,7 @@ counting one named object and a second copy of the pool during a deploy. See
 
 | Variable | Default | What it controls |
 |---|---|---|
-| `DB_GLOBAL_BUDGET` | the `budget` passed to `createLeaseCoordinator` | Permits the coordinator shares across every pool object. Change it without a deploy. Only used with the [global budget](admission.md#global-budget-across-objects). |
+| `DB_GLOBAL_BUDGET` | the `budget` passed to `defineMongoCoordinator` (none) | Operations every pool object together may run at once. The coordinator splits it as leases; each object's gate is capped at its lease. Set it to your cluster's comfortable concurrency, for example a third of its connection limit. Unset: no budget. |
 
 ## Using another prefix
 
@@ -174,9 +208,12 @@ mongoEdge({ pool: env.ORDERS_POOL, uri: env.ORDERS_URI, ...readPoolConfig(env, {
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }]
+    "bindings": [
+      { "name": "MONGO_POOL", "class_name": "MongoPool" },
+      { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }],
   "vars": {
     "POOL_LOCATION": "weur",
     "POOL_SIZE": "4",

@@ -10,18 +10,38 @@ your cluster it may use. Each decision is a small, well-known algorithm. This pa
 where each one runs, and what it costs.
 
 The hot path stays effectively O(1): per query, the Worker does O(pool size) work (at most 64) and
-the Durable Object O(lanes) work (4 by default). No query waits on a central service; the optional
-global budget is renewed about once per lease, not once per query.
+the Durable Object O(lanes) work (4 by default). No query waits on a central service: the
+coordinator is updated beside the queries, about once per second per active object.
 
 Symbols: **N** pool size, **A** overflow attempts, **L** lanes, **W** waiting requests, **n** latency
 samples per window, **B** histogram buckets, **K** executors, **E** objects holding a lease,
 **Q** distinct reads in flight, **b** items in one batch, **k** length of a query key.
 
+## Routing between pool objects
+
+The Worker orders the pool objects for every call, from the load each object reported on its last
+reply and the load the coordinator reported for the others. Four regimes, each O(N):
+
+| Regime | When | Order |
+|---|---|---|
+| Fill first | `pool-0` is under `rampRatio` (0.6) of its in-flight limit | `pool-0`, then the rest by index: one warm connection serves everything, idle objects sleep. |
+| Ramp | `pool-0` is between `rampRatio` and `busyRatio` (0.85) | A share of calls proportional to how far it is into that band goes to the next object first: 0% at 0.6, 50% at 0.725, 100% at 0.85. A credit counter spreads them evenly (never two in a row at 50%), not at random. |
+| Saturation | Every object reported 0.6 or more in the last 5 s | Smooth weighted round robin (as in nginx) over the free objects, weighted by free capacity `round((1 − load) × 100)`: exact proportions, and the most loaded object never gets two calls in a row. |
+| Full | Every object is busy | The order rotates by one per call, and calls are sent marked `wait`, so they queue in the objects in round robin until their deadline. |
+
+A call first tries objects without waiting: a full object refuses at once (nothing ran) and the call
+moves on, within the retry budget. Only when every object tried is full does it wait, at most
+`maxAttempts` times. Waiting is bounded twice: by the object's queue (`waitQueue` × in-flight
+limit) and by the call's deadline.
+
 ## In the Worker
 
 | Algorithm | What it decides | Time | Memory |
 |---|---|---|---|
-| Progressive overflow | Fill `pool-0` first; send to the next object only while earlier ones are busy, so idle objects sleep. | O(N + x log x), x busy objects | O(N) per isolate |
+| Fill, ramp, weighted round robin, rotation | Which object a call tries first (see above). | O(N) | O(N) per isolate |
+| Peer load adoption | Loads relayed from the coordinator replace this isolate's own view of an object only when they are newer. They steer the ramp and the round robin weights, but never set a busy hint: a relayed load is up to a few seconds old, and the object may have drained since. Only an object's own reply marks it busy. | O(P), P peers | O(N) |
+| Shared busy hints | Busy hints are written to and read from the Cache API (per location), at most every 0.5 s and 1 s, in the background. The later expiry wins. | O(N) | O(N) |
+| Placement by measurement | With `location: 'auto'`, one isolate wins a claim in the coordinator, probes the 9 location hints in parallel (connect time, best of 3 pings), stores the fastest; every other isolate waits for that answer. | O(regions) once per deployment | O(regions) |
 | Soft-state busy hints with a TTL | Skip an object for `POOL_BUSY_HINT_MS` after it reports load ≥ `busyRatio` or a queue delay above target. No shared state. | O(1) per reply | O(N) |
 | Proactive warm-up | At 60% load, wake the next object in the background (`waitUntil`) so overflow lands on an open connection. Once per 10 s per object. | O(1) | O(N) |
 | Retry budget | Overflow retries and hedges may add at most 10% load, plus a small per-second floor. Stops retry storms when every object is full. | O(1) | O(1) |
@@ -34,6 +54,10 @@ samples per window, **B** histogram buckets, **K** executors, **E** objects hold
 | Algorithm | What it decides | Time | Memory |
 |---|---|---|---|
 | Atomic try-acquire | Admit the request or refuse with "busy" before anything runs. The check and the reservation are one synchronous step. | O(1) | O(1) |
+| Bounded wait queue | A call marked `wait` is admitted up to `waitQueue` × the in-flight limit more, skips the CoDel refusal, and waits in its lane until its deadline. | O(1) admit, O(L) start | O(W) |
+| At-most-once writes | With an idempotency key, the key and the encoded result are written in the same transaction as the write; a concurrent duplicate either sees the key or loses on its `_id` and returns the stored result. | one transaction | one document per key, TTL-expired |
+| Cursor and transaction leases | A streamed cursor or an open transaction holds a work reference (so the idle close waits) and an idle timer; each call re-arms it; expiry closes or aborts. | O(1) | O(open cursors + transactions) |
+| Heartbeat pacing | At most one heartbeat per `beatMs`, only when a reply is built (so only with traffic), never awaited; failures back off 1, 2, 4 … 30 s. | O(1) | O(1) |
 | Single-flight connection | Open one `MongoClient` per cluster, even when many requests arrive cold. | O(1) | O(1) |
 | Reference count + debounced idle timer | Close the client after `POOL_IDLE_MS` of no work (±20% jitter) so the object can hibernate. | O(1) | O(1) |
 | Query consolidation | Identical reads in flight share one execution (like Vitess's consolidator). Nothing is cached after it settles. | O(k) | O(Q) |
@@ -43,7 +67,15 @@ samples per window, **B** histogram buckets, **K** executors, **E** objects hold
 | AIMD adaptive limit | Grow the concurrency limit by 1 while latency is healthy; multiply by 0.7 on overload. p90 by quickselect, not sorting. | amortized O(1); O(n) per window | O(n) |
 | Token buckets with borrowing | Operations-per-second budget shared by lanes; idle lanes' tokens go to a spare pool. | O(L) | O(L) |
 
-## Global coordination (optional)
+## In the coordinator
+
+| Algorithm | What it decides | Time | Memory |
+|---|---|---|---|
+| Pool table | One row per active object (load, location, lease), in memory; a heartbeat updates its row and reads the others still fresh (5 s). | O(P) per heartbeat | O(P) |
+| Lease grant on heartbeat | With a budget, a heartbeat renews the object's lease (same epoch) or grants a new one; leases are stored on grant and release, not on renewal. | O(log E) | O(E) |
+| Fail open | A pool object that cannot reach the coordinator keeps its last lease and peers, and backs off; queries never wait for it. | O(1) | O(1) |
+
+## Global budget and lower-level coordination
 
 | Algorithm | What it decides | Time | Memory |
 |---|---|---|---|
@@ -72,6 +104,13 @@ problem setter would try.
 | Connection budget | Equals a brute-force search over every maxPoolSize, for 2,000 random inputs. |
 | Rendezvous hashing | Within 10% of uniform over 20,000 keys; a failed executor moves only its own keys. |
 | Admission race | 20 simultaneous requests against a limit of 3 admit exactly 3. |
+| Ramp | Exactly 0, 500 and 800 of 1,000 calls spill at loads 0.6, 0.725 and 0.8; never two spills in a row at 50%. |
+| Weighted round robin | Loads 0.6, 0.7, 0.8 give exactly 400 : 300 : 200 of 900 calls; the most loaded object never twice in a row. |
+| Router fuzz | 200 random pools × 100 random steps (loads, refusals, peers, merges, time): `order()` is always a permutation of every object. |
+| Coordinator budget | 2,000 random heartbeats, renewals and leaves over 10 objects: granted ≤ budget after every step; a restart restores leases without double grants. |
+| Waiting under load | Real MongoDB in workerd: 8 parallel invocations × 100 calls on 3 objects, repeated: every call served, none refused, every acknowledged write stored exactly once. |
+| Transactions | 20–30 concurrent read-modify-write transactions on one document against a real replica set: no lost update. |
+| Idempotency | 20 simultaneous sends with one key against a real replica set: one write, one result. |
 
 ## Related
 
