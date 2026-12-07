@@ -6,6 +6,80 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+## 2.0.0 - 2026-12-08
+
+> **Upgrading from 1.x:** deploy the Worker and the pool objects together (protocol version 2), and
+> add the coordinator, which is now required:
+>
+> ```ts
+> import { defineMongoCoordinator } from 'mongo-edge-pool/db';
+> export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
+> ```
+>
+> Bind it as `MONGO_COORDINATOR` and add a new migration,
+> `{ "tag": "v2", "new_sqlite_classes": ["MongoCoordinator"] }`, keeping your existing `v1`. Without
+> the binding every query fails with `MongoEdgeConfigError`. `find` and `aggregate` now return
+> cursors: `await` them as before to get an array.
+
+### Added
+
+- **The coordinator** (`defineMongoCoordinator`): one Durable Object per pool that every pool object
+  sends a heartbeat to, at most once per `beatMs` (1 s) while it has traffic and never on a query's
+  path. It returns the other objects' load, which pool objects relay to Workers on every reply, and
+  with `budget` or `DB_GLOBAL_BUDGET` a lease that caps the object's gate. Leases and placement are
+  stored; the pool table is in memory. It sleeps with the pool. If it is unreachable, objects keep
+  serving on their last lease and report `degraded`.
+- **Every driver method.** Typed index, search-index, rename, drop and options methods; any other
+  collection or database method with `run(name, ...args)`, or by name in JavaScript.
+  `db.command`, `listCollections`, `createCollection`, `dropCollection`, `renameCollection`, `stats`.
+  Driver handles in results become `{ name }`.
+- **Cursors.** `find`, `aggregate`, `listIndexes`, `listCollections` return a chainable cursor
+  (`sort`, `limit`, `skip`, `project`, `hint`, … and `apply` for any other). `await` it or
+  `toArray()` for an array, `next()` for the first document, or `for await` to stream server-side
+  pages with no size limit; breaking out closes the cursor, and idle cursors close after
+  `cursorIdleMs`.
+- **Interactive transactions.** `db.transaction(async (tx) => …)`, pinned to one object, with
+  retries on `TransientTransactionError` and commit retries on `UnknownTransactionCommitResult`;
+  idle transactions abort after `transactionIdleMs`.
+- **Idempotency keys.** `{ idempotencyKey }` on a write runs it at most once, even for simultaneous
+  duplicates; keys expire by TTL index.
+- **Load balancing regimes.** Fill first, then a proportional ramp between `rampRatio` (0.6) and
+  `busyRatio` (0.85), smooth weighted round robin by free capacity when every object is loaded, and
+  rotation when every object is busy.
+- **Waiting when full.** When every object is full, calls queue in the objects in round robin,
+  bounded by the object's `waitQueue` (8 × in-flight limit) and the call's deadline, instead of
+  failing. `waitWhenFull: false` keeps the old behavior.
+- `location: 'auto'` (and `POOL_LOCATION=auto`): measures the 9 location hints once per deployment
+  and keeps the lowest round trip.
+- `bsonBinaryCodec(BSON)`: BSON bytes on the wire instead of Extended JSON.
+- Busy hints shared between isolates through the Cache API; `keepWarm(n)` for cron triggers;
+  `analytics` for Workers Analytics Engine; more counters in `stats()`.
+- `LeaseClient` fails open: keeps its lease or falls back to `failOpen.permits`, backs off, renews
+  in the background, and exposes `degraded`.
+- The MongoDB pool board (`board`), one row per object in `mep_pool`, for running without a
+  coordinator or mirroring its table.
+- Tests: contest-style router, coordinator and lease tests; a real replica-set suite for cursors,
+  transactions, idempotency, dynamic methods, placement and overload; workerd end-to-end routes for
+  all of them and load runs (every one of 91,200 calls served across 6 runs, see Benchmarks).
+
+### Changed
+
+- Protocol version 2. Queries a 1.x Worker sends to a 2.x object (or the reverse) are refused with
+  `MongoEdgeProtocolError`.
+- `find` and `aggregate` return cursors (thenable: `await` still gives an array).
+- Methods MEP does not know are allowed and count as writes; `watch`, `constructor` and names that
+  start with `_` are refused before a connection opens.
+
+### Fixed
+
+- A burst larger than the pool's in-flight limits was mostly refused (73% in the workerd load run);
+  it is now served.
+- `POOL_LOCATION=auto` was rejected by `readPoolConfig`.
+- Two isolates of one deployment could both run the placement measurement.
+- Loads relayed by the coordinator no longer mark objects busy: they were up to seconds old and
+  raised tail latency 2% to 27% in the workerd load runs. Only an object's own reply does.
+
+
 ## 1.1.0 - 2026-12-07
 
 > **Upgrading from 1.0.0:** create the pool host per Durable Object instance (a class field), not at
