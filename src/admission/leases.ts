@@ -14,9 +14,15 @@
  *                          (a stale executor) is refused, so an executor that lost its lease cannot
  *                          keep spending it.
  *
- * Complexity: O(E) per call for E executors (each call reclaims expired leases). Memory O(E).
+ * Data structures: a map executor → lease, a running total of granted permits, and a min-heap of
+ * expiry times with lazy deletion (a renewal pushes a new entry; stale entries are skipped when
+ * they reach the top, and the heap is compacted when stale entries outnumber live ones).
+ *
+ * Complexity for E executors: grant, renew and release O(log E) amortized; reclaiming k expired
+ * leases O(k log E); granted() and free() O(1) after reclaiming. Memory O(E).
  * Deterministic: tests pass `now`.
  */
+import { MinHeap } from '../core/heap.js';
 
 export interface Lease {
   permits: number;
@@ -47,14 +53,22 @@ export interface LeaseTableStats {
   leases: Record<string, { permits: number; expiresInMs: number }>;
 }
 
+/** A heap entry: which executor, and the epoch and expiry it was pushed for (to detect staleness). */
+interface Expiry {
+  executor: string;
+  epoch: number;
+  expiresAt: number;
+}
+
 export class LeaseTable {
   budget: number;
   readonly ttlMs: number;
   readonly maxBlock: number;
   /** Increases with every grant. */
   epoch = 0;
-  /** executor → lease. */
-  readonly leases: Map<string, Lease> = new Map();
+  private readonly live = new Map<string, Lease>();
+  private readonly expiries = new MinHeap<Expiry>();
+  private total = 0;
   private readonly now: () => number;
 
   constructor({ budget, ttlMs = 30000, maxBlock = Infinity, now = () => Date.now() }: LeaseTableOptions) {
@@ -65,50 +79,62 @@ export class LeaseTable {
     this.now = now;
   }
 
-  private reclaim(): void {
-    const t = this.now();
-    for (const [id, l] of this.leases) if (l.expiresAt <= t) this.leases.delete(id);
+  /** The live leases, executor → lease (read-only view, for persistence). */
+  get leases(): ReadonlyMap<string, Lease> {
+    return this.live;
   }
 
-  /** Permits granted now (after reclaiming expired leases). O(E). */
+  /** Restores a lease read back from storage (a coordinator restart). O(log E). */
+  restore(executor: string, lease: Lease): void {
+    this.remove(executor);
+    this.live.set(executor, { ...lease });
+    this.total += lease.permits;
+    this.expiries.push(lease.expiresAt, { executor, epoch: lease.epoch, expiresAt: lease.expiresAt });
+    if (lease.epoch > this.epoch) this.epoch = lease.epoch;
+  }
+
+  /** Permits granted now (after reclaiming expired leases). Amortized O(log E) per expired lease. */
   granted(): number {
     this.reclaim();
-    let n = 0;
-    for (const l of this.leases.values()) n += l.permits;
-    return n;
+    return this.total;
   }
 
-  /** Permits not granted to anyone. O(E). */
+  /** Permits not granted to anyone. */
   free(): number {
     return Math.max(0, this.budget - this.granted());
   }
 
-  /** Grants up to `want` permits to an executor, replacing its previous lease. O(E). */
+  /** Grants up to `want` permits to an executor, replacing its previous lease. O(log E) amortized. */
   grant(executor: string, want: number): Grant {
     this.reclaim();
-    const current = this.leases.get(executor);
-    const othersHold = this.granted() - (current?.permits ?? 0);
+    const current = this.live.get(executor);
+    const othersHold = this.total - (current?.permits ?? 0);
     const permits = Math.max(0, Math.min(Math.floor(want), this.maxBlock, this.budget - othersHold));
     this.epoch += 1;
-    const lease: Lease = { permits, expiresAt: this.now() + this.ttlMs, epoch: this.epoch };
-    if (permits > 0) this.leases.set(executor, lease);
-    else this.leases.delete(executor);
-    return { granted: permits, expiresAt: lease.expiresAt, epoch: lease.epoch };
+    const expiresAt = this.now() + this.ttlMs;
+    this.remove(executor);
+    if (permits > 0) {
+      this.live.set(executor, { permits, expiresAt, epoch: this.epoch });
+      this.total += permits;
+      this.pushExpiry(executor, this.epoch, expiresAt);
+    }
+    return { granted: permits, expiresAt, epoch: this.epoch };
   }
 
-  /** Extends a live lease of the same epoch; false if it expired or was replaced (ask again). O(E). */
+  /** Extends a live lease of the same epoch; false if it expired or was replaced (ask again). O(log E). */
   renew(executor: string, epoch: number): boolean {
     this.reclaim();
-    const l = this.leases.get(executor);
+    const l = this.live.get(executor);
     if (!l || l.epoch !== epoch) return false;
     l.expiresAt = this.now() + this.ttlMs;
+    this.pushExpiry(executor, epoch, l.expiresAt);
     return true;
   }
 
-  /** Returns a lease of the given epoch. O(1). */
+  /** Returns a lease of the given epoch. O(1); its heap entry becomes stale. */
   release(executor: string, epoch: number): void {
-    const l = this.leases.get(executor);
-    if (l && l.epoch === epoch) this.leases.delete(executor);
+    const l = this.live.get(executor);
+    if (l && l.epoch === epoch) this.remove(executor);
   }
 
   /** Changes the budget (for example after a plan change). Leases above it run out within one TTL. */
@@ -119,6 +145,36 @@ export class LeaseTable {
   stats(): LeaseTableStats {
     this.reclaim();
     const t = this.now();
-    return { budget: this.budget, granted: this.granted(), leases: Object.fromEntries([...this.leases].map(([k, l]) => [k, { permits: l.permits, expiresInMs: l.expiresAt - t }])) };
+    return { budget: this.budget, granted: this.total, leases: Object.fromEntries([...this.live].map(([k, l]) => [k, { permits: l.permits, expiresInMs: l.expiresAt - t }])) };
+  }
+
+  private remove(executor: string): void {
+    const l = this.live.get(executor);
+    if (!l) return;
+    this.total -= l.permits;
+    this.live.delete(executor);
+  }
+
+  private pushExpiry(executor: string, epoch: number, expiresAt: number): void {
+    this.expiries.push(expiresAt, { executor, epoch, expiresAt });
+    // Lazy deletion leaves stale entries behind; compact once they outnumber the live leases, so the
+    // heap stays O(E). The O(n) rebuild runs after Ω(n) pushes, so it is amortized O(1) per push.
+    if (this.expiries.size > 2 * this.live.size + 16) this.expiries.filter((_, e) => this.isCurrent(e));
+  }
+
+  private isCurrent(e: Expiry): boolean {
+    const l = this.live.get(e.executor);
+    return l !== undefined && l.epoch === e.epoch && l.expiresAt === e.expiresAt;
+  }
+
+  /** Removes every lease whose expiry has passed. O(k log E) for k entries popped. */
+  private reclaim(): void {
+    const t = this.now();
+    for (;;) {
+      const key = this.expiries.peekKey();
+      if (key === undefined || key > t) return;
+      const e = this.expiries.pop() as Expiry;
+      if (this.isCurrent(e)) this.remove(e.executor);
+    }
   }
 }

@@ -83,8 +83,8 @@ export function createLeaseCoordinator({ budget, ttlMs = 30000, maxBlock = Infin
       const table = new LeaseTable({ budget: configured, ttlMs, maxBlock });
       const saved = await this.store.get<SavedLeases>('leases');
       if (saved) {
-        table.epoch = saved.epoch ?? 0;
-        for (const [id, l] of Object.entries(saved.leases ?? {})) table.leases.set(id, l);
+        for (const [id, l] of Object.entries(saved.leases ?? {})) table.restore(id, l);
+        table.epoch = Math.max(table.epoch, saved.epoch ?? 0);
       }
       this.table = table;
       return table;

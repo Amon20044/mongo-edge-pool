@@ -6,7 +6,7 @@
  *   when one is marked down only its keys move (to their next choice). O(K) per lookup for K
  *   executors, no ring to keep.
  * - Unkeyed work uses the "power of two choices": two random healthy executors, the less loaded one
- *   wins. Near-optimal balance (max load O(log log K) above average instead of O(log K / log log K)
+ *   wins, found by sampling in expected O(1). Near-optimal balance (max load O(log log K) above average instead of O(log K / log log K)
  *   for one random choice) with O(1) state per executor.
  * - A circuit breaker per executor: after `failureThreshold` consecutive failures it opens for
  *   `openMs`, then lets one trial request through (half open); a success closes it. O(1).
@@ -133,8 +133,36 @@ export class ExecutorRouter {
     return (best ?? (this.executors[kh % this.executors.length] as Executor)).id;
   }
 
-  /** The executor for unkeyed work: the less loaded of two random healthy ones. O(K). */
+  /**
+   * The executor for unkeyed work: the less loaded of two random healthy ones (power of two choices).
+   *
+   * Expected O(1): it samples executors at random and skips open breakers, retrying a few times.
+   * Only when most breakers are open does it fall back to listing the healthy ones, O(K).
+   */
   pick(): string {
+    const all = this.executors;
+    if (all.length === 1) return (all[0] as Executor).id;
+    const a = this.sampleHealthy(-1);
+    if (a < 0) return this.pickSlow();
+    let b = this.sampleHealthy(a);
+    if (b < 0) b = a;
+    const ea = all[a] as Executor;
+    const eb = all[b] as Executor;
+    return (ea.load <= eb.load ? ea : eb).id;
+  }
+
+  /** A random healthy index other than `not`, or -1 after a few misses. Expected O(1). */
+  private sampleHealthy(not: number): number {
+    const n = this.executors.length;
+    for (let tries = 0; tries < 8; tries += 1) {
+      const i = Math.floor(this.random() * n);
+      if (i !== not && (this.executors[i] as Executor).breaker.state !== 'open') return i;
+    }
+    return -1;
+  }
+
+  /** The exact power-of-two choice over the healthy list (or every executor if none is healthy). O(K). */
+  private pickSlow(): string {
     const pool = this.healthy();
     const list = pool.length ? pool : this.executors;
     if (list.length === 1) return (list[0] as Executor).id;

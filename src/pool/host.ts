@@ -61,10 +61,20 @@ export interface PoolHost<T> {
   serve(request: Request, handler: (client: T) => Promise<Response>, options?: ServeOptions): Promise<Response>;
   /** Runs counted non-request work (an alarm, an RPC method) with the client. */
   run<R>(fn: (client: T) => Promise<R>): Promise<R>;
+  /**
+   * Admits and runs work, or returns null at once when `maxInFlight` is reached. The check and the
+   * reservation happen in the same synchronous step, so concurrent callers can never both pass a
+   * check for the last slot. O(1).
+   */
+  tryRun<R>(fn: (client: T) => Promise<R>): Promise<R> | null;
   /** Closes the connection now; it reopens on the next use. */
   close(): Promise<void>;
   /** In-flight work, the limit, and the connection's opens and closes. */
   stats(): PoolHostStats;
+  /** Requests and counted work running now. O(1). */
+  readonly active: number;
+  /** The in-flight limit (maxInFlight). */
+  readonly limit: number;
 }
 
 /**
@@ -119,11 +129,30 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
 
     run: (fn) => idle.run(async () => fn(await connection.get())),
 
+    tryRun<R>(fn: (client: T) => Promise<R>): Promise<R> | null {
+      if (idle.active >= maxInFlight) return null;
+      idle.begin(); // reserved before any await
+      return (async () => {
+        try {
+          await idle.ready();
+          return await fn(await connection.get());
+        } finally {
+          idle.end();
+        }
+      })();
+    },
+
     close: () => connection.close(),
 
     stats() {
       const { active, armed, closing } = idle.stats();
       return { active, limit: maxInFlight, idleTimerArmed: armed, closing, connection: connection.stats() };
     },
+
+    get active() {
+      return idle.active;
+    },
+
+    limit: maxInFlight,
   };
 }

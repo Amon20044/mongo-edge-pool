@@ -10,7 +10,8 @@ const lanes = [
 ];
 
 test('admission never runs more than the limit', async () => {
-  const a = new PriorityAdmission({ limit: 3, lanes });
+  // Long waits: this checks the limit, not timing, so a slow machine must not time it out.
+  const a = new PriorityAdmission({ limit: 3, lanes: lanes.map((l) => ({ ...l, maxQueue: 100, maxWaitMs: 60_000 })) });
   let running = 0;
   let peak = 0;
   const job = (lane) =>

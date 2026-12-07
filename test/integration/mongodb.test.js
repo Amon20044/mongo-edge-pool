@@ -82,7 +82,10 @@ test('the idle close really disconnects, and the next request reconnects', async
   assert.equal(host.stats().connection.open, false);
   // The server sees the sockets go away shortly after close().
   for (let i = 0; i < 100 && (await connectionsNow()) > before; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(await connectionsNow(), before, 'no sockets left: the object could hibernate');
+  // At most the baseline: our sockets are gone (a socket left over from an earlier test may also
+  // finish closing meanwhile, so the count can drop below the baseline).
+  const after = await connectionsNow();
+  assert.ok(after <= before, `no sockets left: the object could hibernate (${after} now, ${before} before)`);
 
   const again = await host.serve(new Request('https://it/ping'), async (client) => Response.json(await client.db('admin').command({ ping: 1 })));
   assert.equal((await again.json()).ok, 1);

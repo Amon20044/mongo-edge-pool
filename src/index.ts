@@ -17,6 +17,8 @@ export type { CreatePoolOptions, Pool, WarmResult, NamespaceLike, StubOf } from 
 export { createPoolHost } from './pool/host.js';
 export type { CreatePoolHostOptions, PoolHost, PoolHostStats, PoolHostEvent, ServeOptions } from './pool/host.js';
 export { readPoolConfig, describePoolConfig, LOCATION_HINTS } from './pool/config.js';
+export { planConnections } from './pool/budget.js';
+export type { ConnectionPlan, ConnectionPlanInput } from './pool/budget.js';
 export type { PoolConfig, PoolConfigRow, ReadPoolConfigOptions } from './pool/config.js';
 
 // MongoDB
@@ -24,8 +26,8 @@ export { createConnection, edgeClientOptions } from './mongo.js';
 export type { Connection, ConnectionOptions, ConnectionStats, EdgeClientOptions } from './mongo.js';
 
 // Building blocks (used by the above; exported for custom setups)
-export { createOverflowRouter, routeWithOverflow, busyResponse, withLoad, stripPoolHeaders, parseLoad, LOAD_HEADER, BUSY_HEADER } from './pool/router.js';
-export type { OverflowRouter, OverflowRouterOptions, RouteOptions, FetchTarget, Load, BusyResponseOptions } from './pool/router.js';
+export { createOverflowRouter, routeWithOverflow, busyResponse, withLoad, stripPoolHeaders, parseLoad, formatLoad, LOAD_HEADER, BUSY_HEADER } from './pool/router.js';
+export type { OverflowRouter, OverflowRouterOptions, Observation, RouteOptions, FetchTarget, Load, BusyResponseOptions } from './pool/router.js';
 export { createIdleShutdown } from './pool/idle.js';
 export type { IdleShutdown, IdleShutdownOptions, IdleShutdownStats } from './pool/idle.js';
 export { startClock, elapsed, withServerTiming, objectLocation, resetObjectLocation } from './timing.js';

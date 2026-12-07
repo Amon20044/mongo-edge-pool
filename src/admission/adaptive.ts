@@ -13,9 +13,11 @@
  * - After a decrease it waits `cooldownMs` before it may increase again (hysteresis), and the limit
  *   always stays within [min, max]. It never grows while traffic is too low to have tested it.
  *
- * Complexity: observe() is amortized O(1); each window costs O(n log n) for the p90 over its n
- * samples (n is about `minSamples`). Memory O(n).
+ * Complexity: observe() is amortized O(1); each window costs expected O(n) for its n samples: the
+ * p90 by quickselect, not a sort (which would be O(n log n)), and the minimum in one pass. Memory O(n).
  */
+
+import { quantile } from '../core/select.js';
 
 export interface AdaptiveLimitOptions {
   /** Starting limit. Default 8. */
@@ -108,9 +110,11 @@ export class AdaptiveLimit {
   }
 
   private evaluate(t: number): void {
-    const sorted = this.samples.slice().sort((a, b) => a - b);
-    const p90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))] ?? 0;
-    const best = sorted[0] ?? 0;
+    // The window's samples are discarded below, so quickselect may reorder them in place.
+    let best = Infinity;
+    for (const x of this.samples) if (x < best) best = x;
+    if (best === Infinity) best = 0; // an empty window (minSamples 0): nothing to learn from
+    const p90 = this.samples.length ? quantile(this.samples, 0.9) : 0;
     // The baseline follows the best latency down at once, and up slowly.
     const baseline = this.baseline == null ? best : Math.min(best, this.baseline * (1 + this.baselineDecay));
     this.baseline = baseline;

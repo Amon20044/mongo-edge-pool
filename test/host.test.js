@@ -131,3 +131,26 @@ test('createConnection: single-flight open, a failed open is retried, close is s
   assert.deepEqual(connection.stats(), { open: false, opens: 1, closes: 1 });
   assert.throws(() => createConnection({ open: 1, close: 2 }), TypeError);
 });
+
+// Regression: checking "is there room?" and reserving the slot must be one synchronous step. When
+// the check came before an await, N simultaneous requests all passed it and overran the limit.
+test('tryRun admits exactly maxInFlight of many simultaneous callers, never more', async () => {
+  const host = createPoolHost({ open: async () => ({}), close: async () => {}, maxInFlight: 3, timing: false });
+  let running = 0;
+  let peak = 0;
+  const attempts = Array.from({ length: 20 }, () =>
+    host.tryRun(async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, 10));
+      running -= 1;
+      return 'ran';
+    })
+  );
+  const admitted = attempts.filter(Boolean);
+  assert.equal(admitted.length, 3);
+  assert.deepEqual(await Promise.all(admitted), ['ran', 'ran', 'ran']);
+  assert.equal(peak, 3);
+  assert.equal(host.active, 0);
+  assert.notEqual(host.tryRun(async () => 'again'), null, 'room again once they finish');
+});

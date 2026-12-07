@@ -31,6 +31,10 @@ export interface GateOptions {
   limit?: number | Omit<AdaptiveLimitOptions, 'now' | 'onChange'> | undefined;
   /** An operations-per-second budget for this client, shared by the lanes by weight. */
   opsPerSec?: number | null | undefined;
+  /** Refuse new waiters at once while a standing queue exists (CoDel-style), in ms. Default null (off). */
+  targetDelayMs?: number | null | undefined;
+  /** Window for `targetDelayMs`, in ms. Default 100. */
+  delayIntervalMs?: number | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
   /** Called when the adaptive limit changes. */
@@ -49,7 +53,7 @@ export class Gate {
   readonly buckets: TokenBuckets | null;
   private readonly now: () => number;
 
-  constructor({ lanes = DEFAULT_LANES, limit = {}, opsPerSec = null, now = () => Date.now(), onLimit = null }: GateOptions = {}) {
+  constructor({ lanes = DEFAULT_LANES, limit = {}, opsPerSec = null, targetDelayMs = null, delayIntervalMs = 100, now = () => Date.now(), onLimit = null }: GateOptions = {}) {
     const adaptiveOptions = typeof limit === 'number' ? { initial: limit, min: limit, max: limit } : limit;
     this.now = now;
     this.adaptive = new AdaptiveLimit({
@@ -60,7 +64,7 @@ export class Gate {
         onLimit?.(n, info);
       },
     });
-    this.admission = new PriorityAdmission({ limit: this.adaptive.limit, lanes, now });
+    this.admission = new PriorityAdmission({ limit: this.adaptive.limit, lanes, targetDelayMs, delayIntervalMs, now });
     this.buckets = opsPerSec ? new TokenBuckets({ ratePerSec: opsPerSec, lanes: lanes.map((l) => ({ name: l.name, weight: l.weight })), now }) : null;
   }
 

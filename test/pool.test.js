@@ -49,7 +49,7 @@ test('createPool: named objects, strip() and warm()', async () => {
 
 test('readPoolConfig: defaults, valid values, and warnings instead of crashes', () => {
   const defaults = readPoolConfig({});
-  assert.deepEqual({ ...defaults }, { size: 4, idleMs: 60000, maxInFlight: 64, maxAttempts: 2, hintTtlMs: 2000, busyRatio: 0.85, location: undefined, warnings: [] });
+  assert.deepEqual({ ...defaults }, { size: 4, idleMs: 60000, maxInFlight: 64, maxAttempts: 2, hintTtlMs: 2000, maxConnections: 0, replicaSetMembers: 3, busyRatio: 0.85, location: undefined, warnings: [] });
   assert.ok(Object.isFrozen(defaults));
 
   const custom = readPoolConfig({ POOL_SIZE: '8', POOL_IDLE_MS: '30000', POOL_BUSY_RATIO: '0.5', POOL_LOCATION: 'apac', POOL_OVERFLOW_ATTEMPTS: '3' });

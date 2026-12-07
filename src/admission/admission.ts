@@ -16,6 +16,11 @@
  *               request that has waited longer than `ageAfterMs` is served first in its turn
  *               (priority aging), so a low lane always progresses.
  *
+ * - delay      optional (`targetDelayMs`): a CoDel-style monitor watches how long requests wait.
+ *               While a standing queue exists (even the shortest wait of a whole interval was over
+ *               the target), a request that would have to queue is refused at once with reason
+ *               'queue delay', so a router can send it to another object instead of letting it wait.
+ *
  * Complexity, for L lanes and W waiting requests:
  *   acquire   O(L)            (the reserve check scans the more important lanes)
  *   enqueue   amortized O(1)  (a FIFO with a moving head, compacted when half empty)
@@ -38,8 +43,11 @@ export interface Lane {
   maxWaitMs?: number | undefined;
 }
 
+import { Fifo } from '../core/fifo.js';
+import { SojournMonitor } from '../core/sojourn.js';
+
 /** Why admission refused a request. */
-export type OverloadReason = 'queue full' | 'wait timeout' | 'rate' | (string & {});
+export type OverloadReason = 'queue full' | 'wait timeout' | 'queue delay' | 'rate' | (string & {});
 
 /**
  * Thrown (as a rejection) when a request cannot be admitted. Map it to `429` with
@@ -96,36 +104,6 @@ class Waiter {
   }
 }
 
-/** A FIFO queue with O(1) push/shift (an array with a moving head, compacted when half empty). */
-class Fifo<T extends { done: boolean }> {
-  private items: Array<T | undefined> = [];
-  private head = 0;
-
-  get length(): number {
-    return this.items.length - this.head;
-  }
-  push(x: T): void {
-    this.items.push(x);
-  }
-  peek(): T | undefined {
-    return this.items[this.head];
-  }
-  shift(): T | undefined {
-    const x = this.items[this.head];
-    this.items[this.head] = undefined;
-    this.head += 1;
-    if (this.head > 64 && this.head * 2 > this.items.length) {
-      this.items = this.items.slice(this.head);
-      this.head = 0;
-    }
-    return x;
-  }
-  /** Drops settled waiters at the head (timed out or aborted). */
-  trim(): void {
-    while (this.length && this.peek()?.done) this.shift();
-  }
-}
-
 interface LaneStats {
   admitted: number;
   queued: number;
@@ -156,6 +134,13 @@ export interface PriorityAdmissionOptions {
   lanes?: readonly Lane[] | undefined;
   /** A waiter older than this is served first in its turn (priority aging), in ms. Default 2000. */
   ageAfterMs?: number | undefined;
+  /**
+   * Refuse new waiters at once while a standing queue exists: even the shortest wait of the last
+   * `delayIntervalMs` exceeded this many ms. Default null (off).
+   */
+  targetDelayMs?: number | null | undefined;
+  /** Window for `targetDelayMs`, in ms. Default 100. */
+  delayIntervalMs?: number | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
 }
@@ -163,6 +148,8 @@ export interface PriorityAdmissionOptions {
 export interface PriorityAdmissionStats {
   limit: number;
   inFlight: number;
+  /** Smoothed time requests waited before starting, in ms. */
+  queueDelayMs: number;
   lanes: Record<string, LaneStats & { inFlight: number; waiting: number }>;
 }
 
@@ -175,9 +162,11 @@ export class PriorityAdmission {
   private readonly ageAfterMs: number;
   private readonly lanes: LaneState[];
   private readonly byName: Map<string, LaneState>;
+  private readonly delay: SojournMonitor;
+  private readonly refuseOnDelay: boolean;
   private cursor = 0;
 
-  constructor({ limit, lanes = DEFAULT_LANES, ageAfterMs = 2000, now = () => Date.now() }: PriorityAdmissionOptions) {
+  constructor({ limit, lanes = DEFAULT_LANES, ageAfterMs = 2000, targetDelayMs = null, delayIntervalMs = 100, now = () => Date.now() }: PriorityAdmissionOptions) {
     if (!(limit > 0)) throw new Error('limit must be positive');
     this.limit = limit;
     this.now = now;
@@ -197,6 +186,13 @@ export class PriorityAdmission {
       stats: { admitted: 0, queued: 0, rejected: 0, timedOut: 0, waitMsTotal: 0 },
     }));
     this.byName = new Map(this.lanes.map((l) => [l.name, l]));
+    this.refuseOnDelay = targetDelayMs != null;
+    this.delay = new SojournMonitor({ targetMs: targetDelayMs ?? 10, intervalMs: delayIntervalMs, now });
+  }
+
+  /** Smoothed time requests waited before starting, in ms. O(1). */
+  get queueDelayMs(): number {
+    return this.delay.delayMs;
   }
 
   /**
@@ -236,8 +232,12 @@ export class PriorityAdmission {
     const c = Math.max(1, Math.min(cost, this.limit));
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'));
     // Nobody of this lane waits before it, and there is room: start now.
-    lane.queue.trim();
+    lane.queue.dropWhile((w) => w.done);
     if (!lane.queue.length && this.canStart(lane, c)) return Promise.resolve(this.start(lane, c, 0));
+    if (this.refuseOnDelay && this.delay.overloaded()) {
+      lane.stats.rejected += 1;
+      return Promise.reject(new OverloadError(`lane ${lane.name}: a standing queue has formed`, { lane: lane.name, retryAfterMs: this.retryAfter(lane), reason: 'queue delay' }));
+    }
     if (lane.queue.length >= lane.maxQueue) {
       lane.stats.rejected += 1;
       return Promise.reject(new OverloadError(`lane ${lane.name} is full`, { lane: lane.name, retryAfterMs: this.retryAfter(lane), reason: 'queue full' }));
@@ -285,6 +285,7 @@ export class PriorityAdmission {
     lane.inFlight += cost;
     lane.stats.admitted += 1;
     lane.stats.waitMsTotal += waitedMs;
+    this.delay.record(waitedMs);
     let released = false;
     return () => {
       if (released) return;
@@ -319,7 +320,7 @@ export class PriorityAdmission {
   }
 
   private pick(): { lane: LaneState; waiter: Waiter } | null {
-    for (const lane of this.lanes) lane.queue.trim();
+    for (const lane of this.lanes) lane.queue.dropWhile((w) => w.done);
     // Strict lanes (admin): served first whenever they can start.
     for (const lane of this.lanes) {
       const w = lane.queue.peek();
@@ -380,6 +381,7 @@ export class PriorityAdmission {
     return {
       limit: this.limit,
       inFlight: this.inFlight,
+      queueDelayMs: this.delay.delayMs,
       lanes: Object.fromEntries(this.lanes.map((l) => [l.name, { inFlight: l.inFlight, waiting: l.queue.length, ...l.stats }])),
     };
   }
