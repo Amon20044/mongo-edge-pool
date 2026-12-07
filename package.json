@@ -3,22 +3,22 @@
   "version": "1.0.0",
   "description": "Hyperdrive-style connection pooling for MongoDB on Cloudflare Workers: warm connections in a pool of Durable Objects that scales to zero.",
   "type": "module",
-  "main": "./src/index.js",
-  "types": "./types/index.d.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./types/index.d.ts",
-      "default": "./src/index.js"
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     },
     "./admission": {
-      "types": "./types/admission.d.ts",
-      "default": "./src/admission/index.js"
+      "types": "./dist/admission/index.d.ts",
+      "default": "./dist/admission/index.js"
     },
     "./package.json": "./package.json"
   },
   "files": [
+    "dist",
     "src",
-    "types",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
@@ -29,21 +29,28 @@
     "test": "node --test test/*.test.js",
     "test:integration": "node --test test/integration/*.test.js",
     "test:all": "npm test && npm run test:integration",
-    "typecheck": "tsc -p tsconfig.json",
-    "check": "npm run typecheck && npm run test:all",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json && tsc -p test/types/tsconfig.bundler.json",
+    "check": "npm run build && npm run typecheck && npm run test:all && npm run lint:package",
     "site": "node scripts/build-site.mjs",
     "site:dev": "node scripts/dev-site.mjs",
-    "bench": "node bench/connect-vs-pool.mjs --duration 3 --warmup 1 && node bench/overflow.mjs --step 3",
-    "bench:connect": "node bench/connect-vs-pool.mjs",
-    "bench:overflow": "node bench/overflow.mjs",
-    "bench:remote": "node bench/remote.mjs"
+    "bench": "npm run build && node bench/connect-vs-pool.mjs --duration 3 --warmup 1 && node bench/overflow.mjs --step 3",
+    "bench:connect": "npm run build && node bench/connect-vs-pool.mjs",
+    "bench:overflow": "npm run build && node bench/overflow.mjs",
+    "bench:remote": "node bench/remote.mjs",
+    "build": "node scripts/clean.mjs dist && tsc -p tsconfig.json",
+    "pretest": "npm run build",
+    "pretest:integration": "npm run build",
+    "lint:package": "publint --strict && attw --pack . --profile esm-only",
+    "prepack": "npm run build"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
     "@cloudflare/workers-types": "^4.20260702.1",
     "marked": "^18.2.0",
     "mongodb": "^7.10.0",
     "mongodb-memory-server": "^11.4.0",
-    "typescript": "^5.9.3",
+    "publint": "^0.3.15",
+    "typescript": "^7.0.2",
     "yaml": "^2.9.1"
   },
   "keywords": [

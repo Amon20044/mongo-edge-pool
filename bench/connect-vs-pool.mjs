@@ -23,7 +23,7 @@
 //        [--ops find,insert] [--modes A,B,C] [--max-inflight 64] [--docs 10000] [--out file.json]
 
 import { randomInt } from 'node:crypto';
-import { createPoolHost, edgeClientOptions } from '../src/index.js';
+import { createPoolHost, edgeClientOptions } from '../dist/index.js';
 import { environment, flags, msSince, percentiles, printHelp, round, sampleConnections, sleep, startMongo, stubLocationLookup, table, timeWaitSockets, waitForConnections, waitForTimeWait, writeResult } from './lib.mjs';
 
 const { values: opt, help } = flags({

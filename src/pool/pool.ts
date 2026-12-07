@@ -1,0 +1,107 @@
+// The Worker side: route requests to a pool of Durable Objects with progressive overflow.
+//
+//   Worker ─► pool-0 (always first) ─busy?─► pool-1 ─busy?─► … up to `size`
+//          ─► named objects outside the pool (an admin lane, a single writer)
+
+import { createOverflowRouter, routeWithOverflow, stripPoolHeaders, type FetchTarget, type OverflowRouter } from './router.js';
+
+/**
+ * The parts of a Durable Object namespace binding the pool uses. A `DurableObjectNamespace` from
+ * `@cloudflare/workers-types` or from `wrangler types` fits it, and so does a test double. The stub
+ * type flows through, so RPC methods on `pool.object('admin')` keep their types.
+ */
+export interface NamespaceLike<Stub extends FetchTarget = FetchTarget> {
+  idFromName(name: string): unknown;
+  get(id: never, options?: { locationHint?: string }): Stub;
+}
+
+/** The stub type a namespace returns. */
+export type StubOf<N extends NamespaceLike> = ReturnType<N['get']>;
+
+export interface CreatePoolOptions {
+  /** Most objects that may wake (the pool ceiling). Default 4. */
+  size?: number | undefined;
+  /** Objects one request may try before the caller gets the last 503. Default 2. */
+  maxAttempts?: number | undefined;
+  /** Load (active/limit) at which the router starts skipping an object. Default 0.85. */
+  busyRatio?: number | undefined;
+  /** How long a busy hint is trusted, in ms. Default 2000. */
+  hintTtlMs?: number | undefined;
+  /** Location hint for new objects; put them near your MongoDB region, for example 'weur'. */
+  location?: string | undefined;
+  /** Object names are `${prefix}-0`, `${prefix}-1`, … Default 'pool'. */
+  prefix?: string | undefined;
+}
+
+export interface WarmResult {
+  index: number;
+  status: number;
+  ms: number;
+  error?: string;
+}
+
+export interface Pool<Stub extends FetchTarget = FetchTarget> {
+  readonly size: number;
+  /** Routes a request into the pool: pool-0 first, the next object only while lower ones are busy. */
+  fetch(request: Request): Promise<Response>;
+  /** A named object outside the pool. Its responses should still go through `strip()`. */
+  object(name: string): Stub;
+  /** The stub of pool object `index` (RPC, warm-up). */
+  stub(index: number): Stub;
+  /** Removes the pool's internal headers (for responses from `object()`). */
+  strip(response: Response): Response;
+  /**
+   * Wakes every pool object and opens its connection, for example before a known traffic spike.
+   * @param url  a URL your objects answer cheaply. Default 'https://pool.internal/health'.
+   */
+  warm(url?: string): Promise<WarmResult[]>;
+}
+
+const routers = new WeakMap<object, OverflowRouter>(); // namespace binding → router state, one per isolate
+
+/**
+ * Creates the Worker-side pool over a Durable Object namespace binding.
+ *
+ * Cheap to call on every request: the routing state is kept per isolate and per binding, so
+ * `createPool(env.POOL, readPoolConfig(env)).fetch(request)` is the intended use.
+ *
+ * ```ts
+ * export default {
+ *   fetch: (request, env) => createPool(env.POOL, readPoolConfig(env)).fetch(request),
+ * };
+ * ```
+ */
+export function createPool<N extends NamespaceLike>(namespace: N, { size = 4, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool' }: CreatePoolOptions = {}): Pool<StubOf<N>> {
+  if (!namespace || typeof namespace.idFromName !== 'function') throw new TypeError('createPool needs a Durable Object namespace binding');
+  let router = routers.get(namespace);
+  if (!router || router.size !== size) {
+    router = createOverflowRouter({ size, busyRatio, hintTtlMs });
+    routers.set(namespace, router);
+  }
+  const routing = router;
+  const options = location ? { locationHint: location } : undefined;
+  const byName = (name: string): StubOf<N> => namespace.get(namespace.idFromName(name) as never, options) as StubOf<N>;
+  const stub = (index: number): StubOf<N> => byName(`${prefix}-${index}`);
+
+  return {
+    size,
+    fetch: (request) => routeWithOverflow(request, { router: routing, stub, maxAttempts: Math.min(maxAttempts, size) }),
+    object: byName,
+    stub,
+    strip: stripPoolHeaders,
+    async warm(url = 'https://pool.internal/health') {
+      return Promise.all(
+        Array.from({ length: size }, async (_, index): Promise<WarmResult> => {
+          const started = Date.now();
+          try {
+            const response = await stub(index).fetch(new Request(url));
+            await response.body?.cancel();
+            return { index, status: response.status, ms: Date.now() - started };
+          } catch (error) {
+            return { index, status: 0, ms: Date.now() - started, error: String((error as Error)?.message ?? error) };
+          }
+        })
+      );
+    },
+  };
+}

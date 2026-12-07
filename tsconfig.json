@@ -1,14 +1,38 @@
 {
-  // Checks the published type declarations and that the documented usage compiles against them.
+  // Builds src/ (TypeScript 7) into dist/: ES modules, type declarations and source maps.
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2023",
+    "lib": ["ES2023"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2022"],
+    // Request, Response, Headers, AbortSignal and performance come from the Workers runtime types.
+    // The emitted declarations reference only those web globals, never Workers-only types.
     "types": ["@cloudflare/workers-types"],
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+
+    // Strictness
     "strict": true,
-    "noEmit": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "useUnknownInCatchVariables": true,
+
+    // Every export states its types, and the source uses no TypeScript-only runtime features, so
+    // any tool (Node.js type stripping, esbuild, wrangler) reads it the same way tsc does.
+    "isolatedDeclarations": true,
+    "isolatedModules": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
     "skipLibCheck": false
   },
-  "files": ["types/index.d.ts", "types/admission.d.ts", "test/types/usage.ts"]
+  "include": ["src"]
 }

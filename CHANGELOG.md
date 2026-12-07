@@ -6,6 +6,27 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- The source is now strict TypeScript 7 (`isolatedDeclarations`, `exactOptionalPropertyTypes`,
+  `erasableSyntaxOnly`). The package ships compiled ES modules in `dist/` with generated type
+  declarations and source maps, so the types can no longer drift from the code. Plain JavaScript
+  projects use it exactly as before. The public API is unchanged.
+- The types no longer require `@cloudflare/workers-types`: Durable Object bindings and storage are
+  described by their shape, so `wrangler types` projects work too. `createPool` keeps the stub type of
+  your namespace, so RPC methods on `pool.object(name)` stay typed.
+- A single-attempt request (`maxAttempts` 1) streams its body instead of buffering it.
+
+### Fixed
+
+- `PriorityAdmission`: a limit at or below the reserves of more important lanes (for example a limit
+  of 2 with the default admin reserve of 2) left the other lanes no usable slot, so their requests
+  waited out `maxWaitMs` on an idle gate. Reserves now never take the last slot.
+- `LeaseClient`: a granted lease lowered the adaptive ceiling but not the current limit, so the next
+  adaptive decrease could set the gate above the lease. `Gate.capAt()` now lowers both.
+- `createLeaseCoordinator` accepts `base: DurableObject`. Cloudflare allows the RPC calls that
+  `LeaseClient` makes only on classes that extend it.
+
 ## 1.0.0 - 2026-12-07
 
 ### Added

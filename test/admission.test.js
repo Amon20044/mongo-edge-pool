@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PriorityAdmission, OverloadError, AdaptiveLimit, TokenBuckets, ExecutorRouter, CircuitBreaker, LeaseTable, Gate, isOverloadError } from '../src/admission/index.js';
+import { PriorityAdmission, OverloadError, AdaptiveLimit, TokenBuckets, ExecutorRouter, CircuitBreaker, LeaseTable, Gate, isOverloadError } from '../dist/admission/index.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const lanes = [
@@ -218,4 +218,79 @@ test('gate: rate budget refuses before queueing; the work runs inside admission'
   await assert.rejects(g.run('user', async () => 'c'), (e) => e instanceof OverloadError && e.reason === 'rate');
   now = 1000;
   assert.equal(await g.run('user', async () => 'd'), 'd');
+});
+
+// Regression: a lease must cap the adaptive limit too, or the next adaptive step can take the gate
+// back above the lease (it used to lower only the ceiling).
+test('LeaseClient caps the gate and its adaptive limit at the granted permits', async () => {
+  const { LeaseClient } = await import('../dist/admission/index.js');
+  let t = 0;
+  const now = () => t;
+  const gate = new Gate({ limit: { initial: 32, min: 1, max: 64 }, now });
+  const coordinator = {
+    grant: async () => ({ granted: 6, expiresAt: t + 30000, epoch: 1 }),
+    renew: async () => true,
+    release: async () => true,
+  };
+  const client = new LeaseClient({ coordinator, executor: 'pool-0', want: 32, gate, now });
+  await client.ensure();
+  assert.equal(gate.admission.limit, 6);
+  assert.equal(gate.adaptive.limit, 6);
+  assert.equal(gate.adaptive.max, 6);
+  // An overloaded window shrinks from the lease, never from the old limit of 32.
+  for (let i = 0; i < 20; i += 1) gate.adaptive.observe({ latencyMs: 5, overloaded: true });
+  assert.ok(gate.admission.limit <= 6, `limit ${gate.admission.limit} must stay within the lease`);
+});
+
+// Regression: Cloudflare allows RPC only on classes that extend DurableObject, so the coordinator
+// must accept that base class and call it with (ctx, env).
+test('createLeaseCoordinator extends the given base class and keeps leases in storage', async () => {
+  const { createLeaseCoordinator } = await import('../dist/admission/index.js');
+  const seen = [];
+  class FakeDurableObject {
+    constructor(ctx, env) {
+      seen.push([ctx, env]);
+    }
+  }
+  const data = new Map();
+  const ctx = { storage: { get: async (k) => data.get(k), put: async (k, v) => void data.set(k, v) } };
+  const Coordinator = createLeaseCoordinator({ base: FakeDurableObject, budget: 10, maxBlock: 4 });
+  const c = new Coordinator(ctx, {});
+  assert.ok(c instanceof FakeDurableObject);
+  assert.equal(seen.length, 1);
+  const a = await c.grant('pool-0', 8);
+  assert.equal(a.granted, 4);
+  const b = await c.grant('pool-1', 8);
+  assert.equal(b.granted, 4);
+  assert.equal((await c.grant('pool-2', 8)).granted, 2);
+  // A new instance (after a restart) reads the same leases back from storage.
+  const again = new Coordinator(ctx, {});
+  assert.equal((await again.stats()).granted, 10);
+  assert.equal(await again.renew('pool-0', a.epoch), true);
+});
+
+// Regression: with the default lanes the admin lane reserves 2 slots, so a limit of 2 used to leave
+// the user lane 0 usable slots: every user request waited out maxWaitMs on an idle gate. A small
+// lease makes such limits normal, so reserves must never take the last slot.
+test('reserves never starve the lower lanes when the limit is small', async () => {
+  for (const limit of [1, 2]) {
+    const admission = new PriorityAdmission({ limit });
+    const release = await Promise.race([
+      admission.acquire('user'),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`user lane starved at limit ${limit}`)), 200)),
+    ]);
+    release();
+  }
+  // The reserve still works when there is room for it: with limit 4, users get 2 and admin keeps 2.
+  const admission = new PriorityAdmission({ limit: 4 });
+  const a = await admission.acquire('user');
+  const b = await admission.acquire('user');
+  let third = false;
+  admission.acquire('user', { timeoutMs: 50 }).then(() => (third = true), () => {});
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(third, false, 'the third user request waits: 2 slots are held for admin');
+  const admin = await admission.acquire('admin');
+  admin();
+  a();
+  b();
 });

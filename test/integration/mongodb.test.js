@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MongoClient } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createPoolHost, edgeClientOptions } from '../../src/index.js';
+import { createPoolHost, edgeClientOptions } from '../../dist/index.js';
 
 let server;
 let observer; // a separate client that reads serverStatus
@@ -22,11 +22,25 @@ test.after(async () => {
 
 const connectionsNow = async () => (await observer.db('admin').command({ serverStatus: 1 })).connections.current;
 
+// The server counts a closed socket a moment after the client closes it, so a test that just closed
+// a client would read a baseline that is still falling. Wait until two reads 100 ms apart agree.
+async function settledConnections() {
+  let last = await connectionsNow();
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const now = await connectionsNow();
+    if (now === last) return now;
+    last = now;
+  }
+  return last;
+}
+
 function hostFor({ maxPoolSize = 4, idleMs = 60_000, maxInFlight = 64 } = {}) {
   const events = [];
   const host = createPoolHost({
     open: async () => {
-      const client = new MongoClient(server.getUri(), edgeClientOptions({ maxPoolSize, appName: 'integration' }));
+      // A long wait queue: a slow CI machine must not fail a test that is about socket counts.
+      const client = new MongoClient(server.getUri(), edgeClientOptions({ maxPoolSize, appName: 'integration', waitQueueTimeoutMS: 60_000 }));
       await client.connect();
       return client;
     },
@@ -59,7 +73,7 @@ test('100 concurrent requests share one client and at most maxPoolSize sockets',
 
 test('the idle close really disconnects, and the next request reconnects', async () => {
   const { host, events } = hostFor({ idleMs: 1000 });
-  const before = await connectionsNow();
+  const before = await settledConnections();
   await host.serve(new Request('https://it/ping'), async (client) => Response.json(await client.db('admin').command({ ping: 1 })));
   assert.ok((await connectionsNow()) > before, 'connected');
 
@@ -67,7 +81,7 @@ test('the idle close really disconnects, and the next request reconnects', async
   assert.deepEqual(events, ['closed']);
   assert.equal(host.stats().connection.open, false);
   // The server sees the sockets go away shortly after close().
-  for (let i = 0; i < 20 && (await connectionsNow()) > before; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  for (let i = 0; i < 100 && (await connectionsNow()) > before; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(await connectionsNow(), before, 'no sockets left: the object could hibernate');
 
   const again = await host.serve(new Request('https://it/ping'), async (client) => Response.json(await client.db('admin').command({ ping: 1 })));

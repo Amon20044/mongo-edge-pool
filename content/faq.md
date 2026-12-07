@@ -78,7 +78,7 @@ Yes, any code that returns a `Response` works as the handler. With Hono, pass th
 
 ## Does MEP include TypeScript types?
 
-Yes, MEP ships TypeScript declarations for both entry points, `mongo-edge-pool` and `mongo-edge-pool/admission`. The source is plain ES modules with JSDoc and needs no build step.
+Yes. MEP is written in strict TypeScript and ships compiled JavaScript (ES modules) with generated type declarations for both entry points, `mongo-edge-pool` and `mongo-edge-pool/admission`. Plain JavaScript projects use the same package with no build step, and your editor still shows the types and documentation.
 
 ## Can I use MEP with PostgreSQL or MySQL?
 

@@ -17,7 +17,7 @@
 //        [--idle-ms 2000] [--latency-ms 25] [--max-pool-size 4] [--after 6] [--out file.json]
 
 import { randomInt } from 'node:crypto';
-import { createPool, createPoolHost, edgeClientOptions, readPoolConfig } from '../src/index.js';
+import { createPool, createPoolHost, edgeClientOptions, readPoolConfig } from '../dist/index.js';
 import { environment, flags, msSince, parseServerTiming, percentiles, printHelp, round, sleep, startMongo, stubLocationLookup, table, waitForConnections, writeResult } from './lib.mjs';
 
 const { values: opt, help } = flags({

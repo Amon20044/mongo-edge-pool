@@ -12,39 +12,75 @@
 //   ready()           resolves once a close in progress has finished; work starts after it, so a
 //                     request never runs on a connection that is being torn down
 //
+// Algorithm: a reference count plus one debounced timer, re-armed when the count returns to zero.
+// The delay gets up to +jitterRatio random jitter so objects woken together close apart. Every
+// operation is O(1) time and the tracker is O(1) memory.
+//
 // Keep one tracker per isolate, next to the connection it closes: several objects can share an
 // isolate, and a close must never cut another object's work.
 
-/**
- * @param {object} options
- * @param {number} options.idleMs                   quiet time before closing
- * @param {() => Promise<void>} options.close       closes what keeps the object awake
- * @param {number} [options.jitterRatio=0.2]        up to +20%, so objects woken together close apart
- * @param {(error: unknown) => void} [options.onError]
- * @param {(fn: () => void, ms: number) => unknown} [options.setTimer]   (tests)
- * @param {(handle: unknown) => void} [options.clearTimer]               (tests)
- * @param {() => number} [options.random]                                (tests)
- */
-export function createIdleShutdown({ idleMs, close, jitterRatio = 0.2, onError = () => {}, setTimer = setTimeout, clearTimer = clearTimeout, random = Math.random }) {
+export interface IdleShutdownOptions {
+  /** Quiet time before closing. */
+  idleMs: number;
+  /** Closes what keeps the object awake. */
+  close: () => Promise<void>;
+  /** Up to +20% by default, so objects woken together close apart. */
+  jitterRatio?: number | undefined;
+  onError?: ((error: unknown) => void) | undefined;
+  /** Tests. */
+  setTimer?: ((fn: () => unknown, ms: number) => unknown) | undefined;
+  /** Tests. */
+  clearTimer?: ((handle: unknown) => void) | undefined;
+  /** Tests. */
+  random?: (() => number) | undefined;
+}
+
+export interface IdleShutdownStats {
+  active: number;
+  armed: boolean;
+  closing: boolean;
+  closes: number;
+}
+
+export interface IdleShutdown {
+  /** Resolves once no close is in progress. */
+  ready(): Promise<void>;
+  begin(): void;
+  end(): void;
+  /** Runs fn as one unit of work: waits for a close in progress, then counts fn until it settles. */
+  run<R>(fn: () => Promise<R>): Promise<R>;
+  readonly active: number;
+  stats(): IdleShutdownStats;
+}
+
+export function createIdleShutdown({
+  idleMs,
+  close,
+  jitterRatio = 0.2,
+  onError = () => {},
+  setTimer = setTimeout,
+  clearTimer = (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  random = Math.random,
+}: IdleShutdownOptions): IdleShutdown {
   if (!(idleMs > 0)) throw new RangeError('idleMs must be positive');
   if (typeof close !== 'function') throw new TypeError('close must be a function');
   let active = 0;
-  let timer = null;
-  let closing = null;
+  let timer: unknown = null;
+  let closing: Promise<void> | null = null;
   let closes = 0;
 
-  function cancel() {
+  function cancel(): void {
     if (timer === null) return;
     clearTimer(timer);
     timer = null;
   }
 
-  function arm() {
+  function arm(): void {
     cancel();
     timer = setTimer(fire, Math.round(idleMs * (1 + jitterRatio * random())));
   }
 
-  async function fire() {
+  async function fire(): Promise<void> {
     timer = null;
     if (active > 0 || closing) return;
     closing = (async () => {
@@ -62,8 +98,7 @@ export function createIdleShutdown({ idleMs, close, jitterRatio = 0.2, onError =
     }
   }
 
-  const tracker = {
-    /** Resolves once no close is in progress. */
+  const tracker: IdleShutdown = {
     async ready() {
       while (closing) await closing;
     },
@@ -75,8 +110,7 @@ export function createIdleShutdown({ idleMs, close, jitterRatio = 0.2, onError =
       active = Math.max(0, active - 1);
       if (active === 0) arm();
     },
-    /** Runs fn as one unit of work: waits for a close in progress, then counts fn until it settles. */
-    async run(fn) {
+    async run<R>(fn: () => Promise<R>): Promise<R> {
       await tracker.ready();
       tracker.begin();
       try {

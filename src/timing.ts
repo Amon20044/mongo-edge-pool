@@ -7,20 +7,22 @@
 //
 // Workers clocks advance only across I/O, so CPU-only work shows as 0.
 
-const round = (ms) => Math.max(0, Math.round(ms * 10) / 10);
+const round = (ms: number): number => Math.max(0, Math.round(ms * 10) / 10);
 
-/** A start mark for elapsed(). */
-export const startClock = () => performance.now();
+/** A start mark for elapsed(). O(1). */
+export const startClock = (): number => performance.now();
 
-/** Milliseconds since a startClock() mark, rounded to 0.1 ms. */
-export const elapsed = (start) => round(performance.now() - start);
+/** Milliseconds since a startClock() mark, rounded to 0.1 ms. O(1). */
+export const elapsed = (start: number): number => round(performance.now() - start);
+
+/** A Server-Timing entry, or a falsy value to skip it. */
+export type TimingEntry = string | null | undefined | false;
 
 /**
  * A copy of `response` with `entries` appended to its Server-Timing header (falsy entries skipped).
- * @param {Response} response
- * @param {Array<string | null | undefined | false>} entries
+ * O(headers).
  */
-export function withServerTiming(response, entries) {
+export function withServerTiming(response: Response, entries: readonly TimingEntry[]): Response {
   const value = entries.filter(Boolean).join(', ');
   if (!value) return response;
   const headers = new Headers(response.headers);
@@ -32,15 +34,17 @@ export function withServerTiming(response, entries) {
 // Where this Durable Object runs. An object is placed once (a location hint only guides it) and stays
 // there, and its distance to MongoDB is paid on every query, so it belongs in the timing. Learned once
 // per isolate from Cloudflare's trace endpoint, without delaying any request.
-let colo = null;
-let learning = null;
+let colo: string | null = null;
+let learning: Promise<void> | null = null;
+
+/** A fetch function, as the global `fetch` or a test double. */
+export type Fetcher = (input: string) => Promise<{ text(): Promise<string> }>;
 
 /**
- * The Cloudflare location of this isolate (e.g. "SIN") once known, else null. The first call starts
- * learning it in the background.
- * @param {typeof fetch} [fetcher]
+ * The Cloudflare location of this isolate (for example "SIN") once known, else null. The first call
+ * starts learning it in the background. O(1).
  */
-export function objectLocation(fetcher = fetch) {
+export function objectLocation(fetcher: Fetcher = fetch): string | null {
   if (colo || learning) return colo;
   learning = fetcher('https://www.cloudflare.com/cdn-cgi/trace')
     .then((response) => response.text())
@@ -55,7 +59,7 @@ export function objectLocation(fetcher = fetch) {
 }
 
 /** Forgets the learned location (tests). */
-export function resetObjectLocation() {
+export function resetObjectLocation(): void {
   colo = null;
   learning = null;
 }

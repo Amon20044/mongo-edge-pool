@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPool, busyResponse, LOAD_HEADER, BUSY_HEADER, readPoolConfig, describePoolConfig, edgeClientOptions } from '../src/index.js';
+import { createPool, busyResponse, LOAD_HEADER, BUSY_HEADER, readPoolConfig, describePoolConfig, edgeClientOptions } from '../dist/index.js';
 import { fakeNamespace } from './helpers.js';
 
 test('createPool: names objects pool-<i>, passes the location hint, overflows on a refusal', async () => {

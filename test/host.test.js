@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPoolHost, createConnection, LOAD_HEADER, BUSY_HEADER, resetObjectLocation } from '../src/index.js';
+import { createPoolHost, createConnection, LOAD_HEADER, BUSY_HEADER, resetObjectLocation } from '../dist/index.js';
 import { tick } from './helpers.js';
 
 // objectLocation() would call Cloudflare's trace endpoint; tests run with timing off or a stubbed fetch.

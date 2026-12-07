@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createIdleShutdown } from '../src/index.js';
+import { createIdleShutdown } from '../dist/index.js';
 import { fakeTimers, tick } from './helpers.js';
 
 test('closes once after the quiet period, never while work runs', async () => {

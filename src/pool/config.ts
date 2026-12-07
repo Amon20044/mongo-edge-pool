@@ -2,45 +2,52 @@
 // is reported in `warnings`, never thrown: a typo in a var must not take production down.
 
 /** Cloudflare location hints: https://developers.cloudflare.com/durable-objects/reference/data-location/ */
-export const LOCATION_HINTS = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me']);
+export const LOCATION_HINTS: readonly string[] = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me']);
+
+type IntegerKey = 'size' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs';
 
 /** key → [var suffix, default, min, max, meaning] */
-const INTEGERS = {
+const INTEGERS: Readonly<Record<IntegerKey, readonly [string, number, number, number, string]>> = {
   size: ['SIZE', 4, 1, 64, 'most objects that may wake (the pool ceiling, not always-on servers)'],
   idleMs: ['IDLE_MS', 60_000, 1_000, 15 * 60_000, 'quiet time before an object closes MongoDB and hibernates'],
   maxInFlight: ['MAX_INFLIGHT', 64, 1, 4096, 'requests one object runs at once before refusing the next (503, overflow)'],
   maxAttempts: ['OVERFLOW_ATTEMPTS', 2, 1, 64, 'objects one request may try before the caller gets 503'],
   hintTtlMs: ['BUSY_HINT_MS', 2_000, 100, 60_000, 'how long the router skips an object that said it is busy'],
 };
-const RATIO = ['BUSY_RATIO', 0.85, 0.1, 1, 'load (active/limit) at which the router starts skipping an object'];
+const RATIO = ['BUSY_RATIO', 0.85, 0.1, 1, 'load (active/limit) at which the router starts skipping an object'] as const;
 
-/**
- * @typedef {object} PoolConfig
- * @property {number} size
- * @property {number} idleMs
- * @property {number} maxInFlight
- * @property {number} maxAttempts
- * @property {number} hintTtlMs
- * @property {number} busyRatio
- * @property {string | undefined} location   a location hint, or undefined (Cloudflare decides)
- * @property {string[]} warnings
- */
+export interface PoolConfig {
+  size: number;
+  idleMs: number;
+  maxInFlight: number;
+  maxAttempts: number;
+  hintTtlMs: number;
+  busyRatio: number;
+  /** A location hint, or undefined (Cloudflare decides). */
+  location: string | undefined;
+  warnings: string[];
+}
+
+export interface ReadPoolConfigOptions {
+  /** Variable prefix. Default 'POOL_'. */
+  prefix?: string | undefined;
+  /** Defaults to use instead of MEP's. */
+  defaults?: Partial<Omit<PoolConfig, 'warnings'>> | undefined;
+}
 
 /**
  * Reads `<prefix>SIZE`, `<prefix>IDLE_MS`, `<prefix>MAX_INFLIGHT`, `<prefix>OVERFLOW_ATTEMPTS`,
- * `<prefix>BUSY_HINT_MS`, `<prefix>BUSY_RATIO` and `<prefix>LOCATION` from `env`.
- *
- * @param {Record<string, unknown>} [env]
- * @param {{ prefix?: string, defaults?: Partial<Omit<PoolConfig, 'warnings'>> }} [options]
- * @returns {Readonly<PoolConfig>}
+ * `<prefix>BUSY_HINT_MS`, `<prefix>BUSY_RATIO` and `<prefix>LOCATION` from `env`. Never throws.
+ * O(settings).
  */
-export function readPoolConfig(env = {}, { prefix = 'POOL_', defaults = {} } = {}) {
-  const warnings = [];
-  const config = {};
-  for (const [key, [suffix, fallback, min, max]] of Object.entries(INTEGERS)) {
+export function readPoolConfig(env: Record<string, unknown> | object = {}, { prefix = 'POOL_', defaults = {} }: ReadPoolConfigOptions = {}): Readonly<PoolConfig> {
+  const vars = env as Record<string, unknown>;
+  const warnings: string[] = [];
+  const config = { warnings } as PoolConfig;
+  for (const [key, [suffix, fallback, min, max]] of Object.entries(INTEGERS) as Array<[IntegerKey, (typeof INTEGERS)[IntegerKey]]>) {
     const name = prefix + suffix;
     const def = defaults[key] ?? fallback;
-    const raw = env?.[name];
+    const raw = vars?.[name];
     config[key] = def;
     if (raw === undefined || raw === null || raw === '') continue;
     const value = Number(raw);
@@ -50,7 +57,7 @@ export function readPoolConfig(env = {}, { prefix = 'POOL_', defaults = {} } = {
 
   const [suffix, fallback, min, max] = RATIO;
   config.busyRatio = defaults.busyRatio ?? fallback;
-  const ratioRaw = env?.[prefix + suffix];
+  const ratioRaw = vars?.[prefix + suffix];
   if (ratioRaw !== undefined && ratioRaw !== null && ratioRaw !== '') {
     const ratio = Number(ratioRaw);
     if (Number.isFinite(ratio) && ratio >= min && ratio <= max) config.busyRatio = ratio;
@@ -58,21 +65,26 @@ export function readPoolConfig(env = {}, { prefix = 'POOL_', defaults = {} } = {
   }
 
   config.location = defaults.location;
-  const location = env?.[`${prefix}LOCATION`];
+  const location = vars?.[`${prefix}LOCATION`];
   if (location) {
-    if (LOCATION_HINTS.includes(location)) config.location = location;
+    if (typeof location === 'string' && LOCATION_HINTS.includes(location)) config.location = location;
     else warnings.push(`${prefix}LOCATION=${JSON.stringify(location)} is not one of ${LOCATION_HINTS.join(', ')}; ignored`);
   }
 
   // More attempts than objects would only retry the same busy objects.
   config.maxAttempts = Math.min(config.maxAttempts, config.size);
-  config.warnings = warnings;
   return Object.freeze(config);
 }
 
+export interface PoolConfigRow {
+  name: string;
+  value: unknown;
+  meaning: string;
+}
+
 /** The settings as rows for docs and startup logs: var, value, meaning. */
-export function describePoolConfig(config, { prefix = 'POOL_' } = {}) {
-  const rows = Object.entries(INTEGERS).map(([key, [suffix, , , , meaning]]) => ({ name: prefix + suffix, value: config[key], meaning }));
+export function describePoolConfig(config: PoolConfig, { prefix = 'POOL_' }: { prefix?: string | undefined } = {}): PoolConfigRow[] {
+  const rows: PoolConfigRow[] = (Object.entries(INTEGERS) as Array<[IntegerKey, (typeof INTEGERS)[IntegerKey]]>).map(([key, [suffix, , , , meaning]]) => ({ name: prefix + suffix, value: config[key], meaning }));
   rows.push({ name: prefix + RATIO[0], value: config.busyRatio, meaning: RATIO[4] });
   rows.push({ name: `${prefix}LOCATION`, value: config.location ?? '(none)', meaning: 'where pool objects are created; put it near your MongoDB region' });
   return rows;

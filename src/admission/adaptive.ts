@@ -1,0 +1,151 @@
+/**
+ * Adaptive concurrency: finds how many operations the database serves well at once, from what it
+ * observes, and moves the admission limit there (AIMD with a latency signal).
+ *
+ * - Every operation reports its latency and whether it failed with an overload-type error (a
+ *   timeout, a pool checkout timeout, a throttling or "too many connections" error).
+ * - Per window (`windowMs` or `minSamples`), the controller compares the window's latency (p90)
+ *   with a slowly moving baseline (the best recent latency, decaying upward so it can follow a
+ *   database that got slower for good):
+ *     overload errors, or p90 > baseline * tolerance  → decrease: limit * backoff (multiplicative)
+ *     healthy and the limit was actually used         → increase: limit + step (additive)
+ *     otherwise                                        → hold
+ * - After a decrease it waits `cooldownMs` before it may increase again (hysteresis), and the limit
+ *   always stays within [min, max]. It never grows while traffic is too low to have tested it.
+ *
+ * Complexity: observe() is amortized O(1); each window costs O(n log n) for the p90 over its n
+ * samples (n is about `minSamples`). Memory O(n).
+ */
+
+export interface AdaptiveLimitOptions {
+  /** Starting limit. Default 8. */
+  initial?: number | undefined;
+  /** Lowest limit. Default 1. */
+  min?: number | undefined;
+  /** Highest limit. Default 64. */
+  max?: number | undefined;
+  /** Additive increase per healthy window. Default 1. */
+  step?: number | undefined;
+  /** Multiplicative decrease factor. Default 0.7. */
+  backoff?: number | undefined;
+  /** p90 may reach baseline × tolerance before it counts as overload. Default 2. */
+  tolerance?: number | undefined;
+  /** Window length, in ms. Default 1000. */
+  windowMs?: number | undefined;
+  /** A window also closes after this many samples. Default 20. */
+  minSamples?: number | undefined;
+  /** No increase for this long after a decrease, in ms. Default 5000. */
+  cooldownMs?: number | undefined;
+  /** How fast the baseline may drift upward per window. Default 0.02. */
+  baselineDecay?: number | undefined;
+  /** Called when the limit changes. */
+  onChange?: ((limit: number, info: { p90: number; baseline: number }) => void) | null | undefined;
+  /** Clock (tests). */
+  now?: (() => number) | undefined;
+}
+
+export interface AdaptiveSample {
+  latencyMs: number;
+  /** The operation failed because the database (or the way to it) was saturated. */
+  overloaded?: boolean | undefined;
+  /** Operations running when it started. */
+  inFlight?: number | undefined;
+}
+
+export class AdaptiveLimit {
+  /** The current limit. */
+  limit: number;
+  min: number;
+  /** The highest limit; a lease may lower it at run time. */
+  max: number;
+  private readonly step: number;
+  private readonly backoff: number;
+  private readonly tolerance: number;
+  private readonly windowMs: number;
+  private readonly minSamples: number;
+  private readonly cooldownMs: number;
+  private readonly baselineDecay: number;
+  private readonly onChange: AdaptiveLimitOptions['onChange'];
+  private readonly now: () => number;
+  private samples: number[] = [];
+  private overloads = 0;
+  private peakInFlight = 0;
+  private windowStart: number;
+  private baseline: number | null = null;
+  private lastDecrease = -Infinity;
+
+  constructor({ initial = 8, min = 1, max = 64, step = 1, backoff = 0.7, tolerance = 2, windowMs = 1000, minSamples = 20, cooldownMs = 5000, baselineDecay = 0.02, onChange = null, now = () => Date.now() }: AdaptiveLimitOptions = {}) {
+    if (!(min >= 1 && max >= min)) throw new Error('need 1 <= min <= max');
+    this.min = min;
+    this.max = max;
+    this.step = step;
+    this.backoff = backoff;
+    this.tolerance = tolerance;
+    this.windowMs = windowMs;
+    this.minSamples = minSamples;
+    this.cooldownMs = cooldownMs;
+    this.baselineDecay = baselineDecay;
+    this.onChange = onChange;
+    this.now = now;
+    this.limit = Math.min(max, Math.max(min, initial));
+    this.windowStart = now();
+  }
+
+  /** Lowers the ceiling, and the current limit with it (a smaller lease). O(1). */
+  capAt(max: number): void {
+    this.max = Math.max(this.min, max);
+    if (this.limit > this.max) this.limit = this.max;
+  }
+
+  /** Reports one finished operation and returns the current limit. Amortized O(1). */
+  observe({ latencyMs, overloaded = false, inFlight = 0 }: AdaptiveSample): number {
+    if (Number.isFinite(latencyMs) && latencyMs >= 0) this.samples.push(latencyMs);
+    if (overloaded) this.overloads += 1;
+    if (inFlight > this.peakInFlight) this.peakInFlight = inFlight;
+    const t = this.now();
+    if (this.samples.length >= this.minSamples || (t - this.windowStart >= this.windowMs && this.samples.length)) this.evaluate(t);
+    return this.limit;
+  }
+
+  private evaluate(t: number): void {
+    const sorted = this.samples.slice().sort((a, b) => a - b);
+    const p90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))] ?? 0;
+    const best = sorted[0] ?? 0;
+    // The baseline follows the best latency down at once, and up slowly.
+    const baseline = this.baseline == null ? best : Math.min(best, this.baseline * (1 + this.baselineDecay));
+    this.baseline = baseline;
+    const before = this.limit;
+    if (this.overloads > 0 || p90 > baseline * this.tolerance) {
+      this.limit = Math.max(this.min, Math.floor(this.limit * this.backoff));
+      this.lastDecrease = t;
+    } else if (t - this.lastDecrease >= this.cooldownMs && this.peakInFlight >= this.limit * 0.8) {
+      this.limit = Math.min(this.max, this.limit + this.step);
+    }
+    this.samples = [];
+    this.overloads = 0;
+    this.peakInFlight = 0;
+    this.windowStart = t;
+    if (this.limit !== before && this.onChange) this.onChange(this.limit, { p90, baseline });
+  }
+}
+
+/** Errors that mean "the database (or the way to it) is saturated", as opposed to a bad request. O(message length). */
+export function isOverloadError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { name?: unknown; code?: unknown; message?: unknown; hasErrorLabel?: (label: string) => boolean };
+  const name = String(e.name ?? '');
+  const code = Number(e.code);
+  const retryable = typeof e.hasErrorLabel === 'function' && e.hasErrorLabel('RetryableWriteError');
+  return (
+    name === 'MongoWaitQueueTimeoutError' || // pool checkout timed out
+    name === 'MongoServerSelectionError' ||
+    name === 'MongoNetworkTimeoutError' ||
+    name === 'OverloadError' ||
+    code === 50 || // MaxTimeMSExpired
+    code === 462 || // ingress request rate limit (Atlas Flex / shared tiers)
+    code === 91 || // shutdown in progress
+    code === 189 || // primary stepped down
+    /too many connections|rate limit|throttl/i.test(String(e.message ?? '')) ||
+    retryable
+  );
+}

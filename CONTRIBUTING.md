@@ -42,9 +42,12 @@ To try the example Worker against your own cluster, follow
   namespaces in `test/helpers.js` so tests run fast and without a network.
 - **Keep the invariants.** Read [docs/architecture.md](docs/architecture.md). In particular, a
   refusal must happen before any work runs, and an idle object must leave no sockets or timers.
-- **Update types and docs together.** A change to the public API updates `types/`,
-  `test/types/usage.ts`, the README, and `llms.txt`.
-- **Write plain JavaScript with JSDoc.** The source is ES modules and runs without a build step.
+- **Update docs with the API.** A change to the public API updates its TSDoc, `test/types/usage.ts`,
+  the README, the docs page, and `llms.txt`.
+- **Write strict TypeScript.** The source in `src/` is TypeScript 7 with the strictest settings
+  (`isolatedDeclarations`, `exactOptionalPropertyTypes`, `erasableSyntaxOnly`). `npm run build`
+  compiles it to `dist/`: ES modules, type declarations and source maps. Every export gets TSDoc:
+  what it does, its defaults, an example, and its time and memory cost.
 - **Follow the existing style.** Two-space indentation, single quotes, semicolons. See
   `.editorconfig`.
 

@@ -554,16 +554,25 @@ function llmsTxt() {
   return src.includes('## Optional') ? src.replace('## Optional', `${section}## Optional`) : `${src.trim()}\n\n${section}`;
 }
 
+/** Every .d.ts under dir, as paths relative to the repo, sorted. */
+function listDeclarations(dir) {
+  return readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.d.ts'))
+    .map((e) => join(e.parentPath ?? e.path, e.name).slice(root.length + 1))
+    .sort();
+}
+
 function llmsFull() {
   const readme = read('README.md').replace(/^<div align="center">[\s\S]*?<\/div>\s*---\s*/, '');
   const parts = [read('llms.txt').split('\n## ')[0].trim(), '', '---', '', '# README', '', readme.trim()];
   for (const d of docs) parts.push('', '---', '', `<!-- ${SITE}${d.path} -->`, '', d.markdown.trim());
   for (const g of guides) parts.push('', '---', '', `<!-- ${SITE}${g.path} -->`, '', g.markdown.trim());
   if (existsSync(join(root, 'content/faq.md'))) parts.push('', '---', '', `<!-- ${SITE}faq/ -->`, '', frontmatter(read('content/faq.md')).body.trim());
-  // The exact API, so an assistant writes code against real signatures.
-  for (const file of ['types/index.d.ts', 'types/admission.d.ts']) {
-    if (existsSync(join(root, file))) parts.push('', '---', '', `# API: ${file}`, '', '```ts', read(file).trim(), '```');
-  }
+  // The exact API, so an assistant writes code against real signatures: the generated declarations
+  // (run `npm run build` first; skipped with a warning when dist/ is missing).
+  const declarations = existsSync(join(root, 'dist')) ? listDeclarations(join(root, 'dist')) : [];
+  if (!declarations.length) console.warn('llms-full.txt: dist/ not built, so the API declarations are left out');
+  for (const file of declarations) parts.push('', '---', '', `# API: ${file}`, '', '```ts', read(file).replace(/\n\/\/# sourceMappingURL=.*$/m, '').trim(), '```');
   return `${parts.join('\n')}\n`;
 }
 

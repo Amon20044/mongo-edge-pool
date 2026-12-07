@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createOverflowRouter, routeWithOverflow, busyResponse, withLoad, stripPoolHeaders, parseLoad, LOAD_HEADER, BUSY_HEADER } from '../src/index.js';
+import { createOverflowRouter, routeWithOverflow, busyResponse, withLoad, stripPoolHeaders, parseLoad, LOAD_HEADER, BUSY_HEADER } from '../dist/index.js';
 
 const res = (headers) => new Response('{}', { headers });
 
