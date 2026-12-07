@@ -62,8 +62,21 @@ All notable changes to this project are listed here. The format follows
   transactions, idempotency, dynamic methods, placement and overload; workerd end-to-end routes for
   all of them and load runs (every one of 91,200 calls served across 6 runs, see Benchmarks).
 
+- **Priority lanes at the door.** Admin calls may use `adminReserve` (4) in-flight slots above the
+  limit, so they get into an object that user traffic has filled; `batch` and `background` stop
+  at 75% and 50% of it (`laneShares`).
+- **Deadlines reach MongoDB.** Reads get `maxTimeMS` from the time the caller still waits, so a
+  timed-out query stops on the server too.
+- **Idempotency keys in `db.batch` and transactions**, checked and stored in the same transaction.
+- **Streams resume.** A stream sorted by `_id` continues after the object holding its cursor
+  restarts or a page times out; other streams fail with `MongoEdgeCursorLost`.
+- Cursors also have the driver's `next()`, `hasNext()` and `close()`.
+- `maxReplyBytes` (30 MiB, under the 32 MiB Workers RPC limit) and `pageBytes` (4 MiB per page).
+
 ### Changed
 
+- Objects answer protocol versions 1 and 2, so a Worker of the previous release keeps working
+  during a gradual deployment.
 - Protocol version 2. Queries a 1.x Worker sends to a 2.x object (or the reverse) are refused with
   `MongoEdgeProtocolError`.
 - `find` and `aggregate` return cursors (thenable: `await` still gives an array).

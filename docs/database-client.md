@@ -108,7 +108,7 @@ const cursor = db.collection<Item>('items').find({ inStock: true }).sort({ price
 
 const page = await cursor;                 // 1. await it: an array, in one round trip
 const same = await cursor.toArray();       //    (the same)
-const first = await cursor.next();         // 2. the first document, or null (sends limit 1)
+const first = await cursor.next();         // 2. one at a time, like the driver: next(), hasNext(), close()
 
 for await (const doc of db.collection('logs').find({ day })) {   // 3. stream it in pages
   await handle(doc);
@@ -122,7 +122,13 @@ for await (const doc of db.collection('logs').find({ day })) {   // 3. stream it
 | Where the cursor lives | nowhere: the object reads it fully | in the object that opened it, closed after `cursorIdleMs` idle (default 30 s) |
 | Page size | — | `.batchSize(n)` or the client's `batchSize` (default 100) |
 
-Breaking out of a `for await` loop closes the server cursor at once. Chain methods available:
+Breaking out of a `for await` loop, or `close()`, closes the server cursor at once. If you read with `next()` and stop early, call `close()`, as with the driver; otherwise the object closes the cursor after `cursorIdleMs`.
+
+**If the object holding a stream restarts** (a deploy, an eviction) or a page times out, a stream
+sorted by `_id` alone (`.sort({ _id: 1 })` or `-1`) reopens after the last `_id` it delivered, on
+any object, with `skip` dropped and `limit` reduced: nothing is lost or repeated. Any other stream
+fails with `MongoEdgeCursorLost` (with `details.delivered`), because MongoDB cannot continue an
+arbitrary order exactly. Sort long streams by `_id` when you can. Chain methods available:
 `sort`, `limit`, `skip`, `project`, `hint`, `collation`, `comment`, `maxTimeMS`, `batchSize`,
 `allowDiskUse`, `min`, `max`, and any other by name with `.apply('returnKey', true)`.
 `.map(fn)` runs in your Worker, because a function cannot travel to the object.
@@ -154,6 +160,14 @@ const moved = await db.transaction(async (tx) => {
 
 Transactions need a replica set. Every Atlas cluster is one.
 
+## Deadlines
+
+Every call has a deadline (`timeoutMs`, default 10 s). It travels with the call: the object does not
+start work the caller will no longer wait for, and reads (`find`, `findOne`, `aggregate`, counts,
+`distinct`, `findOneAnd*`) get `maxTimeMS` set to the time left, so MongoDB stops them too. Your own
+`maxTimeMS` is kept when it is lower. Writes are never cut short: a write that times out may still
+apply, which is what idempotency keys are for.
+
 ## Idempotency keys
 
 A write that times out may or may not have run. Give it a key and it runs at most once:
@@ -165,7 +179,9 @@ await db.collection('orders').insertOne(order, { idempotencyKey: `order-${reques
 The object stores the key and the encoded result in the same transaction as the write
 (collection `mep_idempotency`, kept for `idempotencyTtlSec`, default one day, by a TTL index). A
 retry with the same key, even twenty at the same moment, returns the first result without writing
-again. A write with a key is never hedged or shared.
+again. Keys work on single calls, in `db.batch` (with or without `transaction: true`) and inside
+`db.transaction`, where the key is checked and stored in the same transaction. A write with a key
+is never hedged or shared.
 
 ## Batches
 
@@ -197,6 +213,31 @@ A full object refuses at once (nothing ran), so the call moves on in microsecond
 object tried is full does it wait, and the object bounds that queue (`waitQueue`, default 8 times
 its in-flight limit) and every wait (the call's deadline). Set `waitWhenFull: false` to fail at once
 with `MongoEdgeBusyError` instead. See [Algorithms](algorithms.md#routing-between-pool-objects).
+
+## Priority lanes
+
+Every call runs in a lane, set per client with `lane` (default `'user'`). Create one client per kind
+of traffic:
+
+```ts
+const app = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON }).db('shop');
+const admin = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, lane: 'admin' }).db('shop');
+const jobs = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, lane: 'background' }).db('shop');
+```
+
+Each pool object applies the lanes twice:
+
+| | At the door (calls in flight) | For a MongoDB connection (the gate) |
+|---|---|---|
+| `admin` | Up to `adminReserve` (4) above the object's limit: gets in when user calls have filled it | Strict priority, 2 reserved slots no other lane may use |
+| `user` | Up to the limit (`POOL_MAX_INFLIGHT`) | Weight 6 |
+| `batch` | Up to 75% of the limit | Weight 3 |
+| `background` | Up to 50% of the limit | Weight 1 |
+
+A low-priority call that is refused at the door spills to another object or waits, like any busy
+call; it never takes room user calls need. Change the shares with `laneShares` and the admin
+reserve with `adminReserve` in `defineMongoObject`; the lanes themselves with `lanes`
+([Admission control](admission.md)).
 
 ## Encoding
 
@@ -239,6 +280,10 @@ const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, c
 | `batch` | off | Micro-batching: `{ windowMs: 2, maxSize: 100, findById: true, inserts: false }`. |
 | `board` | off with a coordinator | Mirror the pool table into a MongoDB collection (`mep_pool`, one row per object). |
 | `deny` | `[]` | Methods to refuse. `watch` is always refused. |
+| `laneShares` | `{ batch: 0.75, background: 0.5 }` | The share of the in-flight limit each lane may use. |
+| `adminReserve` | `4` | In-flight calls above the limit that only strict lanes (admin) may use. |
+| `maxReplyBytes` | 30 MiB | The largest reply. Workers RPC carries at most 32 MiB; larger results fail with `MongoEdgeResultTooLarge` and should be streamed. |
+| `pageBytes` | 4 MiB | Target size of one streamed page (measured when `bson` is given). |
 | `codec` | Extended JSON | How arguments and results are encoded. Must match the client's. |
 
 The pool size, idle close and in-flight limit come from the object's environment through
@@ -274,7 +319,7 @@ Cheap to call per request: routing state lives once per isolate and binding.
 | `retryBudget` | 10% + 10/s | Caps overflow retries so a saturated pool cannot multiply its own load. |
 | `batchSize` | `100` | Documents per page when streaming a cursor. |
 | `waitUntil` | none | Pass `ctx.waitUntil` so warm-ups and shared hints outlive the response. |
-| `shareHints` | `true` | Share busy hints with other isolates in the same location through the Cache API. |
+| `shareHints` | `true` | Share busy hints with other isolates in the same data center through the Cache API. Cloudflare documents the Cache API for custom domains; on `workers.dev` and in dashboard previews it may do nothing, and then each isolate keeps its own hints. Nothing else changes. |
 | `analytics` | none | A Workers Analytics Engine dataset: one data point per call (latency, outcome, object). |
 | `consolidate` | `true` | Ask objects to share identical concurrent reads. |
 | `codec` | Extended JSON | Must match the objects'. |
@@ -323,8 +368,12 @@ Every error is a `MongoEdgeError`, so one `instanceof` catches them all.
 
 ## Limits
 
-- Collected cursors (`await`, `toArray`) return at most `maxDocuments`. Stream with `for await` for
-  more.
+- Collected cursors (`await`, `toArray`) return at most `maxDocuments` documents and
+  `maxReplyBytes` bytes. Stream with `for await` for more.
+- A stream resumes after its object restarts only when sorted by `_id`.
+- A Worker of the previous release (protocol 1) keeps working with objects of this release during a
+  gradual deployment. The reverse, a new Worker calling an old object, is refused: deploy both
+  together, or let objects update first.
 - Change streams and tailable cursors are not supported.
 - One Durable Object handles about 1,000 requests a second at most; raise `POOL_SIZE` for more.
 - A transaction runs in one object: its calls cannot spread over the pool.
