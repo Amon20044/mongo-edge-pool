@@ -54,6 +54,14 @@ export interface ServeOptions {
   admit?: boolean | undefined;
 }
 
+export interface TryRunOptions {
+  /**
+   * Admit up to this many more than `maxInFlight` (a bounded wait queue), for a caller that found
+   * every object full and chose to wait rather than fail. Default 0.
+   */
+  extra?: number | undefined;
+}
+
 export interface PoolHost<T> {
   /** The open client (opens it on demand). Call it inside serve() or run(). */
   client(): Promise<T>;
@@ -66,7 +74,12 @@ export interface PoolHost<T> {
    * reservation happen in the same synchronous step, so concurrent callers can never both pass a
    * check for the last slot. O(1).
    */
-  tryRun<R>(fn: (client: T) => Promise<R>): Promise<R> | null;
+  tryRun<R>(fn: (client: T) => Promise<R>, options?: TryRunOptions): Promise<R> | null;
+  /**
+   * Counts long-lived work that spans requests (an open cursor, an interactive transaction), so the
+   * idle close waits for it. Returns a release function; extra calls are ignored. O(1).
+   */
+  hold(): () => void;
   /** Closes the connection now; it reopens on the next use. */
   close(): Promise<void>;
   /** In-flight work, the limit, and the connection's opens and closes. */
@@ -134,8 +147,8 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
 
     run: (fn) => idle.run(async () => fn(await connection.get())),
 
-    tryRun<R>(fn: (client: T) => Promise<R>): Promise<R> | null {
-      if (idle.active >= maxInFlight) return null;
+    tryRun<R>(fn: (client: T) => Promise<R>, { extra = 0 }: TryRunOptions = {}): Promise<R> | null {
+      if (idle.active >= maxInFlight + Math.max(0, extra)) return null;
       idle.begin(); // reserved before any await
       return (async () => {
         try {
@@ -152,6 +165,16 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
     stats() {
       const { active, armed, closing } = idle.stats();
       return { active, limit: maxInFlight, idleTimerArmed: armed, closing, connection: connection.stats() };
+    },
+
+    hold() {
+      idle.begin();
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        idle.end();
+      };
     },
 
     get active() {

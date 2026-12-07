@@ -72,12 +72,12 @@ export class Gate {
    * Runs one database operation in `lane`. Rejects with {@link OverloadError} when the lane is over
    * its operations budget, its queue is full, or the wait ran out.
    */
-  async run<R>(lane: string, fn: () => Promise<R>, { cost = 1, signal = null, timeoutMs = null }: AcquireOptions = {}): Promise<R> {
+  async run<R>(lane: string, fn: () => Promise<R>, { cost = 1, signal = null, timeoutMs = null, patient = false }: AcquireOptions = {}): Promise<R> {
     if (this.buckets) {
       const t = this.buckets.take(lane, cost);
       if (!t.ok) throw new OverloadError(`lane ${lane}: over its operations budget`, { lane, retryAfterMs: Math.max(1000, t.waitMs), reason: 'rate' });
     }
-    const release = await this.admission.acquire(lane, { cost, signal, timeoutMs });
+    const release = await this.admission.acquire(lane, { cost, signal, timeoutMs, patient });
     const inFlight = this.admission.inFlight;
     const started = this.now();
     try {

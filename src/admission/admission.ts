@@ -86,6 +86,11 @@ export interface AcquireOptions {
   signal?: AbortSignal | null | undefined;
   /** A shorter wait than the lane's `maxWaitMs`. */
   timeoutMs?: number | null | undefined;
+  /**
+   * Wait in the queue even while a standing queue exists (skip the CoDel refusal). For callers that
+   * already know every alternative is full; the deadline (`timeoutMs`) still bounds the wait.
+   */
+  patient?: boolean | undefined;
 }
 
 class Waiter {
@@ -227,14 +232,14 @@ export class PriorityAdmission {
    * operation ends). Rejects with OverloadError when the lane's queue is full or the wait ran out,
    * or with the signal's reason when aborted.
    */
-  acquire(laneName: string, { cost = 1, signal = null, timeoutMs = null }: AcquireOptions = {}): Promise<Release> {
+  acquire(laneName: string, { cost = 1, signal = null, timeoutMs = null, patient = false }: AcquireOptions = {}): Promise<Release> {
     const lane = this.lane(laneName);
     const c = Math.max(1, Math.min(cost, this.limit));
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'));
     // Nobody of this lane waits before it, and there is room: start now.
     lane.queue.dropWhile((w) => w.done);
     if (!lane.queue.length && this.canStart(lane, c)) return Promise.resolve(this.start(lane, c, 0));
-    if (this.refuseOnDelay && this.delay.overloaded()) {
+    if (this.refuseOnDelay && !patient && this.delay.overloaded()) {
       lane.stats.rejected += 1;
       return Promise.reject(new OverloadError(`lane ${lane.name}: a standing queue has formed`, { lane: lane.name, retryAfterMs: this.retryAfter(lane), reason: 'queue delay' }));
     }

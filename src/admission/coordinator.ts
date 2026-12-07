@@ -138,6 +138,13 @@ export interface LeaseClientOptions {
   gate?: Gate | undefined;
   /** Renew when the lease has less than this left, in ms. Default 10000. */
   renewBeforeMs?: number | undefined;
+  /**
+   * When the coordinator cannot be reached: keep serving with the last lease until it expires, then
+   * with `permits` (default 1), and try again after `retryMs` (default 1000, doubling to 30000).
+   * The global budget is then exceeded by at most `permits` per object, never by a full pool.
+   * false makes ensure() throw instead. Default on.
+   */
+  failOpen?: { permits?: number | undefined; retryMs?: number | undefined } | false | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
 }
@@ -146,8 +153,9 @@ type HeldLease = Grant & { ttlMs: number };
 
 /**
  * Holds a pool object's lease and keeps its gate's limit within it. Call `ensure()` before work: it
- * renews or re-grants when the lease is near its end, and is O(1) with no network call otherwise.
- * Concurrent calls share one renewal (single flight).
+ * is O(1) with no network call while the lease has time left. Near the end it renews in the
+ * background (the caller keeps the current lease); only with no valid lease does it wait. Concurrent
+ * calls share one renewal (single flight). If the coordinator fails, it fails open (see `failOpen`).
  *
  * ```ts
  * const lease = new LeaseClient({ coordinator: env.DB_COORDINATOR.get(id), executor: 'pool-1', want: 8, gate });
@@ -160,40 +168,75 @@ export class LeaseClient {
   private readonly want: number;
   private readonly gate: Gate | undefined;
   private readonly renewBeforeMs: number;
+  private readonly failOpen: { permits: number; retryMs: number } | null;
   private readonly now: () => number;
   private lease: HeldLease | null = null;
   private pending: Promise<HeldLease | null> | null = null;
+  private failures = 0;
+  private retryAt = -Infinity;
+  private lastError: unknown = null;
 
-  constructor({ coordinator, executor, want, gate, renewBeforeMs = 10000, now = () => Date.now() }: LeaseClientOptions) {
+  constructor({ coordinator, executor, want, gate, renewBeforeMs = 10000, failOpen = {}, now = () => Date.now() }: LeaseClientOptions) {
     this.coordinator = coordinator;
     this.executor = executor;
     this.want = want;
     this.gate = gate;
     this.renewBeforeMs = renewBeforeMs;
+    this.failOpen = failOpen === false ? null : { permits: Math.max(1, Math.floor(failOpen.permits ?? 1)), retryMs: Math.max(1, failOpen.retryMs ?? 1000) };
     this.now = now;
   }
 
-  /** The current lease, renewed or re-granted when it is near its end. */
+  /** True while the coordinator could not be reached and the object runs on a fallback. */
+  get degraded(): boolean {
+    return this.failures > 0;
+  }
+
+  /** The last coordinator error while degraded, else null. */
+  get error(): unknown {
+    return this.failures > 0 ? this.lastError : null;
+  }
+
+  /** The current lease. Renews or re-grants near its end; waits only when no valid lease is held. */
   async ensure(): Promise<HeldLease | null> {
     const t = this.now();
-    if (this.lease && this.lease.expiresAt - t > this.renewBeforeMs) return this.lease;
-    this.pending ??= (async () => {
-      try {
-        if (this.lease && (await this.coordinator.renew(this.executor, this.lease.epoch))) {
-          this.lease = { ...this.lease, expiresAt: this.now() + this.lease.ttlMs };
-        } else {
-          const g = await this.coordinator.grant(this.executor, this.want);
-          this.lease = { ...g, ttlMs: g.expiresAt - this.now() };
-          // At least one slot so the admin lane always progresses; the coordinator's budget is a
-          // ceiling on the sum, and one slot per executor is part of sizing it.
-          this.gate?.capAt(Math.max(1, g.granted));
-        }
-      } finally {
-        this.pending = null;
-      }
+    const valid = this.lease !== null && this.lease.expiresAt > t;
+    if (valid && (this.lease as HeldLease).expiresAt - t > this.renewBeforeMs) return this.lease;
+    if (t < this.retryAt) return valid ? this.lease : null; // backing off after a failure
+    const renewal = (this.pending ??= this.renew());
+    if (valid) {
+      renewal.catch(() => undefined); // off the request path: the current lease still holds
       return this.lease;
-    })();
-    return this.pending;
+    }
+    return renewal;
+  }
+
+  private async renew(): Promise<HeldLease | null> {
+    try {
+      if (this.lease && this.lease.expiresAt > this.now() && (await this.coordinator.renew(this.executor, this.lease.epoch))) {
+        this.lease = { ...this.lease, expiresAt: this.now() + this.lease.ttlMs };
+      } else {
+        const g = await this.coordinator.grant(this.executor, this.want);
+        this.lease = { ...g, ttlMs: g.expiresAt - this.now() };
+        // At least one slot so the admin lane always progresses; the coordinator's budget is a
+        // ceiling on the sum, and one slot per executor is part of sizing it.
+        this.gate?.capAt(Math.max(1, g.granted));
+      }
+      this.failures = 0;
+      this.lastError = null;
+      this.retryAt = -Infinity;
+      return this.lease;
+    } catch (error) {
+      if (!this.failOpen) throw error;
+      this.failures += 1;
+      this.lastError = error;
+      this.retryAt = this.now() + Math.min(30_000, this.failOpen.retryMs * 2 ** Math.min(this.failures - 1, 15));
+      if (this.lease && this.lease.expiresAt > this.now()) return this.lease;
+      this.lease = null;
+      this.gate?.capAt(this.failOpen.permits);
+      return null;
+    } finally {
+      this.pending = null;
+    }
   }
 
   /** Returns the lease to the coordinator. */
