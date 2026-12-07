@@ -293,7 +293,8 @@
     const awake = all.filter((o) => o.state !== 'asleep').length;
     const conns = all.reduce((n, o) => n + connectionsOf(o), 0);
     const users = Math.round(rate * 42);
-    $('m-users').textContent = nf.format(users);
+    $('m-users').textContent = nf.format(rate);
+    $('m-users-s').textContent = rate > 0 ? `about ${nf.format(users)} users online` : 'no traffic';
     $('m-awake').textContent = String(awake);
     $('m-awake-s').textContent = awake === 0 ? 'nothing billed' : `of ${SIZE} + admin lane`;
     $('m-conn').textContent = String(conns);

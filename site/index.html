@@ -3,26 +3,101 @@
 <main id="main">
   <section class="wrap hero">
     <a class="pill" href="https://www.npmjs.com/package/mongo-edge-pool"><span class="dot"></span><b>v{{VERSION}}</b> on npm · MIT · zero dependencies</a>
-    <h1>MongoDB on Cloudflare Workers, <em>without the cold connections.</em></h1>
-    <p class="sub">MEP keeps a small pool of warm MongoDB connections inside Durable Objects. It wakes more only when traffic needs them, and puts them to sleep when traffic stops, so you pay for what you use.</p>
+    <h1>Connection pooling for MongoDB <em>on Cloudflare Workers.</em></h1>
+    <p class="sub">Workers can't keep a database connection between requests, so every request connects again. MEP keeps a few connections warm in Durable Objects and shares them: faster queries, a fixed number of connections, and nothing running when traffic stops.</p>
     <div class="row">
       <a class="btn solid" href="#get-started">{{ICON:rocket}}Get started</a>
       <a class="btn" href="https://github.com/Amon20044/mongo-edge-pool" data-star>{{ICON:star}}Star on GitHub<span class="count" data-stars hidden></span></a>
     </div>
     <div class="cmd"><span><span class="p">$</span>npm i mongo-edge-pool mongodb</span><button type="button" class="copy" data-copy-text="npm i mongo-edge-pool mongodb" aria-label="Copy the install command">{{ICON:copy}}</button></div>
-    <div class="meta">
-      <span>{{ICON:zap}}Workers</span>
-      <span>{{ICON:boxes}}Durable Objects</span>
-      <span>{{ICON:leaf}}MongoDB driver and Mongoose</span>
-      <span>{{ICON:file-code}}TypeScript types</span>
+  </section>
+
+  <section class="wrap section" id="problem" aria-labelledby="problem-title">
+    <div class="section-head">
+      <h2 id="problem-title">Serverless and MongoDB don't mix by default.</h2>
+      <p class="lead">A Worker forgets everything between requests, including its database connection. That costs you twice.</p>
+    </div>
+    <div class="problems">
+      <article class="panel problem">
+        <figure aria-hidden="true">
+          <svg viewBox="0 0 520 150" fill="none">
+            <g font-family="var(--mono)" font-size="11.5">
+              <rect x="10" y="44" width="70" height="34" rx="7" fill="color-mix(in srgb, var(--slate) 22%, var(--panel))"/><text x="45" y="65" text-anchor="middle" fill="var(--fg)">TCP</text>
+              <rect x="84" y="44" width="110" height="34" rx="7" fill="color-mix(in srgb, var(--slate) 22%, var(--panel))"/><text x="139" y="65" text-anchor="middle" fill="var(--fg)">TLS</text>
+              <rect x="198" y="44" width="110" height="34" rx="7" fill="color-mix(in srgb, var(--slate) 22%, var(--panel))"/><text x="253" y="65" text-anchor="middle" fill="var(--fg)">sign in</text>
+              <rect x="312" y="44" width="96" height="34" rx="7" fill="color-mix(in srgb, var(--slate) 22%, var(--panel))"/><text x="360" y="65" text-anchor="middle" fill="var(--fg)">find server</text>
+              <rect x="412" y="44" width="98" height="34" rx="7" fill="color-mix(in srgb, var(--green) 30%, var(--panel))" stroke="var(--green)"/><text x="461" y="65" text-anchor="middle" fill="var(--fg)">your query</text>
+            </g>
+            <path d="M10 100h398" stroke="var(--rose)" stroke-width="1.5"/><path d="M10 95v10M408 95v10" stroke="var(--rose)" stroke-width="1.5"/>
+            <text x="209" y="124" text-anchor="middle" font-size="12.5" fill="var(--rose)">wasted on every request</text>
+            <text x="461" y="124" text-anchor="middle" font-size="12.5" fill="var(--fg-muted)">the useful part</text>
+          </svg>
+        </figure>
+        <h3>Every request connects from scratch <span class="tip" tabindex="0" role="note" data-tip="Cloudflare measured about 300 ms of connection setup per request for MongoDB from a Worker without reuse, and about 35 ms per query on a reused connection.">{{ICON:info}}</span></h3>
+        <p>Before your query runs, the Worker opens a socket, sets up TLS, signs in and finds the right server. That's often a few hundred milliseconds.</p>
+      </article>
+      <article class="panel problem">
+        <figure aria-hidden="true">
+          <svg viewBox="0 0 520 150" fill="none">
+            <g fill="var(--panel)" stroke="var(--orange)">
+              <rect x="20" y="8" width="64" height="22" rx="6"/><rect x="20" y="36" width="64" height="22" rx="6"/><rect x="20" y="64" width="64" height="22" rx="6"/><rect x="20" y="92" width="64" height="22" rx="6"/><rect x="20" y="120" width="64" height="22" rx="6"/>
+            </g>
+            <g font-family="var(--mono)" font-size="10.5" fill="var(--fg)" text-anchor="middle"><text x="52" y="23">worker</text><text x="52" y="51">worker</text><text x="52" y="79">worker</text><text x="52" y="107">worker</text><text x="52" y="135">worker</text></g>
+            <g stroke="var(--rose)" stroke-width="1.2" opacity=".75">
+              <path d="M84 16C250 16 280 70 400 72M84 22C250 22 280 72 400 74M84 44C250 44 280 72 400 75M84 50C250 50 280 74 400 76M84 72h316M84 78h316M84 100C250 100 280 78 400 78M84 106C250 106 280 80 400 80M84 128C250 128 280 82 400 82M84 134C250 134 280 84 400 84"/>
+            </g>
+            <ellipse cx="450" cy="56" rx="44" ry="12" fill="color-mix(in srgb, var(--green) 14%, var(--panel))" stroke="var(--green)"/>
+            <path d="M406 56v42c0 7 20 12 44 12s44-5 44-12V56" fill="color-mix(in srgb, var(--green) 14%, var(--panel))" stroke="var(--green)"/>
+            <text x="450" y="90" text-anchor="middle" font-size="11.5" fill="var(--fg)" font-family="var(--mono)">MongoDB</text>
+            <text x="450" y="134" text-anchor="middle" font-size="12" fill="var(--rose)">connection limit</text>
+          </svg>
+        </figure>
+        <h3>Connections grow with your traffic <span class="tip" tabindex="0" role="note" data-tip="Atlas limits connections by tier, for example 1,500 on M10. The MongoDB driver also opens two monitoring connections per replica-set member, per client.">{{ICON:info}}</span></h3>
+        <p>Scaling Workers doesn't scale your database. Each Worker copy opens its own connections, until the cluster hits its limit and starts refusing them.</p>
+      </article>
     </div>
   </section>
 
-  <section class="wrap" aria-labelledby="scene-title">
+  <section class="wrap section" id="solution" aria-labelledby="solution-title">
+    <div class="section-head">
+      <h2 id="solution-title">MEP connects once and shares it.</h2>
+      <p class="lead">Your Worker sends database work to a small pool of Durable Objects. Each one keeps a connection open and serves many requests with it.</p>
+    </div>
+    <div class="shell vs" role="table" aria-label="Without MEP compared with MEP">
+      <div class="vs-row vs-head" role="row"><span role="columnheader"></span><span role="columnheader">Without MEP</span><span role="columnheader">With MEP</span></div>
+      <div class="vs-row" role="row">
+        <span class="vs-k" role="rowheader">Each request</span>
+        <span role="cell"><span class="tl"><i class="setup" style="width:78%"></i><i class="q" style="width:12%"></i></span>Connect, then query</span>
+        <span role="cell"><span class="tl"><i class="q" style="width:12%"></i></span>Query on an open connection</span>
+      </div>
+      <div class="vs-row" role="row">
+        <span class="vs-k" role="rowheader">Connections</span>
+        <span role="cell">{{ICON:trending-up}}Grow with every Worker copy</span>
+        <span role="cell">{{ICON:check}}Fixed by the pool size <span class="tip" tabindex="0" role="note" data-tip="At most (objects) × (8 + 2 × replica-set members). Four objects on a three-member replica set: 56.">{{ICON:info}}</span></span>
+      </div>
+      <div class="vs-row" role="row">
+        <span class="vs-k" role="rowheader">More traffic</span>
+        <span role="cell">{{ICON:circle-slash}}More connections, then errors</span>
+        <span role="cell">{{ICON:check}}Wakes the next object only when one is full</span>
+      </div>
+      <div class="vs-row" role="row">
+        <span class="vs-k" role="rowheader">No traffic</span>
+        <span role="cell">{{ICON:minus}}Nothing to clean up, nothing reused</span>
+        <span role="cell">{{ICON:check}}Objects close and sleep, so they aren't billed</span>
+      </div>
+      <div class="vs-row" role="row">
+        <span class="vs-k" role="rowheader">Overload</span>
+        <span role="cell">{{ICON:circle-slash}}Timeouts while the request is half done</span>
+        <span role="cell">{{ICON:check}}Refused before it runs, then retried elsewhere</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap section" id="simulator" aria-labelledby="scene-title">
     <div class="shell scene-card">
       <div class="scene-top">
-        <strong id="scene-title">Watch it work</strong>
-        <span>Move the slider. Objects rise when they wake and sink when they sleep.</span>
+        <strong id="scene-title">Try it: drag the traffic slider</strong>
+        <span class="tip" tabindex="0" role="note" data-tip="A model of the real routing rules, sped up: here an idle object sleeps after 5 seconds instead of 60. Objects rise when they wake and sink when they sleep.">{{ICON:info}}</span>
         <span class="spacer"></span>
         <span class="key">
           <span><b style="background:var(--blue)"></b>serving</span>
@@ -49,7 +124,7 @@
         </div>
         <div class="panel readout">
           <div class="meters">
-            <div class="meter"><div class="k">{{ICON:users}}Users online</div><div class="v" id="m-users">0</div><div class="s" id="m-users-s">one request every 10 s</div></div>
+            <div class="meter"><div class="k">{{ICON:activity}}Requests/s</div><div class="v" id="m-users">0</div><div class="s" id="m-users-s">from all Workers</div></div>
             <div class="meter"><div class="k">{{ICON:boxes}}Objects awake</div><div class="v" id="m-awake">0</div><div class="s" id="m-awake-s">billed only while awake</div></div>
             <div class="meter"><div class="k">{{ICON:cable}}Connections</div><div class="v" id="m-conn">0</div><div class="s" id="m-conn-s"></div></div>
             <div class="meter"><div class="k">{{ICON:split}}Overflow</div><div class="v" id="m-over">0%</div><div class="s" id="m-over-s">served past pool-0</div></div>
@@ -57,89 +132,56 @@
           <div class="timing" id="timing" aria-live="polite"></div>
         </div>
       </div>
-      <p class="scene-note">A model of the real routing rules, sped up: an idle object sleeps after 5 seconds here instead of 60. Select <strong>Night</strong> to watch the pool empty.</p>
+      </div>
+  </section>
+
+  <section class="wrap section" id="advantages" aria-labelledby="adv-title">
+    <div class="section-head">
+      <h2 id="adv-title">What you get.</h2>
+    </div>
+    <div class="adv">
+      <article class="panel"><span class="adv-ic">{{ICON:zap}}</span><h3>Faster queries <span class="tip" tabindex="0" role="note" data-tip="Cloudflare measured about 300 ms of setup per request without reuse, and about 35 ms per query with a reused connection. Your numbers depend on the distance to your cluster.">{{ICON:info}}</span></h3><p>Requests skip the connection setup and go straight to the query.</p></article>
+      <article class="panel"><span class="adv-ic">{{ICON:layers}}</span><h3>Bounded connections <span class="tip" tabindex="0" role="note" data-tip="(POOL_SIZE + named objects) × (maxPoolSize + 2 × members). The default client options use maxPoolSize 8.">{{ICON:info}}</span></h3><p>Your cluster sees the same small number of connections, however far Workers scale.</p></article>
+      <article class="panel"><span class="adv-ic">{{ICON:moon}}</span><h3>Pay while busy <span class="tip" tabindex="0" role="note" data-tip="Illustrative: an object busy 6 hours a day is billed for about a quarter of the duration of one that never sleeps. Requests are billed separately.">{{ICON:info}}</span></h3><p>Extra objects wake only under load, and all of them sleep after a quiet minute.</p></article>
+      <article class="panel"><span class="adv-ic">{{ICON:shield-check}}</span><h3>Safe under load <span class="tip" tabindex="0" role="note" data-tip="A full object answers 503 before your handler runs. The Worker retries the same request, body included, on the next object.">{{ICON:info}}</span></h3><p>A full object refuses work before it runs, so retries are safe, even for writes.</p></article>
     </div>
   </section>
 
-  <section class="wrap section" id="numbers" aria-labelledby="numbers-title">
+  <section class="wrap section" id="benchmarks" aria-labelledby="bench-title">
     <div class="section-head">
-      <span class="eyebrow">What you get</span>
-      <h2 id="numbers-title">Faster requests, fewer connections, a smaller bill.</h2>
+      <h2 id="bench-title">Measured, not promised.</h2>
+      <p class="lead">The same query, run 64 at a time against a real MongoDB server: once by connecting per request, once through the MEP pool host.</p>
     </div>
-    <div class="stats">
-      <div class="panel stat"><div class="v">~35<small>ms</small></div><div class="k">per query on a warm connection</div><p>Cloudflare measured about 300 ms of connection setup per request without reuse, and about 35 ms on a warm connection.</p></div>
-      <div class="panel stat"><div class="v">75<small>%</small></div><div class="k">lower object bill</div><p>For an API busy 6 hours a day: objects sleep the other 18, and a sleeping object is not billed.</p></div>
-      <div class="panel stat"><div class="v">56</div><div class="k">connections, at most</div><p>Four objects on a three-member replica set. The number stays fixed however far your Workers scale.</p></div>
-      <div class="panel stat"><div class="v">40k<small>users</small></div><div class="k">online on 4 objects</div><p>Each object serves up to about 1,000 requests a second, and each user sends one every 10 seconds.</p></div>
-    </div>
-    <p class="stats-note">Latency from <a href="https://developers.cloudflare.com/workers/databases/third-party-integrations/mongodb/">Cloudflare's MongoDB guide</a>. The rest comes from the formulas in <a href="{{BASE}}docs/sizing-and-cost/">Sizing and cost</a> and Cloudflare's published limits and prices. Run the numbers for your own traffic in the <a href="#calculator">calculator</a> below, and see measured results in <a href="{{BASE}}docs/benchmarks/">Benchmarks</a>.</p>
-  </section>
-
-  <section class="wrap section" id="how-it-works" aria-labelledby="how-title">
-    <div class="section-head">
-      <span class="eyebrow">How it works</span>
-      <h2 id="how-title">Three rules. That's the whole idea.</h2>
-      <p class="lead">Workers can't keep a database connection between requests, and Hyperdrive doesn't support MongoDB. A Durable Object can. MEP turns a few of them into a pool.</p>
-    </div>
-    <div class="how">
-      <article class="panel">
-        <figure aria-hidden="true">
-          <svg viewBox="0 0 320 200" fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="20" y="78" width="72" height="44" rx="10" fill="var(--panel)" stroke="var(--border-strong)"/>
-            <text x="56" y="105" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg)">Worker</text>
-            <rect x="124" y="78" width="72" height="44" rx="10" fill="color-mix(in srgb, var(--blue) 12%, var(--panel))" stroke="var(--blue)"/>
-            <text x="160" y="105" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg)">pool-0</text>
-            <ellipse cx="264" cy="84" rx="30" ry="9" fill="color-mix(in srgb, var(--green) 14%, var(--panel))" stroke="var(--green)"/>
-            <path d="M234 84v32c0 5 13 9 30 9s30-4 30-9V84" fill="color-mix(in srgb, var(--green) 14%, var(--panel))" stroke="var(--green)"/>
-            <path d="M92 100h30" stroke="var(--fg-muted)" stroke-width="1.5"/>
-            <path d="M196 100h36" stroke="var(--green)" stroke-width="2.5" stroke-dasharray="1 6" class="flowline"/>
-            <text x="214" y="148" text-anchor="middle" font-size="11" fill="var(--fg-muted)">stays open</text>
-          </svg>
-        </figure>
-        <h3><span>01</span>Keep the connection warm</h3>
-        <p>Each object opens one MongoDB client and shares it with every request it serves.</p>
-      </article>
-      <article class="panel">
-        <figure aria-hidden="true">
-          <svg viewBox="0 0 320 200" fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="20" y="78" width="72" height="44" rx="10" fill="var(--panel)" stroke="var(--border-strong)"/>
-            <text x="56" y="105" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg)">Worker</text>
-            <rect x="150" y="34" width="80" height="40" rx="10" fill="color-mix(in srgb, var(--blue) 12%, var(--panel))" stroke="var(--blue)"/>
-            <text x="190" y="58" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg)">pool-0 full</text>
-            <rect x="150" y="126" width="80" height="40" rx="10" fill="color-mix(in srgb, var(--orange-2) 16%, var(--panel))" stroke="var(--orange-2)"/>
-            <text x="190" y="150" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg)">pool-1</text>
-            <path d="M92 92 146 60" stroke="var(--rose)" stroke-width="1.5" stroke-dasharray="4 4"/>
-            <path d="M92 108 146 140" stroke="var(--fg-muted)" stroke-width="1.5"/>
-            <text x="262" y="58" font-size="11" fill="var(--rose)">503</text>
-            <text x="246" y="150" font-size="11" fill="var(--fg-muted)">served</text>
-          </svg>
-        </figure>
-        <h3><span>02</span>Spill over only when busy</h3>
-        <p>Requests go to the first object. The next one wakes only while the ones before it are full.</p>
-      </article>
-      <article class="panel">
-        <figure aria-hidden="true">
-          <svg viewBox="0 0 320 200" fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="40" y="78" width="72" height="44" rx="10" fill="color-mix(in srgb, var(--blue) 12%, var(--panel))" stroke="var(--blue)"/>
-            <text x="76" y="105" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg)">awake</text>
-            <path d="M124 100h64" stroke="var(--fg-muted)" stroke-width="1.5" stroke-dasharray="2 6"/>
-            <text x="156" y="88" text-anchor="middle" font-size="11" fill="var(--fg-muted)">60 s quiet</text>
-            <rect x="200" y="78" width="72" height="44" rx="10" fill="var(--shell)" stroke="var(--sleep)" stroke-dasharray="4 4"/>
-            <text x="236" y="105" text-anchor="middle" font-size="12" font-family="var(--mono)" fill="var(--fg-muted)">asleep</text>
-            <text x="236" y="148" text-anchor="middle" font-size="11" fill="var(--green)">$0 while asleep</text>
-          </svg>
-        </figure>
-        <h3><span>03</span>Sleep when traffic stops</h3>
-        <p>After a quiet minute an object closes its connection and hibernates. A sleeping object costs nothing.</p>
-      </article>
+    <div class="shell bench">
+      <div class="panel bench-grid">
+        <div class="metric">
+          <div class="m-head"><span>Median latency</span><b>8× faster</b></div>
+          <div class="bar-row"><span>Connect per request</span><span class="b"><i class="slow" style="width:100%"></i></span><span class="n">28.3 ms</span></div>
+          <div class="bar-row"><span>MEP</span><span class="b"><i class="fast" style="width:12.4%"></i></span><span class="n">3.5 ms</span></div>
+        </div>
+        <div class="metric">
+          <div class="m-head"><span>Throughput</span><b>7× more</b></div>
+          <div class="bar-row"><span>Connect per request</span><span class="b"><i class="slow" style="width:14.2%"></i></span><span class="n">2,154/s</span></div>
+          <div class="bar-row"><span>MEP</span><span class="b"><i class="fast" style="width:100%"></i></span><span class="n">15,177/s</span></div>
+        </div>
+        <div class="metric">
+          <div class="m-head"><span>Open sockets at peak</span><b>13× fewer</b></div>
+          <div class="bar-row"><span>Connect per request</span><span class="b"><i class="slow" style="width:100%"></i></span><span class="n">128</span></div>
+          <div class="bar-row"><span>MEP</span><span class="b"><i class="fast" style="width:7.8%"></i></span><span class="n">10</span></div>
+        </div>
+        <div class="metric">
+          <div class="m-head"><span>As load rose 37 → 1,005 req/s</span><b>wakes in order</b></div>
+          <p class="m-text">Objects awake went from 1 to 4, and seconds after traffic stopped, none were awake and their connections were closed.</p>
+        </div>
+      </div>
+      <p class="bench-note">{{ICON:info}}<span>Local MongoDB 8.2 with no TLS, on one Apple M5 laptop, so connecting is as cheap as it gets. Over a real network with TLS, the gap is larger. <a href="{{BASE}}docs/benchmarks/">Method, all results and how to rerun them</a>.</span></p>
     </div>
   </section>
 
   <section class="wrap section" id="calculator" aria-labelledby="calc-title">
     <div class="section-head">
-      <span class="eyebrow">Calculator</span>
-      <h2 id="calc-title">How big a pool do you need?</h2>
-      <p class="lead">Tell it about your traffic. It shows the settings to use, the connections your cluster will see, and what the objects cost.</p>
+      <h2 id="calc-title">Size it for your traffic.</h2>
+      <p class="lead">Enter your peak. See the settings to use, the connections your cluster will see, and an estimate of what the objects cost.</p>
     </div>
     <div class="shell calc" data-calc>
       <div class="panel inputs">
@@ -154,7 +196,7 @@
         <div class="r"><span class="k">Objects awake at peak</span><span class="v" data-r="objects">0</span></div>
         <div class="r"><span class="k">Set <code>POOL_SIZE</code> to</span><span class="v" data-r="poolsize">0</span></div>
         <div class="r"><span class="k">MongoDB connections, at most</span><span class="v" data-r="conns">0</span></div>
-        <div class="r wide"><span class="k">Object duration per month, with MEP</span><span class="v" data-r="cost">$0</span><div class="bar"><i data-r="bar" style="width:30%"></i></div><span class="k" data-r="vs"></span></div>
+        <div class="r wide"><span class="k">Estimated object duration per month <span class="tip" tabindex="0" role="note" data-tip="An illustration from Cloudflare&#39;s published price, not a quote. Your bill also includes requests and depends on your plan.">{{ICON:info}}</span></span><span class="v" data-r="cost">$0</span><div class="bar"><i data-r="bar" style="width:30%"></i></div><span class="k" data-r="vs"></span></div>
         <details>
           <summary>How this is calculated</summary>
           <p>Requests per second = users ÷ seconds between requests. One object serves the lower of about 1,000 requests a second (Cloudflare's soft limit per object) and 64 × 0.85 ÷ the time in MongoDB. Connections = (<code>POOL_SIZE</code> + 1 admin object) × (8 + 2 × members). Duration is billed at $12.50 per million GB-s for 128 MB objects, before the 400,000 GB-s your plan includes; requests are billed separately. "Always on" means the same objects never sleep.</p>
@@ -165,9 +207,8 @@
 
   <section class="wrap section" id="get-started" aria-labelledby="start-title">
     <div class="section-head">
-      <span class="eyebrow">Get started</span>
-      <h2 id="start-title">Running in four steps.</h2>
-      <p class="lead">You need a Cloudflare account on the Workers Paid plan and a MongoDB connection string.</p>
+      <h2 id="start-title">Add it in four steps.</h2>
+      <p class="lead">Works with your existing Worker, the MongoDB driver and Mongoose. You need a Cloudflare account and a MongoDB connection string.</p>
     </div>
     <div class="start">
       <ol class="steps-list" data-steps>
@@ -230,20 +271,11 @@ npx wrangler secret put MONGODB_URI
 npx wrangler deploy</pre>
       </div>
     </div>
-  </section>
-
-  <section class="wrap section" id="ai-setup" aria-labelledby="ai-title">
-    <div class="shell prompt">
-      <div class="panel inner">
-        <div class="head">
-          <div>
-            <span class="eyebrow">Set it up with your AI</span>
-            <h2 id="ai-title" style="font-size:clamp(24px,3vw,30px);margin-top:8px">One prompt. Paste it into your coding agent.</h2>
-          </div>
-          <button type="button" class="btn solid" data-copy-target="ai-prompt">{{ICON:copy}}Copy prompt</button>
-        </div>
-        <p style="color:var(--fg-muted);font-size:14.5px">Works with Claude Code, Cursor, Copilot, Codex and others. It points the agent at the exact docs, so it doesn't guess.</p>
-        <textarea id="ai-prompt" readonly spellcheck="false" aria-label="Setup prompt for an AI coding agent">Add mongo-edge-pool (MEP) to this Cloudflare Workers project so it uses MongoDB through a pool of Durable Objects with warm connections.
+    <div class="panel ai-row" id="ai-setup">
+      <span class="adv-ic">{{ICON:bot}}</span>
+      <div><h3>Or let your AI agent do it</h3><p>One prompt for Claude Code, Cursor, Copilot or Codex. It points the agent at the exact docs, so it doesn't guess.</p></div>
+      <button type="button" class="btn solid" data-copy-target="ai-prompt">{{ICON:copy}}<span>Copy prompt</span></button>
+      <script type="text/plain" id="ai-prompt">Add mongo-edge-pool (MEP) to this Cloudflare Workers project so it uses MongoDB through a pool of Durable Objects with warm connections.
 
 Read these first and follow them exactly:
 - https://mep.heyamon.com/llms.txt (summary of the API and settings)
@@ -260,55 +292,13 @@ Do this:
 7. Don't hard-code the connection string. Tell me to run: npx wrangler secret put MONGODB_URI
 8. Add a /health route that returns the pool's Server-Timing, run the type check and tests, and show me the diff.
 
-Rules: keep the existing code style, don't add other dependencies, and don't open a MongoDB client in the Worker itself.</textarea>
-      </div>
-    </div>
-  </section>
-
-  <section class="wrap section" id="learn" aria-labelledby="learn-title">
-    <div class="section-head">
-      <span class="eyebrow">Learn</span>
-      <h2 id="learn-title">Start where you are.</h2>
-      <p class="lead">Plain guides for the ideas behind MEP, and reference docs when you need the details.</p>
-    </div>
-    <div class="levels">
-      <div class="panel level">
-        <span class="lvl beginner">New to this</span>
-        <h3>The basics</h3>
-        <p>What a pool is, why apps balance load, and why serverless and databases don't mix by default.</p>
-        <ul>
-          <li><a href="{{BASE}}learn/what-is-load-balancing/">What is load balancing? {{ICON:chevron-right}}</a></li>
-          <li><a href="{{BASE}}learn/what-is-connection-pooling/">What is connection pooling? {{ICON:chevron-right}}</a></li>
-          <li><a href="{{BASE}}faq/">Questions and answers {{ICON:chevron-right}}</a></li>
-        </ul>
-      </div>
-      <div class="panel level">
-        <span class="lvl intermediate">Building an app</span>
-        <h3>Use MongoDB on Workers</h3>
-        <p>Connect your Worker to MongoDB, fix "too many connections", and pick the right settings.</p>
-        <ul>
-          <li><a href="{{BASE}}learn/mongodb-on-cloudflare-workers/">Connect MongoDB to Workers {{ICON:chevron-right}}</a></li>
-          <li><a href="{{BASE}}learn/mongodb-too-many-connections-serverless/">Fix "too many connections" {{ICON:chevron-right}}</a></li>
-          <li><a href="{{BASE}}docs/frameworks/">Mongoose, Hono and Express {{ICON:chevron-right}}</a></li>
-        </ul>
-      </div>
-      <div class="panel level">
-        <span class="lvl advanced">Running in production</span>
-        <h3>Scale and operate</h3>
-        <p>How routing works, sizing and cost, deploys, monitoring and priority lanes for admin traffic.</p>
-        <ul>
-          <li><a href="{{BASE}}docs/architecture/">Architecture {{ICON:chevron-right}}</a></li>
-          <li><a href="{{BASE}}docs/sizing-and-cost/">Sizing and cost {{ICON:chevron-right}}</a></li>
-          <li><a href="{{BASE}}docs/admission/">Admission control {{ICON:chevron-right}}</a></li>
-        </ul>
-      </div>
+Rules: keep the existing code style, don't add other dependencies, and don't open a MongoDB client in the Worker itself.</script>
     </div>
   </section>
 
   <section class="wrap section" id="ecosystem" aria-labelledby="eco-title">
     <div class="shell eco">
       <div class="copy-side">
-        <span class="eyebrow">Pairs well with</span>
         <h3 id="eco-title">Lazy Layers: cache in front of MEP.</h3>
         <p>MEP makes each trip to MongoDB fast. <a href="https://layerscache.com">Lazy Layers</a> makes most of them unnecessary. It caches results in memory, Workers KV or Redis with one call, and stops a thousand requests from all missing the cache at once.</p>
         <ul>
@@ -337,9 +327,35 @@ Rules: keep the existing code style, don't add other dependencies, and don't ope
     </div>
   </section>
 
+  <section class="wrap section" id="learn" aria-labelledby="learn-title">
+    <div class="section-head row-head">
+      <div><h2 id="learn-title">New to this? Start here.</h2><p class="lead">Three short guides that explain the ideas behind MEP, no background needed.</p></div>
+      <a class="btn" href="{{BASE}}learn/">{{ICON:book-open}}All guides</a>
+    </div>
+    <div class="guides3">
+      <a class="panel guide-card" href="{{BASE}}learn/what-is-connection-pooling/">
+        <span class="g-ic">{{ICON:cable}}</span>
+        <b>What is connection pooling?</b>
+        <span>Why apps reuse database connections, explained with everyday examples.</span>
+        <span class="g-foot"><span class="lvl beginner">Beginner</span><span>{{ICON:arrow-right}}</span></span>
+      </a>
+      <a class="panel guide-card" href="{{BASE}}learn/mongodb-on-cloudflare-workers/">
+        <span class="g-ic">{{ICON:zap}}</span>
+        <b>Connect MongoDB to Cloudflare Workers</b>
+        <span>Every option, from a client per request to a pool, with working code.</span>
+        <span class="g-foot"><span class="lvl intermediate">Intermediate</span><span>{{ICON:arrow-right}}</span></span>
+      </a>
+      <a class="panel guide-card" href="{{BASE}}learn/mongodb-too-many-connections-serverless/">
+        <span class="g-ic">{{ICON:gauge}}</span>
+        <b>Fix "too many connections"</b>
+        <span>Why serverless apps hit MongoDB's connection limit, and how to stop it.</span>
+        <span class="g-foot"><span class="lvl intermediate">Intermediate</span><span>{{ICON:arrow-right}}</span></span>
+      </a>
+    </div>
+  </section>
+
   <section class="wrap section" id="faq" aria-labelledby="faq-title">
     <div class="section-head center">
-      <span class="eyebrow">FAQ</span>
       <h2 id="faq-title">Questions people ask first.</h2>
     </div>
     <div class="faq">

@@ -429,7 +429,7 @@ function guidePage(g) {
 ${html}
 ${faqItems.length ? `<h2 id="faq">Questions and answers<a class="h-anchor" href="#faq" aria-label="Link to this section">#</a></h2>\n<div class="faq">${g.faq.map((f) => `<details><summary>${escapeHtml(f.question)}</summary><div class="a">${escapeHtml(f.answer)}</div></details>`).join('')}</div>` : ''}
     </div>
-    ${related.length ? `<section class="related"><h2>Read next</h2><div class="cards">${related.map((o) => `<a class="card-link" href="${base}${o.path}"><small>${AUDIENCES.find(([k]) => k === o.audience)[1]}</small><b>${escapeHtml(o.h1)}</b><span>${escapeHtml(o.description)}</span></a>`).join('')}</div></section>` : ''}
+    ${related.length ? `<section class="related"><h2>Read next</h2><div class="cards">${related.map((o) => `<a class="card-link" href="${base}${o.path}"><b>${escapeHtml(o.h1)}</b><span>${escapeHtml(o.description)}</span><small>${AUDIENCES.find(([k]) => k === o.audience)[1]}</small></a>`).join('')}</div></section>` : ''}
     <div class="page-tools">
       <a href="${REPO}/edit/main/${g.source}">${icon('file-code')}Edit this page on GitHub</a>
       <a href="../${g.slug}.md">${icon('file-text')}View as Markdown</a>
@@ -445,8 +445,8 @@ function docsIndexPage() {
   const base = baseFor(path);
   searchIndex.push({ t: 'Documentation', u: path, s: 'Docs', x: 'Every MEP docs page: setup, architecture, sizing, operations and reference.' });
   const body = `<main id="main" class="wrap">
-  <header class="index-head"><span class="eyebrow">Documentation</span><h1>MEP docs</h1><p>Set up the pool, understand how it routes traffic, size it for your load, and run it in production.</p></header>
-  ${docGroups.map(([label, list]) => `<section class="section" style="padding-top:28px"><h2 class="eyebrow" style="margin-bottom:12px">${label}</h2><div class="index-grid">${list.map((d) => `<a class="card-link" href="${base}${d.path}"><b>${escapeHtml(d.navTitle)}</b><span>${escapeHtml(d.description)}</span></a>`).join('')}</div></section>`).join('')}
+  <header class="index-head"><h1>MEP docs</h1><p>Set up the pool, understand how it routes traffic, size it for your load, and run it in production.</p></header>
+  ${docGroups.map(([label, list]) => `<section class="section" style="padding-top:28px"><h2 class="group-title">${label}</h2><div class="index-grid">${list.map((d) => `<a class="card-link" href="${base}${d.path}"><b>${escapeHtml(d.navTitle)}</b><span>${escapeHtml(d.description)}</span></a>`).join('')}</div></section>`).join('')}
 </main>`;
   const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'CollectionPage', name: 'MEP documentation', url: SITE + path, hasPart: docs.map((d) => ({ '@type': 'TechArticle', headline: d.title, url: SITE + d.path })) }, breadcrumbs([[FULL_NAME, ''], ['Docs', path]])] };
   return page({ path, title: `Documentation · ${FULL_NAME}`, description: 'MEP documentation: get started, architecture, sizing and cost, frameworks, operations and admission control for MongoDB on Cloudflare Workers.', jsonLd, current: 'docs', body });
@@ -457,10 +457,10 @@ function learnIndexPage() {
   const base = baseFor(path);
   searchIndex.push({ t: 'Learn', u: path, s: 'Learn', x: 'Guides from what load balancing is to running MongoDB on Cloudflare Workers in production.' });
   const body = `<main id="main" class="wrap">
-  <header class="index-head"><span class="eyebrow">Learn</span><h1>Guides, from the basics up.</h1><p>Start with what a load balancer or a connection pool is, then build and run MongoDB on Cloudflare Workers.</p></header>
+  <header class="index-head"><h1>Guides, from the basics up.</h1><p>Start with what a load balancer or a connection pool is, then build and run MongoDB on Cloudflare Workers.</p></header>
   ${AUDIENCES.map(([key, label]) => {
     const list = guides.filter((g) => g.audience === key);
-    return list.length ? `<section class="section" style="padding-top:28px"><h2 class="eyebrow" style="margin-bottom:12px">${label}</h2><div class="index-grid">${list.map((g) => `<a class="card-link" href="${base}${g.path}"><small>${g.minutes} min read</small><b>${escapeHtml(g.h1)}</b><span>${escapeHtml(g.description)}</span></a>`).join('')}</div></section>` : '';
+    return list.length ? `<section class="section" style="padding-top:28px"><h2 class="group-title">${label}</h2><div class="index-grid">${list.map((g) => `<a class="card-link" href="${base}${g.path}"><b>${escapeHtml(g.h1)}</b><span>${escapeHtml(g.description)}</span><small>${g.minutes} min read</small></a>`).join('')}</div></section>` : '';
   }).join('')}
 </main>`;
   const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'CollectionPage', name: 'MEP guides', url: SITE + path, hasPart: guides.map((g) => ({ '@type': 'TechArticle', headline: g.title, url: SITE + g.path })) }, breadcrumbs([[FULL_NAME, ''], ['Learn', path]])] };
@@ -481,14 +481,14 @@ function faqPage() {
     .join('');
   const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'FAQPage', url: SITE + path, mainEntity: answerFaq(items) }, breadcrumbs([[FULL_NAME, ''], ['FAQ', path]])] };
   const body = `<main id="main" class="wrap" style="max-width:860px">
-  <header class="index-head"><span class="eyebrow">FAQ</span><h1>${escapeHtml(faq.title)}</h1><p>${escapeHtml(faq.description)}</p></header>
+  <header class="index-head"><h1>${escapeHtml(faq.title)}</h1><p>${escapeHtml(faq.description)}</p></header>
   ${groupsHtml}
 </main>`;
   return page({ path, title: `FAQ: MongoDB on Cloudflare Workers · MEP`, description: faq.description, jsonLd, current: 'faq', body });
 }
 
 const landing = {
-  title: 'MEP: MongoDB connection pooling for Cloudflare Workers',
+  title: 'MEP: Connection pooling for MongoDB on Cloudflare Workers',
   description: 'Use MongoDB from Cloudflare Workers with warm, pooled connections. MEP keeps connections open in Durable Objects, wakes more only under load, and sleeps when idle. Free, MIT, zero dependencies.',
 };
 
@@ -505,6 +505,7 @@ function landingPage() {
   const path = '';
   const base = './';
   searchIndex.push({ t: 'MEP: Mongo Edge Pool', u: './', s: 'Home', x: landing.description });
+  searchIndex.push({ t: 'Benchmarks: MEP vs connecting per request', u: '#benchmarks', s: 'Home', x: 'Median latency 28.3 ms to 3.5 ms, throughput 2,154 to 15,177 requests a second, 128 to 10 open sockets.' });
   searchIndex.push({ t: 'Pool calculator', u: '#calculator', s: 'Home', x: 'How many objects, which POOL_SIZE, how many MongoDB connections and what it costs for your traffic.' });
   searchIndex.push({ t: 'Set it up with your AI', u: '#ai-setup', s: 'Home', x: 'One copyable prompt for Claude Code, Cursor, Copilot or Codex that installs and wires MEP.' });
   const jsonLd = {
@@ -521,7 +522,6 @@ function landingPage() {
 function notFoundPage() {
   const base = process.env.BASE_PATH || '/';
   const body = `<main id="main" class="wrap notfound">
-  <span class="eyebrow">404</span>
   <h1 style="font-size:40px">This page doesn't exist.</h1>
   <p style="color:var(--fg-muted)">It may have moved when the docs were reorganized. Try search, or start from the docs.</p>
   <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center"><a class="btn solid" href="${base}docs/">${icon('book-open')}Documentation</a><button type="button" class="btn" data-search-open>${icon('search')}Search</button></div>
