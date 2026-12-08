@@ -277,3 +277,31 @@ test('an object grows its connections under load inside its lease, and reports r
   assert.equal(table.unit, 'connections');
   assert.ok(table.granted <= 60);
 });
+
+test('cells: POOL_CELLS splits POOL_MAX_CONNECTIONS, each cell leases only its part, together never more', async () => {
+  const config = readPoolConfig({ POOL_MAX_CONNECTIONS: '400', POOL_CELLS: '4', POOL_SIZE: '8' });
+  assert.deepEqual({ cells: config.cells, cellConnections: config.cellConnections, warnings: config.warnings }, { cells: 4, cellConnections: 100, warnings: [] });
+  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '400' }).cellConnections, 400, 'one cell: the whole budget');
+  assert.match(readPoolConfig({ POOL_MAX_CONNECTIONS: '40', POOL_CELLS: '8', POOL_SIZE: '4' }).warnings.join(), /leaves 5 connections per cell/);
+  assert.equal(readPoolConfig({ POOL_CELLS: '65' }).cells, 1, 'out of range: the default, with a warning');
+
+  const seen = { peak: 0, clients: [] };
+  const P = defineMongoObject({ base: class {}, MongoClient: cmapClient(4, seen), beatMs: 5 });
+  const pool = poolNamespace(P, { MONGODB_URI: 'mongodb://x', POOL_MAX_CONNECTIONS: '60', POOL_SIZE: '2', POOL_CELLS: '2' });
+  const cellReq = (base, slot) => ({ ...req(slot), from: { pool: 'mongo', slot, base, cells: 2 } });
+  const a = pool.get(pool.idFromName('mongo-e-1'));
+  const b = pool.get(pool.idFromName('mongo-e-c1-1'));
+  for (let round = 0; round < 30; round += 1) {
+    const replies = await Promise.all([...Array.from({ length: 30 }, () => a.execute(cellReq('mongo-e', 1))), ...Array.from({ length: 30 }, () => b.execute(cellReq('mongo-e-c1', 1)))]);
+    assert.ok(replies.every((r) => r.ok || r.busy), JSON.stringify(replies.find((r) => !r.ok && !r.busy)));
+    await sleep(6);
+  }
+  const t0 = (await pool.get(pool.idFromName('mongo-e-0')).stats()).pool;
+  const t1 = (await pool.get(pool.idFromName('mongo-e-c1-0')).stats()).pool;
+  assert.deepEqual([t0.budget, t1.budget], [30, 30], 'each cell coordinator holds half the budget');
+  assert.ok(t0.granted <= 30 && t1.granted <= 30 && t0.granted + t1.granted <= 60, `granted ${t0.granted} + ${t1.granted}`);
+  const sa = (await a.stats()).clusters[0];
+  const sb = (await b.stats()).clusters[0];
+  assert.ok(sa.connections.limit > 8 || sb.connections.limit > 8, 'objects still grow inside their cell');
+  assert.ok(sa.maxPoolSize <= 13 && sb.maxPoolSize <= 13, `planned inside the cell's 30 (maxPoolSize ${sa.maxPoolSize})`);
+});

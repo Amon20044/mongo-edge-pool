@@ -405,13 +405,14 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     // With POOL_MAX_CONNECTIONS and coordination, pool-0 shares the budget live: each object may grow
     // to a generous ceiling, and its lease keeps the pool inside the budget. Without coordination the
     // budget can only be split statically (planConnections). Without a budget: 8, as before.
-    const leased = config.maxConnections > 0 && coordOpts !== null;
-    const plan = leased ? planElastic({ maxConnections: config.maxConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers, objectConnections: typeof requested === 'number' ? requested : config.objectConnections }) : null;
+    // With cells (POOL_CELLS), an object plans inside its cell's part of the budget.
+    const leased = config.cellConnections > 0 && coordOpts !== null;
+    const plan = leased ? planElastic({ maxConnections: config.cellConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers, objectConnections: typeof requested === 'number' ? requested : config.objectConnections }) : null;
     const maxPoolSize =
       typeof requested === 'number' ? requested
       : plan ? plan.maxPoolSize
       : config.objectConnections > 0 ? config.objectConnections
-      : config.maxConnections > 0 ? planConnections({ maxConnections: config.maxConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize
+      : config.cellConnections > 0 ? planConnections({ maxConnections: config.cellConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize
       : 8;
     const start = Math.min(8, maxPoolSize);
     const elastic = maxPoolSize > start;
@@ -753,10 +754,13 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private poolNs: NamespaceLike<unknown> | null | undefined = undefined;
     /** The pool table, hosted when this object is object 0 (or is sent heartbeats). */
     private table: CoordinatorTable | null = null;
+    /** POOL_CELLS as this object reads it: the budget split it plans and leases with. */
+    private readonly cells: number;
 
     constructor(ctx: unknown, env: Env) {
       super(ctx, env);
       this.vars = env ?? {};
+      this.cells = readPoolConfig(this.vars).cells;
       this.storage = ((ctx as { storage?: StorageLike } | null)?.storage ?? null) as StorageLike | null;
       const wu = (ctx as { waitUntil?: (p: Promise<unknown>) => void } | null)?.waitUntil;
       this.keepAlive = typeof wu === 'function' ? wu.bind(ctx) : null;
@@ -906,7 +910,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     }
 
     /** Common entry: version, cluster, deadline. Returns the runtime, or a reply to send at once. */
-    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number; base?: string | undefined } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
+    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number; base?: string | undefined; cells?: number | undefined } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
       if (!request || typeof request.v !== 'number' || request.v < MIN_PROTOCOL_VERSION || request.v > PROTOCOL_VERSION) {
         return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not between ${MIN_PROTOCOL_VERSION} and ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: this.load(null) } };
       }
@@ -917,6 +921,11 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
         return { reply: this.fail(error, null) };
       }
       const from = request.from;
+      // The budget split comes from POOL_CELLS here; a Worker using another cell count would make the
+      // cells together pass POOL_MAX_CONNECTIONS, so it is refused, loudly, before anything runs.
+      if (from && from.cells !== undefined && from.cells !== this.cells) {
+        return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeConfigError', message: `the Worker uses ${String(from.cells)} cells but the pool objects read POOL_CELLS=${this.cells}: pass ...readPoolConfig(env) to mongoEdge, or set POOL_CELLS for both` }, load: this.load(null) } };
+      }
       if (from && typeof from.pool === 'string' && Number.isInteger(from.slot) && from.slot >= 0) this.me ??= { pool: from.pool, slot: from.slot, base: typeof from.base === 'string' && from.base ? from.base : null };
       if (!((request.budgetMs ?? 30_000) > 0)) return { reply: { ok: false, busy: true, reason: 'deadline passed', retryAfterMs: 0, load: this.load(rt) } };
       return { rt };

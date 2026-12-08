@@ -4,11 +4,12 @@
 /** Cloudflare location hints: https://developers.cloudflare.com/durable-objects/reference/data-location/ */
 export const LOCATION_HINTS: readonly string[] = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me']);
 
-type IntegerKey = 'size' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'objectConnections' | 'replicaSetMembers';
+type IntegerKey = 'size' | 'cells' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'objectConnections' | 'replicaSetMembers';
 
 /** key → [var suffix, default, min, max, meaning] */
 const INTEGERS: Readonly<Record<IntegerKey, readonly [string, number, number, number, string]>> = {
-  size: ['SIZE', 4, 1, 64, 'most objects that may wake (the pool ceiling, not always-on servers)'],
+  size: ['SIZE', 4, 1, 64, 'most objects that may wake per cell (the ceiling, not always-on servers)'],
+  cells: ['CELLS', 1, 1, 64, 'cells of POOL_SIZE objects; each coordinates itself and gets an equal share of MAX_CONNECTIONS; traffic fills cell 0 first'],
   idleMs: ['IDLE_MS', 60_000, 1_000, 15 * 60_000, 'quiet time before an object closes MongoDB and hibernates'],
   maxInFlight: ['MAX_INFLIGHT', 64, 1, 4096, 'requests one object runs at once before refusing the next (503, overflow)'],
   maxAttempts: ['OVERFLOW_ATTEMPTS', 2, 1, 64, 'objects one request may try before the caller gets 503'],
@@ -21,6 +22,10 @@ const RATIO = ['BUSY_RATIO', 0.85, 0.1, 1, 'load (active/limit) at which the rou
 
 export interface PoolConfig {
   size: number;
+  /** Cells of `size` objects each. */
+  cells: number;
+  /** Connections per node one cell may use: maxConnections ÷ cells (at least 1), or 0 when unset. */
+  cellConnections: number;
   idleMs: number;
   maxInFlight: number;
   maxAttempts: number;
@@ -82,7 +87,14 @@ export function readPoolConfig(env: Record<string, unknown> | object = {}, { pre
   }
 
   // More attempts than objects would only retry the same busy objects.
-  config.maxAttempts = Math.min(config.maxAttempts, config.size);
+  config.maxAttempts = Math.min(config.maxAttempts, config.size * config.cells);
+  // Each cell's coordinator shares its part of the budget among the cell's objects, so the cells
+  // together never pass MAX_CONNECTIONS.
+  config.cellConnections = config.maxConnections > 0 ? Math.max(1, Math.floor(config.maxConnections / config.cells)) : 0;
+  const wakeNeed = config.size * 3; // one operation and 2 monitoring sockets per object
+  if (config.maxConnections > 0 && config.cells > 1 && config.cellConnections < wakeNeed) {
+    warnings.push(`${prefix}MAX_CONNECTIONS ÷ ${prefix}CELLS leaves ${config.cellConnections} connections per cell, under the ${wakeNeed} its ${config.size} objects need to wake; use fewer cells`);
+  }
   return Object.freeze(config);
 }
 
