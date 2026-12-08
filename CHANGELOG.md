@@ -6,6 +6,56 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+## 2.2.0 - 2026-12-08
+
+> **Upgrading from 2.1:** nothing to change unless you set `POOL_MAX_CONNECTIONS`. It now means
+> connections **per node** (what Atlas limits), and with coordination on (the default) objects
+> grow and shrink inside leases from `pool-0` instead of each getting a fixed share. Set it to
+> about 80% of your tier's per-node limit, minus other apps. Make sure `POOL_SIZE` matches the
+> pool size your Worker uses.
+
+### Added
+
+- **Elastic connections.** With `POOL_MAX_CONNECTIONS`, each object's MongoDB connections follow
+  its load. It starts at a small share (at most 8, never more than the uncoordinated split), grows
+  × 1.5 per second while calls wait and MongoDB's p90 latency stays near its best, backs off × 0.7
+  when MongoDB slows or refuses work, and shrinks × 0.75 when it uses under half. The ceiling is
+  `maxPoolSize`: half the budget minus 2, between 8 and 100, or `POOL_OBJECT_CONNECTIONS`.
+- **Leases in connections.** `pool-0` grants connections, not operations, when
+  `POOL_MAX_CONNECTIONS` is set. It counts each awake object as the most of its lease, the sockets
+  the driver really has open, and its starting share, plus 2 monitoring sockets. It keeps a
+  starting share free for every sleeping object of `POOL_SIZE`, and grants only from what is left.
+  Under contention it splits the budget max-min fairly. Randomized tests check that the
+  connections open on a node never exceed the budget while objects wake, grow, shrink, drain and
+  sleep.
+- **Real socket counts.** Objects count operation sockets per node from the driver's
+  `connectionCreated` and `connectionClosed` events and report the busiest node on heartbeats, so
+  sockets above a smaller lease count until the driver closes them (idle for 20 s). Checked against
+  a real server's `$currentOp` and in workerd.
+- `stats()`: `clusters[i].connections` is `{ open, limit, wanted, elastic }`; `pool.unit` on
+  `pool-0` is `'connections'` or `'operations'`.
+- `planElastic()` and `MONITOR_SOCKETS` exports; `POOL_OBJECT_CONNECTIONS` (`objectConnections` in
+  `readPoolConfig`).
+- `AdaptiveLimit` options `burst`, `shrink`, `floor` and `slackMs`, and `wanted()` and `reset()`.
+
+### Changed
+
+- **Fail safe instead of fail open, in connections.** An object that cannot reach `pool-0` keeps
+  its lease until it would have expired (30 s), then drops to its starting share. A restarted
+  `pool-0` counts every stored lease for one more lease TTL, since renewals were only in memory.
+- Lease hysteresis: while the pool is not contended, a lease that would shrink by less than 20% is
+  renewed instead of replaced, so a steady pool writes nothing to storage.
+- `DB_GLOBAL_BUDGET` leases are now shared max-min fairly when objects want more than the budget
+  (before: first come, first served).
+
+### Fixed
+
+- The adaptive limit could never grow under user-only traffic: the admin lane's reserved slots
+  were counted as free, so the limit never looked full. Fullness is now measured against what the
+  calling lane may use.
+- The adaptive limit backed off on a few milliseconds of timer or network jitter when the best
+  latency was very small: overload now needs p90 above 2 × the best latency + 5 ms (`slackMs`).
+
 ## 2.1.0 - 2026-12-08
 
 > **Upgrading from 2.0:** nothing to change. Pool objects no longer call the separate

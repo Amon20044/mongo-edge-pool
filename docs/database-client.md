@@ -287,8 +287,9 @@ const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, c
 | `codec` | Extended JSON | How arguments and results are encoded. Must match the client's. |
 
 The pool size, idle close and in-flight limit come from the object's environment through
-[`readPoolConfig`](configuration.md). Set `POOL_MAX_CONNECTIONS` to derive `maxPoolSize` from a
-cluster-wide connection budget.
+[`readPoolConfig`](configuration.md). Set `POOL_MAX_CONNECTIONS` (connections per node) and each
+object's connections grow and shrink with load inside a lease from `pool-0`; see
+[elastic connections](environment.md#optional-elastic-connections).
 
 ### `mongoEdge(options)`: the Worker client
 

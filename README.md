@@ -314,7 +314,7 @@ production down.
 | Option | Value | Why |
 |---|---|---|
 | `minPoolSize` | `0` | Idle sockets would keep the object awake. |
-| `maxPoolSize` | `8` | Small: objects × pool is your cluster budget. |
+| `maxPoolSize` | `8` | Small: objects × pool is your cluster budget. With `POOL_MAX_CONNECTIONS`, objects grow and shrink inside leases instead. |
 | `maxConnecting` | `≤ 2` | Avoids connection storms when an object wakes under load. |
 | `waitQueueTimeoutMS` | `5000` | Fail fast instead of piling up. |
 
