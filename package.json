@@ -37,6 +37,7 @@
     "check": "npm run build && npm run typecheck && npm run test:all && npm run lint:package",
     "site": "node scripts/build-site.mjs",
     "site:dev": "node scripts/dev-site.mjs",
+    "indexnow": "node scripts/indexnow.mjs",
     "bench": "npm run build && node bench/connect-vs-pool.mjs --duration 3 --warmup 1 && node bench/overflow.mjs --step 3",
     "bench:connect": "npm run build && node bench/connect-vs-pool.mjs",
     "bench:overflow": "npm run build && node bench/overflow.mjs",

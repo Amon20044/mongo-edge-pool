@@ -3,7 +3,7 @@ name: Website
 on:
   push:
     branches: [main]
-    paths: [site/**, docs/**, README.md, llms.txt, scripts/build-site.mjs, package.json, .github/workflows/pages.yml]
+    paths: [site/**, docs/**, content/**, README.md, llms.txt, scripts/build-site.mjs, package.json, .github/workflows/pages.yml]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run site
+        env:
+          SITE_MIRROR: '1' # every page points to mep.heyamon.com, the canonical site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
