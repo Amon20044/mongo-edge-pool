@@ -83,3 +83,4 @@ For a full comparison, including a VM proxy and containers, read [MEP vs Hyperdr
 - [How to connect MongoDB to Cloudflare Workers](/guides/mongodb-on-cloudflare-workers): every option, with code.
 - [Configuration](/docs/configuration): MEP's battle-tested defaults and how to change them.
 - [Benchmarks](/docs/benchmarks): measured differences, and their limits.
+- [PgBouncer vs Hyperdrive vs MEP](/guides/database-connection-poolers-compared): how the three poolers differ, and which to pick.

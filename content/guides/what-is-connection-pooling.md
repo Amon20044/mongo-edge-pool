@@ -131,3 +131,4 @@ Because each object holds at most `maxPoolSize` connections (8 with MEP's defaul
 - Learn [what load balancing is](/guides/what-is-load-balancing), and how MEP spreads load across objects.
 - Follow the [MongoDB on Cloudflare Workers guide](/guides/mongodb-on-cloudflare-workers) to set up a pool.
 - Read MEP's [Architecture](/docs/architecture) page for the full request flow.
+- Compare real poolers in [PgBouncer vs Hyperdrive vs MEP](/guides/database-connection-poolers-compared).

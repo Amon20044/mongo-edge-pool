@@ -202,7 +202,7 @@ host ??= createPoolHost({
 });
 ```
 
-Turn off `autoIndex` and build indexes in a deploy step instead. See [Frameworks](/docs/frameworks) for Hono, Express, and moving an existing API into the pool.
+Turn off `autoIndex` and build indexes in a deploy step instead. See [Frameworks](/docs/frameworks) for Hono, Express, and moving an existing API into the pool, and [Mongoose on Cloudflare Workers](/guides/mongoose-on-cloudflare-workers) for the errors Mongoose apps hit and how to fix them.
 
 ## Production checklist
 

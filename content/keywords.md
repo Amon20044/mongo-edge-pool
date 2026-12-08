@@ -1,7 +1,7 @@
 ---
 title: "MEP keyword and intent map"
 description: "Search and AI-assistant queries for three personas, grouped by intent and mapped to the MEP page that should answer each one."
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 
 # MEP keyword and intent map
@@ -22,6 +22,8 @@ Page paths:
 | Custom domain | `/guides/cloudflare-custom-domain-for-workers` |
 | LazyLayers | `/guides/cache-mongodb-reads-with-lazylayers` |
 | Comparison | `/guides/mep-vs-hyperdrive-and-alternatives` |
+| Mongoose | `/guides/mongoose-on-cloudflare-workers` |
+| Poolers | `/guides/database-connection-poolers-compared` |
 | FAQ | `/faq` |
 | Docs | `/docs/architecture`, `/docs/sizing-and-cost`, `/docs/operations`, `/docs/frameworks`, `/docs/benchmarks` |
 
@@ -45,14 +47,15 @@ Already ships Workers. Hit "too many connections", slow first requests, or the r
 
 | Intent | Google queries | AI assistant prompts | Page |
 |---|---|---|---|
-| Connect MongoDB | mongodb cloudflare workers; connect mongodb from cloudflare worker; cloudflare workers mongodb example; mongodb driver cloudflare workers; mongoose cloudflare workers; mongodb atlas cloudflare workers | "How do I connect MongoDB to a Cloudflare Worker in 2026?" / "Show me a Worker that queries MongoDB Atlas" | Flagship |
+| Connect MongoDB | mongodb cloudflare workers; connect mongodb from cloudflare worker; cloudflare workers mongodb example; mongodb driver cloudflare workers; mongodb atlas cloudflare workers | "How do I connect MongoDB to a Cloudflare Worker in 2026?" / "Show me a Worker that queries MongoDB Atlas" | Flagship |
 | Replace the Data API | atlas data api deprecated; atlas data api alternative; mongodb data api end of life; mongodb https endpoints replacement | "The Atlas Data API is gone, what do I use from Workers?" | Flagship, FAQ |
 | Check Hyperdrive | hyperdrive mongodb; does hyperdrive support mongodb; cloudflare hyperdrive mongo | "Can I use Hyperdrive with MongoDB?" | Flagship, Comparison |
 | Fix connection floods | mongodb too many connections serverless; mongodb connection limit reached; atlas connection limit; mongodb connections spike; serverless database connection exhaustion; mongodb connection pool exhausted | "Why does my serverless app open thousands of MongoDB connections?" / "How do I limit MongoDB connections from Workers?" | Too many connections |
 | Fix slow queries | mongodb slow cloudflare workers; cloudflare worker database latency; first request slow worker; mongodb cold start | "Why is MongoDB slow from my Worker?" | Flagship, Speed up |
 | Make Workers faster | speed up cloudflare workers; cloudflare workers performance; cloudflare workers slow; smart placement cloudflare; cloudflare workers cache api; promise.all workers; server-timing header | "How can I make my Cloudflare Worker faster?" | Speed up |
 | Cache reads | cache mongodb queries; mongodb cache cloudflare workers; cloudflare kv cache database; cache aside mongodb; getorset cache nodejs; lazy-layers-cache | "How do I cache MongoDB reads in a Worker with KV?" | LazyLayers |
-| Use a framework | hono mongodb cloudflare; express cloudflare workers mongodb; mongoose durable objects | "How do I use Hono with MongoDB on Workers?" | `/docs/frameworks`, Flagship |
+| Use Mongoose | mongoose cloudflare workers; mongoose durable objects; mongoose workers nodejs_compat; cannot perform i/o on behalf of a different request; cannot perform i/o on behalf of a different durable object | "Does Mongoose work on Cloudflare Workers?" / "Why do I get 'Cannot perform I/O on behalf of a different request'?" | Mongoose |
+| Use a framework | hono mongodb cloudflare; express cloudflare workers mongodb | "How do I use Hono with MongoDB on Workers?" | `/docs/frameworks`, Flagship |
 | Size and configure MEP | mongo-edge-pool; mongo-edge-pool example; POOL_SIZE durable objects; mongodb durable object pool | "How do I configure mongo-edge-pool?" | Flagship, `/docs/sizing-and-cost` |
 | Set up a domain for the API | cloudflare workers custom domain vs route; api subdomain cloudflare worker; wrangler custom_domain | "Custom Domain or Route for my Worker API?" | Custom domain |
 
@@ -62,8 +65,9 @@ A tech lead or senior engineer. Compares Hyperdrive alternatives, cost, limits, 
 
 | Intent | Google queries | AI assistant prompts | Page |
 |---|---|---|---|
-| Find alternatives | hyperdrive alternative; hyperdrive alternative mongodb; mongodb proxy cloudflare workers; mongodb connection pooler; cloudflare containers mongodb | "What are the options for MongoDB on Cloudflare Workers, with trade-offs?" | Comparison |
+| Find alternatives | hyperdrive alternative; hyperdrive alternative mongodb; mongodb proxy cloudflare workers; cloudflare containers mongodb | "What are the options for MongoDB on Cloudflare Workers, with trade-offs?" | Comparison |
 | Compare directly | mongo-edge-pool vs hyperdrive; durable objects vs hyperdrive; durable objects vs containers database | "Compare Hyperdrive, Durable Objects and a VM proxy for database access" | Comparison |
+| Compare poolers | pgbouncer vs hyperdrive; pgbouncer for mongodb; connection pooler comparison; serverless connection pooling | "Is there a PgBouncer for MongoDB?" / "PgBouncer or Hyperdrive for Workers?" | Poolers |
 | Understand the design | durable objects connection pool; durable objects database connection; durable objects single threaded; durable objects location hint | "Can a Durable Object hold a database connection, and what are the limits?" | Durable Objects, `/docs/architecture` |
 | Estimate cost | durable objects pricing; durable objects duration billing; durable objects hibernation billing; cost of mongodb on cloudflare workers | "How much does a Durable Object cost per month if it never sleeps?" | `/docs/sizing-and-cost`, Durable Objects, FAQ |
 | Check limits | durable objects limits; durable objects requests per second; atlas connection limits per tier; workers simultaneous connections limit | "What limits should I expect with Durable Objects and Atlas?" | Too many connections, Durable Objects, FAQ |

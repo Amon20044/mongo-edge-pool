@@ -127,3 +127,5 @@ In every option, the database tier is usually the largest cost. A design that bo
 - Read MEP's [Architecture](/docs/architecture) for its invariants and trade-offs.
 - Learn [how Durable Objects hold connections](/guides/durable-objects-for-database-connections).
 - Review [Benchmarks](/docs/benchmarks) for measured latency.
+- Compare poolers across databases in [PgBouncer vs Hyperdrive vs MEP](/guides/database-connection-poolers-compared).
+- Running Mongoose? Read [Mongoose on Cloudflare Workers](/guides/mongoose-on-cloudflare-workers).
