@@ -78,28 +78,39 @@ export class Gate {
       if (!t.ok) throw new OverloadError(`lane ${lane}: over its operations budget`, { lane, retryAfterMs: Math.max(1000, t.waitMs), reason: 'rate' });
     }
     const release = await this.admission.acquire(lane, { cost, signal, timeoutMs, patient });
-    const inFlight = this.admission.inFlight;
+    // Fullness as this lane sees it: slots held back for idle more important lanes (the admin
+    // reserve) are not usable by it, so they count as taken. Otherwise user-only traffic on a
+    // small limit would never look full, and the limit could never grow.
+    const inFlight = this.admission.inFlight + this.admission.reservedFrom(lane);
     const started = this.now();
     try {
       const out = await fn();
-      this.adaptive.observe({ latencyMs: this.now() - started, inFlight });
+      this.adaptive.observe({ latencyMs: this.now() - started, inFlight, waiting: this.admission.waiting });
       return out;
     } catch (error) {
-      this.adaptive.observe({ latencyMs: this.now() - started, inFlight, overloaded: isOverloadError(error) });
+      this.adaptive.observe({ latencyMs: this.now() - started, inFlight, waiting: this.admission.waiting, overloaded: isOverloadError(error) });
       throw error;
     } finally {
       release();
     }
   }
 
+  /** Starts the adaptive limit over at `limit` within its current ceiling, and applies it. O(1). */
+  reset(limit: number): void {
+    this.adaptive.reset(limit);
+    this.admission.setLimit(this.adaptive.limit);
+  }
+
   /**
-   * Caps the gate at `limit` permits (a lease): lowers the adaptive ceiling and the current limit
-   * together, so a later adaptive step can never take the gate above the lease. O(1) plus starting
-   * any waiters that now fit.
+   * Sets the gate's ceiling to `limit` permits (a lease), within the adaptive controller's
+   * [min, hardMax]: a smaller lease lowers the current limit with it, so a later adaptive step can
+   * never take the gate above the lease; a larger one is used at once while work waits. O(1) plus
+   * starting any waiters that now fit.
    */
   capAt(limit: number): void {
     const n = Math.max(1, Math.floor(limit));
     this.adaptive.capAt(n);
+    // A fixed-limit gate (min = max) cannot move its adaptive limit, but a lease still binds.
     this.admission.setLimit(Math.min(this.adaptive.limit, n));
   }
 
