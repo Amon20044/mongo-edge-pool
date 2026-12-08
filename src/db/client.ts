@@ -489,7 +489,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
    *          deadline. At most `attempts` waiting tries, so a saturated pool costs bounded calls.
    * Any non-busy failure is thrown. O(attempts).
    */
-  async function attempt<R extends { ok: true; load: WireLoad }>(order: number[], sendTo: (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number }, wait: boolean) => Promise<R | Busy | Failed>, deadline: number, cancelled: { done: boolean }): Promise<{ reply: R; index: number }> {
+  async function attempt<R extends { ok: true; load: WireLoad }>(order: number[], sendTo: (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number; base: string }, wait: boolean) => Promise<R | Busy | Failed>, deadline: number, cancelled: { done: boolean }): Promise<{ reply: R; index: number }> {
     let lastBusy: Busy | null = null;
     const nextTurn = (): number => {
       st.turn = (st.turn + 1) % size;
@@ -506,7 +506,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
         st.counters.waits += 1;
         waited += 1;
       }
-      const reply = await withDeadline(sendTo(stubAt(index), deadline - now(), { pool: prefix, slot: index }, wait), deadline);
+      const reply = await withDeadline(sendTo(stubAt(index), deadline - now(), { pool: prefix, slot: index, base: `${prefix}-${cluster}` }, wait), deadline);
       const busy = !reply.ok && reply.busy;
       learn(index, reply.load, busy);
       if (reply.ok) return { reply, index };

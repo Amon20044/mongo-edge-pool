@@ -4,8 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ObjectId, EJSON } from 'bson';
-import { mongoEdge, defineMongoObject, defineMongoCoordinator, MongoEdgeError, MongoEdgeBusyError, MongoEdgeTimeoutError, PROTOCOL_VERSION } from '../dist/db/index.js';
-import { coordinatorNamespace } from './helpers.js';
+import { mongoEdge, defineMongoObject, MongoEdgeError, MongoEdgeBusyError, MongoEdgeTimeoutError, PROTOCOL_VERSION } from '../dist/db/index.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const same = (a, b) => EJSON.stringify(a) === EJSON.stringify(b);
@@ -115,7 +114,7 @@ function fakeMongoClient(c, { delayMs: baseDelay = 0, slowOnly = null } = {}) {
  * isolate), reached through structuredClone like Workers RPC. `perObject(name)` customizes one.
  */
 function rpcNamespace({ c, env: envIn = { MONGODB_URI: 'mongodb://env-cluster' }, objectOptions = {}, perObject = () => ({}) }) {
-  const env = { MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator), ...envIn };
+  const env = { ...envIn };
   const instances = new Map();
   const log = { gets: [], warms: [] };
   return {
@@ -261,15 +260,13 @@ test('the queue is bounded: past maxInFlight × (1 + waitQueue) an object refuse
   assert.ok(settled.filter((s) => s.status === 'rejected').every((s) => s.reason instanceof MongoEdgeBusyError));
 });
 
-test('a missing coordinator binding fails every request with a clear MongoEdgeConfigError', async () => {
+test('no coordinator binding is needed: a pool object with only its connection string serves (2.0 failed with MongoEdgeConfigError)', async () => {
   const c = cluster();
   const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
-  const reply = await new Pool({}, { MONGODB_URI: 'mongodb://x' }).execute({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] });
-  assert.equal(reply.error.name, 'MongoEdgeConfigError');
-  assert.match(reply.error.message, /MONGO_COORDINATOR/);
-  assert.equal(c.stats.clients, 0, 'no connection opened');
+  const reply = await new Pool({}, { MONGODB_URI: 'mongodb://x' }).execute({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }], from: { pool: 'mongo', slot: 0, base: 'mongo-x' } });
+  assert.equal(reply.ok, true);
   const optOut = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c), coordinator: false });
-  assert.equal((await new optOut({}, { MONGODB_URI: 'mongodb://x' }).execute({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] })).ok, true, 'coordinator: false opts out');
+  assert.equal((await new optOut({}, { MONGODB_URI: 'mongodb://x' }).execute({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] })).ok, true, 'coordinator: false still works');
 });
 
 test('deadline: a slow answer becomes MongoEdgeTimeoutError after timeoutMs', async () => {
@@ -310,7 +307,7 @@ test('batch: several calls in one round trip, in one transaction', async () => {
 test('the object rejects bad requests before they reach the driver', async () => {
   const c = cluster();
   const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
-  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x', MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) });
+  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x' });
   const wrongVersion = await obj.execute({ v: 999, db: 'shop', calls: [] });
   assert.equal(wrongVersion.ok, false);
   assert.equal(wrongVersion.error.name, 'MongoEdgeProtocolError');
@@ -325,7 +322,7 @@ test('the object rejects bad requests before they reach the driver', async () =>
   const expired = await obj.execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }], budgetMs: 0 });
   assert.equal(expired.busy, true, 'past its deadline: not started');
   assert.equal(c.stats.clients, 0, 'invalid requests never opened a connection');
-  const noUri = await new Pool({}, { MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) }).execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }] });
+  const noUri = await new Pool({}, {}).execute({ v: PROTOCOL_VERSION, db: 'shop', calls: [{ coll: 'i', op: 'findOne', args: '[{}]' }] });
   assert.equal(noUri.error.name, 'MongoEdgeConfigError');
 });
 
@@ -357,7 +354,7 @@ test('warm-ahead: a busy pool-0 wakes pool-1 before it is needed', async () => {
 test('two pool object instances never share a client, even in one isolate', async () => {
   const c = cluster();
   const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c) });
-  const env = { MONGODB_URI: 'mongodb://same-cluster', MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) };
+  const env = { MONGODB_URI: 'mongodb://same-cluster' };
   const a = new Pool({}, env);
   const b = new Pool({}, env);
   const req = { v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 'countDocuments', args: '[{}]' }] };
@@ -373,7 +370,7 @@ test('admin calls get into an object that user calls have filled; background sto
   const c = cluster();
   c.coll('shop', 'items').push({ _id: 1 });
   const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c, { delayMs: 60 }) });
-  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x', POOL_MAX_INFLIGHT: '4', MONGO_COORDINATOR: coordinatorNamespace(defineMongoCoordinator) });
+  const obj = new Pool({}, { MONGODB_URI: 'mongodb://x', POOL_MAX_INFLIGHT: '4' });
   const req = (lane, i) => ({ v: PROTOCOL_VERSION, db: 'shop', lane, consolidate: false, calls: [{ coll: 'items', op: 'findOne', args: `[{"_id":1},{"comment":"${lane}${i}"}]` }] });
   const users = Array.from({ length: 4 }, (_, i) => obj.execute(req('user', i)));
   await sleep(5);
@@ -394,7 +391,7 @@ test('admin calls get into an object that user calls have filled; background sto
 test('a version 1 request is still answered (gradual deploys); anything else is refused', async () => {
   const c = cluster();
   c.coll('shop', 'items').push({ _id: 1, n: 7 });
-  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c), coordinator: false, board: false });
+  const Pool = defineMongoObject({ base: class {}, MongoClient: fakeMongoClient(c), coordinator: false });
   const obj = new Pool({}, { MONGODB_URI: 'mongodb://x' });
   const v1 = await obj.execute({ v: 1, db: 'shop', calls: [{ coll: 'items', op: 'findOne', args: '[{"_id":1}]' }] });
   assert.equal(v1.ok, true);

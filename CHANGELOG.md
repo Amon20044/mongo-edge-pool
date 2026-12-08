@@ -6,6 +6,39 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+## 2.1.0 - 2026-12-08
+
+> **Upgrading from 2.0:** nothing to change. Pool objects no longer call the separate
+> `MongoCoordinator`; its export still builds. To remove it, delete its export and binding and add a
+> migration with your next tag: `{ "tag": "v3", "deleted_classes": ["MongoCoordinator"] }`. Bind the
+> pool class as `MONGO_POOL`, or pass `binding: 'NAME'` to `defineMongoObject`.
+
+### Changed
+
+- **The pool coordinates itself.** Object 0 of each pool (`pool-0`) hosts the pool table in memory
+  and the leases of a global budget in its own SQLite storage; the other objects send it a heartbeat
+  (`coordBeat`) at most once per `beatMs` while they have traffic. One class, one binding, one
+  migration. `pool-0` is the object the router fills first, so this adds no extra object, wake or
+  duration. Measured in workerd (4 runs, 16,000 calls per mode): no latency difference from running
+  without coordination beyond run-to-run noise.
+- `coordinator` option: `true` (default), `{ budget, leaseTtlMs, maxPerObject, freshMs }`, or
+  `false`. A string (2.0's binding name) is accepted and ignored. New `binding` option (default
+  `'MONGO_POOL'`): the class's own binding. A binding that names another class is detected by id and
+  reported as `degraded`; no stray object is created and queries keep working.
+- `stats()` on `pool-0` includes `pool`: the budget, permits granted and every active object's load.
+- Requests carry `from.base`, the object-name prefix, so objects can address `pool-0`.
+
+### Deprecated
+
+- `defineMongoCoordinator` and `MongoCoordinatorOptions`: kept so 2.0 code builds; pool objects no
+  longer call it.
+
+### Removed
+
+- The MongoDB pool board (`board` option, `mep_pool` collection). The option is accepted and
+  ignored. Coordination writes nothing to MongoDB.
+- `MongoEdgeConfigError` for a missing `MONGO_COORDINATOR` binding: no second binding is needed.
+
 ## 2.0.0 - 2026-12-08
 
 > **Upgrading from 1.x:** deploy the Worker and the pool objects together (protocol version 2), and

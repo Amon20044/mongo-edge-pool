@@ -70,7 +70,7 @@ export const lease = new LeaseClient({ coordinator, executor: 'pool-0', want: 8,
 
 // ── mongo-edge-pool/db: the dependency-injected client ──────────────────────────────────────────
 import { DurableObject } from 'cloudflare:workers';
-import { mongoEdge, defineMongoObject, defineMongoCoordinator, bsonBinaryCodec, MongoEdgeBusyError, type MongoClientLike, type MongoObject, type EdgeCursor, type CoordinatorStats } from 'mongo-edge-pool/db';
+import { mongoEdge, defineMongoObject, defineMongoCoordinator, bsonBinaryCodec, MongoEdgeBusyError, type MongoClientLike, type MongoObject, type MongoObjectStats, type EdgeCursor, type CoordinatorStats } from 'mongo-edge-pool/db';
 
 declare class AnyMongoClient implements MongoClientLike {
   constructor(uri: string, options?: Record<string, unknown>);
@@ -86,7 +86,12 @@ export class MongoPool extends defineMongoObject({ base: DurableObject, MongoCli
   }
 }
 export type MongoPoolInstance = MongoObject;
+// Pool coordination options: a budget granted by pool-0, and the class's own binding name.
+export class OrdersPool extends defineMongoObject({ base: DurableObject, MongoClient: AnyMongoClient, coordinator: { budget: 60, leaseTtlMs: 30000 }, binding: 'ORDERS_POOL' }) {}
+export class QuietPool extends defineMongoObject({ base: DurableObject, MongoClient: AnyMongoClient, coordinator: false }) {}
+// 2.0 code keeps building: the deprecated standalone coordinator and a binding-name string.
 export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject, budget: 60 }) {}
+export class LegacyPool extends defineMongoObject({ base: DurableObject, MongoClient: AnyMongoClient, coordinator: 'MONGO_COORDINATOR' }) {}
 
 interface DbEnv {
   MONGO_POOL: DurableObjectNamespace<MongoPool>; // typed binding: the class keeps the DurableObject brand
@@ -125,6 +130,9 @@ export async function handler(env: DbEnv, ctx: ExecutionContext): Promise<Respon
   const ping = await db.command({ ping: 1 });
   const capped: boolean = await items.run<boolean>('isCapped');
   const stats: CoordinatorStats = await env.MONGO_COORDINATOR.get(env.MONGO_COORDINATOR.idFromName('x')).stats();
+  const zero: MongoObjectStats = await env.MONGO_POOL.get(env.MONGO_POOL.idFromName('mongo-env-0')).stats();
+  const granted: number | undefined = zero.pool?.granted;
+  void granted;
   void [page, names, first, moved, ping, capped, stats, bsonBinaryCodec];
   const n: number = await items.countDocuments();
   await items.updateOne({ _id: 'pen' }, { $inc: { qty: -1 } });

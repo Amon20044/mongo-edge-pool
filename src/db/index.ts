@@ -2,9 +2,8 @@
 // Objects that keep the connections warm. Everything is injected: the Durable Object base class,
 // the MongoClient class, the binding and the connection string.
 //
-//   // Durable Object side: the pool, and its coordinator (required)
+//   // Durable Object side: the pool (object 0 of the pool also coordinates it, in its own SQLite)
 //   export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
-//   export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 //
 //   // Worker side
 //   const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON }).db('shop');
@@ -55,7 +54,7 @@ export type {
   DurableObjectBaseClass,
 } from './object.js';
 export { defineMongoCoordinator } from './coordinator.js';
-export type { MongoCoordinator, MongoCoordinatorRpc, MongoCoordinatorOptions, Beat, BeatReply, CoordinatorRow, CoordinatorStats } from './coordinator.js';
+export type { PoolCoordinatorOptions, MongoCoordinator, MongoCoordinatorRpc, MongoCoordinatorOptions, Beat, BeatReply, CoordinatorRow, CoordinatorStats } from './coordinator.js';
 export { MongoEdgeError, MongoEdgeBusyError, MongoEdgeTimeoutError } from './errors.js';
 export { ejsonCodec, bsonCodec, bsonBinaryCodec } from './codec.js';
 export type { Codec, BsonLike } from './codec.js';

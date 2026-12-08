@@ -16,6 +16,7 @@
  *   cursorOpen / cursorNext / cursorClose   a server-side cursor kept for `cursorIdleMs`
  *   txBegin / txExecute / txCommit / txAbort an interactive transaction kept for `transactionIdleMs`
  *   probe / placementGet / placementClaim / placementSet   POOL_LOCATION=auto
+ *   coordBeat / coordLeave / coordStats      pool coordination, hosted by object 0 of each pool
  *
  * Everything is injected: the Durable Object base class, the MongoClient class, the connection
  * string. MEP itself imports neither `cloudflare:workers` nor `mongodb`. Every client, cursor and
@@ -32,7 +33,7 @@ import { Batcher } from '../core/batcher.js';
 import { fnv1a } from '../admission/router.js';
 import { whereAmI } from '../timing.js';
 import type { NamespaceLike } from '../pool/pool.js';
-import type { MongoCoordinatorRpc } from './coordinator.js';
+import { CoordinatorTable, type PoolCoordinatorOptions, type Beat, type BeatReply, type CoordinatorStats } from './coordinator.js';
 import { ejsonCodec, bsonCodec, type BsonLike, type Codec } from './codec.js';
 import { toWire } from './errors.js';
 import {
@@ -104,16 +105,8 @@ export interface MicroBatchOptions {
   inserts?: boolean | undefined;
 }
 
-export interface PoolBoardOptions {
-  /** Collection that holds one row per pool object. Created on first write. Default 'mep_pool'. */
-  collection?: string | undefined;
-  /** Database of that collection. Default: the database of the first request. */
-  db?: string | undefined;
-  /** Least time between two updates by one object, in ms. Default 1000. */
-  intervalMs?: number | undefined;
-  /** Rows older than this are ignored, in ms; a TTL index removes rows of objects gone for an hour. Default 5000. */
-  freshMs?: number | undefined;
-}
+/** @deprecated The MongoDB pool board was removed in 2.1; pool object 0 coordinates the pool. Ignored. */
+export type PoolBoardOptions = Record<string, unknown>;
 
 export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableObjectBaseClass> {
   /** `DurableObject` from `cloudflare:workers`. Cloudflare allows RPC only on classes that extend it. */
@@ -145,23 +138,23 @@ export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableOb
   /** How long an idempotency key is kept, in seconds (a TTL index). Default 86400. */
   idempotencyTtlSec?: number | undefined;
   /**
-   * The binding of the pool coordinator (`defineMongoCoordinator`). Required: without it every
-   * request fails with MongoEdgeConfigError, so a missing binding is caught on the first deploy.
-   * Objects send it a heartbeat at most once per `beatMs` while they have traffic, never on the
-   * request path; it returns the other objects' load and, with a global budget, a lease.
-   * Default 'MONGO_COORDINATOR'. `false` runs without one (tests, local experiments; not for
-   * production): no global budget, and the pool table falls back to the MongoDB board.
+   * Pool coordination, built in: object 0 of each pool keeps the shared load table in memory and
+   * the leases of a global connection budget in its own SQLite storage; the other objects send it
+   * a heartbeat at most once per `beatMs` while they have traffic, never on the request path.
+   * Default on, with no budget. Pass `{ budget }` (or set DB_GLOBAL_BUDGET) to cap the concurrent
+   * operations of the whole pool. `false` turns coordination off (each object balances on its own
+   * replies only). A string (2.0's coordinator binding name) is accepted and ignored.
    */
-  coordinator?: string | false | undefined;
+  coordinator?: PoolCoordinatorOptions | boolean | string | undefined;
+  /**
+   * The binding of this pool object class, which objects use to reach object 0. Default
+   * 'MONGO_POOL'. Set it when you bound the class under another name.
+   */
+  binding?: string | undefined;
   /** Least time between two heartbeats of one object, in ms. Default 1000. */
   beatMs?: number | undefined;
-  /**
-   * The MongoDB pool board: each object keeps one row with its load in a collection of your
-   * database (one row per object, updated in place) and reads the others'. Used when there is no
-   * coordinator; with one, pass board options to mirror the table into MongoDB as well.
-   * Default: on without a coordinator, off with one. false turns it off.
-   */
-  board?: PoolBoardOptions | false | undefined;
+  /** @deprecated Removed in 2.1 (the MongoDB pool board): ignored. */
+  board?: unknown;
   /**
    * When every object is full, Workers send their call to one object marked `wait` (in rotation)
    * instead of failing; the object queues up to this many times maxInFlight more, each bounded by
@@ -205,9 +198,11 @@ export interface MongoObjectStats {
     batched: { batches: number; items: number };
     cursors: number;
     transactions: number;
-    /** The coordinator heartbeat: permits granted (null: no budget), and whether it is failing. */
+    /** The heartbeat to object 0: permits granted (null: no budget), and whether it is failing. Null when coordination is off. */
     coordinator: { granted: number | null; degraded: boolean; error: string | null } | null;
   }>;
+  /** The pool table, on object 0 once it has received a heartbeat (its own counts too). */
+  pool?: Omit<CoordinatorStats, 'placement'> | undefined;
 }
 
 export interface ProbeResult {
@@ -241,6 +236,10 @@ export interface MongoObjectRpc {
   placementGet(): Promise<Placement | null>;
   placementClaim(token: string, leaseMs?: number): Promise<{ hint?: string | null; claimed?: boolean; wait?: boolean }>;
   placementSet(placement: Placement): Promise<boolean>;
+  /** Pool coordination, called on object 0 by the other objects. */
+  coordBeat(beat: Beat): Promise<BeatReply>;
+  coordLeave(pool: string, slot: number, epoch?: number): Promise<boolean>;
+  coordStats(): Promise<Omit<CoordinatorStats, 'placement'>>;
 }
 
 export interface MongoObject extends MongoObjectRpc {
@@ -271,8 +270,9 @@ interface Runtime {
   inserter: Batcher<{ doc: Record<string, unknown> }, Payload> | null;
   maxPoolSize: number;
   ttlIndexed: Set<string>;
-  board: BoardState;
-  /** fnv1a of the connection string: names this cluster's coordinator. */
+  /** The other objects' load, from the last heartbeat reply. */
+  peers: PeerState;
+  /** fnv1a of the connection string. */
   cluster: string;
   coord: CoordState;
 }
@@ -289,16 +289,10 @@ interface CoordState {
   lastError: string | null;
 }
 
-/** Per runtime: the last board read, and whether a sync is running. */
-interface BoardState {
-  db: string | null;
-  syncedAt: number;
-  running: boolean;
+/** Per runtime: the other objects' load as object 0 last returned it. */
+interface PeerState {
   peers: Array<[number, number, number]>;
   readAt: number;
-  /** After an error (for example no write permission), the board rests until this time. */
-  restUntil: number;
-  indexed: boolean;
 }
 
 /** A value with an idle timeout: touched on use, expired (and cleaned up) when idle. */
@@ -347,8 +341,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     transactionIdleMs = 30_000,
     idempotencyCollection = 'mep_idempotency',
     idempotencyTtlSec = 86_400,
-    board,
-    coordinator = 'MONGO_COORDINATOR',
+    coordinator = true,
+    binding = 'MONGO_POOL',
     beatMs = 1000,
     waitQueue = 8,
     laneShares = { batch: 0.75, background: 0.5 },
@@ -357,9 +351,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     pageBytes = 4 * 1024 * 1024,
     bson,
   } = options;
-  const boardSpec = board === false || (board === undefined && coordinator !== false) ? null : (board ?? {});
-  const boardOpts = boardSpec ? { collection: boardSpec.collection ?? 'mep_pool', db: boardSpec.db, intervalMs: boardSpec.intervalMs ?? 1000, freshMs: boardSpec.freshMs ?? 5000 } : null;
-  const peersFreshMs = boardOpts?.freshMs ?? 5000;
+  const coordOpts: PoolCoordinatorOptions | null = coordinator === false ? null : typeof coordinator === 'object' && coordinator ? coordinator : {};
+  const peersFreshMs = coordOpts?.freshMs ?? 5000;
   if (typeof MongoClient !== 'function') throw new TypeError('defineMongoObject needs the MongoClient class');
   const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
   const denied = new Set([...ALWAYS_DENIED, ...deny]);
@@ -391,7 +384,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       },
     });
     const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: maxPoolSize, min: 1, max: maxPoolSize }, targetDelayMs });
-    const rt: Runtime = { host, gate, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), board: { db: boardOpts?.db ?? null, syncedAt: -Infinity, running: false, peers: [], readAt: -Infinity, restUntil: 0, indexed: false }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, failures: 0, retryAt: 0, lastError: null } };
+    const rt: Runtime = { host, gate, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, failures: 0, retryAt: 0, lastError: null } };
     if (batch) {
       const windowMs = batch.windowMs ?? 2;
       const maxSize = batch.maxSize ?? 100;
@@ -646,52 +639,6 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   }
 
   /**
-   * Publishes this object's load and reads the others', at most once per interval, never on the
-   * request path: the caller does not await it, and a failure only rests the board for a minute.
-   * Cost per object: 2 small commands per interval while it has traffic, nothing when idle.
-   * Rows: one per object (`_id: pool:slot`), so writers never contend on one document.
-   */
-  function syncBoard(rt: Runtime, me: { pool: string; slot: number }, waitUntil: ((p: Promise<unknown>) => void) | null): void {
-    const b = rt.board;
-    const t = Date.now();
-    if (!boardOpts || !b.db || b.running || t < b.restUntil || t - b.syncedAt < boardOpts.intervalMs) return;
-    b.running = true;
-    b.syncedAt = t;
-    const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
-    const work = rt.host
-      .run(async (client) => {
-        const coll = client.db(b.db as string).collection(boardOpts.collection);
-        const call = <R>(m: string, ...a: unknown[]): Promise<R> => (coll[m] as (...x: unknown[]) => Promise<R>).apply(coll, a);
-        if (!b.indexed) {
-          b.indexed = true;
-          void call('createIndex', { at: 1 }, { expireAfterSeconds: 3600 }).catch(() => (b.indexed = false));
-        }
-        const since = new Date(t - boardOpts.freshMs);
-        const [, rows] = await Promise.all([
-          call('updateOne', { _id: `${me.pool}:${me.slot}` }, { $set: { pool: me.pool, slot: me.slot, ...load, at: new Date(t) } }, { upsert: true }),
-          (coll['find'] as (f: unknown, o: unknown) => { toArray(): Promise<Array<{ slot?: unknown; active?: unknown; limit?: unknown; at?: unknown }>> })
-            .call(coll, { pool: me.pool, at: { $gte: since } }, { projection: { _id: 0, slot: 1, active: 1, limit: 1, at: 1 } })
-            .toArray(),
-        ]);
-        const read = Date.now();
-        b.peers = [];
-        for (const r of rows) {
-          if (typeof r.slot !== 'number' || r.slot === me.slot || typeof r.active !== 'number' || typeof r.limit !== 'number' || !(r.limit > 0)) continue;
-          const at = r.at instanceof Date ? r.at.getTime() : Number(r.at);
-          b.peers.push([r.slot, Math.round((r.active / r.limit) * 1000) / 1000, Math.max(0, read - at)]);
-        }
-        b.readAt = read;
-      })
-      .catch(() => {
-        b.restUntil = Date.now() + 60_000;
-      })
-      .finally(() => {
-        b.running = false;
-      });
-    waitUntil?.(work);
-  }
-
-  /**
    * A request marked `wait` comes from a Worker that found every object full: instead of refusing at
    * maxInFlight, the object queues it (up to `waitQueue` × maxInFlight more), bounded by its
    * deadline, and skips the CoDel refusal. Requests not marked `wait` are refused at once, so they
@@ -729,12 +676,15 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private readonly cursors = new Map<string, Held<HeldCursor>>();
     private readonly txs = new Map<string, Held<TxValue>>();
     private claim: { token: string; until: number } | null = null;
-    /** The pool and slot Workers address this object by (learned from requests). */
-    private me: { pool: string; slot: number } | null = null;
+    /** The pool, slot and object-name base Workers address this object by (learned from requests). */
+    private me: { pool: string; slot: number; base: string | null } | null = null;
     private readonly keepAlive: ((p: Promise<unknown>) => void) | null;
-    /** The coordinator namespace, or null when running without one. */
-    private readonly coordNs: NamespaceLike<unknown> | null;
-    private readonly configError: Error | null;
+    /** This object's id, to check that `binding` names this class. */
+    private readonly selfId: { equals?(other: unknown): boolean } | null;
+    /** The pool's own namespace, to reach object 0: undefined until first needed. */
+    private poolNs: NamespaceLike<unknown> | null | undefined = undefined;
+    /** The pool table, hosted when this object is object 0 (or is sent heartbeats). */
+    private table: CoordinatorTable | null = null;
 
     constructor(ctx: unknown, env: Env) {
       super(ctx, env);
@@ -742,38 +692,56 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       this.storage = ((ctx as { storage?: StorageLike } | null)?.storage ?? null) as StorageLike | null;
       const wu = (ctx as { waitUntil?: (p: Promise<unknown>) => void } | null)?.waitUntil;
       this.keepAlive = typeof wu === 'function' ? wu.bind(ctx) : null;
-      const ns = coordinator === false ? null : (this.vars[coordinator] as NamespaceLike<unknown> | undefined);
-      this.coordNs = ns && typeof ns.idFromName === 'function' ? ns : null;
-      this.configError =
-        coordinator !== false && !this.coordNs
-          ? Object.assign(new Error(`the pool coordinator binding ${coordinator} is missing: export a class from defineMongoCoordinator and bind it as ${coordinator} (see the get-started guide), or pass coordinator: false outside production`), { name: 'MongoEdgeConfigError' })
-          : null;
+      this.selfId = ((ctx as { id?: unknown } | null)?.id ?? null) as { equals?(other: unknown): boolean } | null;
     }
 
-    private coordStub(rt: Runtime, pool: string): MongoCoordinatorRpc {
-      const ns = this.coordNs as NamespaceLike<unknown>;
-      return ns.get(ns.idFromName(`${pool}-${rt.cluster}-coord`) as never) as MongoCoordinatorRpc;
+    /** The pool table this object hosts, created on first use. Leases live in this object's storage. */
+    private hosted(): CoordinatorTable {
+      this.table ??= new CoordinatorTable(this.storage, coordOpts ?? {}, this.vars, 'mep:leases');
+      return this.table;
     }
 
     /**
-     * Heartbeat to the coordinator, at most once per beatMs, never awaited by a request. Applies
-     * the peers and the lease it returns. On failure: keep the last lease (fail open) and back off
-     * 1 s, 2 s, … up to 30 s.
+     * Object 0 of this pool: this object itself (no RPC), or a stub through the pool's own binding.
+     * Throws when the binding is missing or does not name this class, so the heartbeat reports it.
      */
-    private beat(rt: Runtime, me: { pool: string; slot: number }): void {
+    private coordTarget(me: { pool: string; slot: number; base: string | null }): Pick<MongoObjectRpc, 'coordBeat' | 'coordLeave'> {
+      if (me.slot === 0) {
+        const table = this.hosted();
+        return { coordBeat: (b) => table.beat(b), coordLeave: (p, s, e) => table.leave(p, s, e) };
+      }
+      if (!me.base) throw new Error('the Worker did not say which pool this object belongs to: deploy the Worker and the pool object together');
+      if (this.poolNs === undefined) {
+        const ns = this.vars[binding] as NamespaceLike<unknown> | undefined;
+        let ok = Boolean(ns && typeof ns.idFromName === 'function' && typeof ns.get === 'function');
+        if (ok && this.selfId && typeof this.selfId.equals === 'function') ok = this.selfId.equals((ns as NamespaceLike<unknown>).idFromName(`${me.base}-${me.slot}`));
+        this.poolNs = ok ? (ns as NamespaceLike<unknown>) : null;
+      }
+      if (!this.poolNs) throw new Error(`the pool's binding ${binding} was not found or does not name this class: pass binding to defineMongoObject`);
+      const ns = this.poolNs;
+      return ns.get(ns.idFromName(`${me.base}-0`) as never) as MongoObjectRpc;
+    }
+
+    /**
+     * Heartbeat to object 0, at most once per beatMs, never awaited by a request. Applies the peers
+     * and the lease it returns. On failure: keep the last lease (fail open) and back off 1 s, 2 s, …
+     * up to 30 s.
+     */
+    private beat(rt: Runtime, me: { pool: string; slot: number; base: string | null }): void {
       const c = rt.coord;
       const t = Date.now();
       if (c.running || t < c.retryAt || t - c.lastAt < beatMs) return;
       c.running = true;
       c.lastAt = t;
       const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      const key = me.base ?? me.pool;
       const work = whereAmI()
         .catch(() => null)
-        .then((colo) => this.coordStub(rt, me.pool).beat({ pool: me.pool, slot: me.slot, load, want: rt.maxPoolSize, colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
+        .then((colo) => this.coordTarget(me).coordBeat({ pool: key, slot: me.slot, load, want: rt.maxPoolSize, colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
         .then(
           (reply) => {
-            rt.board.peers = Array.isArray(reply.peers) ? reply.peers : [];
-            rt.board.readAt = Date.now();
+            rt.peers.peers = Array.isArray(reply.peers) ? reply.peers : [];
+            rt.peers.readAt = Date.now();
             if (reply.lease) {
               c.epoch = reply.lease.epoch;
               c.granted = reply.lease.granted;
@@ -806,12 +774,27 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       rt.coord.epoch = undefined;
       rt.coord.granted = null;
       rt.coord.lastAt = -Infinity;
-      rt.board.peers = [];
-      if (!this.coordNs || !me) return;
-      const work = this.coordStub(rt, me.pool)
-        .leave(me.pool, me.slot, epoch)
+      rt.peers.peers = [];
+      if (!coordOpts || !me) return;
+      const work = Promise.resolve()
+        .then(() => this.coordTarget(me).coordLeave(me.base ?? me.pool, me.slot, epoch))
         .catch(() => false);
       this.keepAlive?.(work);
+    }
+
+    // ── pool coordination (object 0) ──────────────────────────────────────────────────────────────
+
+    /** A heartbeat from another object of this pool. O(P) for P objects. */
+    async coordBeat(input: Beat): Promise<BeatReply> {
+      return this.hosted().beat(input);
+    }
+
+    async coordLeave(pool: string, slot: number, epoch?: number): Promise<boolean> {
+      return this.hosted().leave(pool, slot, epoch);
+    }
+
+    async coordStats(): Promise<Omit<CoordinatorStats, 'placement'>> {
+      return this.hosted().stats();
     }
 
     private resolveUri(uri: string | undefined): string {
@@ -820,15 +803,14 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       return value;
     }
 
-    /** This object's load, plus the pool board's view of the others while it is fresh. Starts a board sync when due. */
+    /** This object's load, plus object 0's view of the others while it is fresh. Sends a heartbeat when due. */
     private load(rt: Runtime | null): WireLoad {
       if (!rt) return { active: 0, limit: 1, queueMs: 0 };
       const out: WireLoad = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
       if (this.me) {
-        if (this.coordNs) this.beat(rt, this.me);
-        if (boardOpts) syncBoard(rt, this.me, this.keepAlive);
-        const age = Date.now() - rt.board.readAt;
-        if (rt.board.peers.length && age <= peersFreshMs) out.peers = rt.board.peers.map(([slot, ratio, a]) => [slot, ratio, a + age]);
+        if (coordOpts) this.beat(rt, this.me);
+        const age = Date.now() - rt.peers.readAt;
+        if (rt.peers.peers.length && age <= peersFreshMs) out.peers = rt.peers.peers.map(([slot, ratio, a]) => [slot, ratio, a + age]);
       }
       return out;
     }
@@ -839,20 +821,18 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     }
 
     /** Common entry: version, cluster, deadline. Returns the runtime, or a reply to send at once. */
-    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
+    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number; base?: string | undefined } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
       if (!request || typeof request.v !== 'number' || request.v < MIN_PROTOCOL_VERSION || request.v > PROTOCOL_VERSION) {
         return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not between ${MIN_PROTOCOL_VERSION} and ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: this.load(null) } };
       }
       let rt: Runtime;
       try {
-        if (this.configError) throw this.configError;
         rt = runtimeFor(this.runtimes, this.resolveUri(request.uri), this.vars, (closed) => this.left(closed));
       } catch (error) {
         return { reply: this.fail(error, null) };
       }
       const from = request.from;
-      if (from && typeof from.pool === 'string' && Number.isInteger(from.slot) && from.slot >= 0) this.me ??= { pool: from.pool, slot: from.slot };
-      if (!rt.board.db && typeof request.db === 'string' && request.db) rt.board.db = request.db;
+      if (from && typeof from.pool === 'string' && Number.isInteger(from.slot) && from.slot >= 0) this.me ??= { pool: from.pool, slot: from.slot, base: typeof from.base === 'string' && from.base ? from.base : null };
       if (!((request.budgetMs ?? 30_000) > 0)) return { reply: { ok: false, busy: true, reason: 'deadline passed', retryAfterMs: 0, load: this.load(rt) } };
       return { rt };
     }
@@ -1123,7 +1103,6 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     async warm(uri?: string): Promise<{ ok: boolean; ms: number; error?: string }> {
       const started = Date.now();
       try {
-        if (this.configError) throw this.configError;
         const rt = runtimeFor(this.runtimes, this.resolveUri(uri), this.vars, (closed) => this.left(closed));
         await rt.host.run(async () => undefined); // run() opens the client
         return { ok: true, ms: Date.now() - started };
@@ -1194,8 +1173,9 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           },
           cursors: [...this.cursors.values()].filter((c) => c.rt === rt).length,
           transactions: [...this.txs.values()].filter((t) => t.rt === rt).length,
-          coordinator: this.coordNs ? { granted: rt.coord.granted, degraded: rt.coord.failures > 0, error: rt.coord.lastError } : null,
+          coordinator: coordOpts ? { granted: rt.coord.granted, degraded: rt.coord.failures > 0, error: rt.coord.lastError } : null,
         })),
+        ...(this.table ? { pool: await this.table.stats() } : {}),
       };
     }
 

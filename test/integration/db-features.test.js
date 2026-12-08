@@ -1,12 +1,12 @@
-// Cursors, interactive transactions, idempotency keys, dynamic methods, the pool board, automatic
+// Cursors, interactive transactions, idempotency keys, dynamic methods, pool coordination, automatic
 // placement and overload, against a real MongoDB replica set through the official driver.
 // Every request and reply crosses structuredClone, as Workers RPC does. Run: npm run test:integration
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MongoClient, ObjectId, BSON } from 'mongodb';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import { mongoEdge, defineMongoObject, defineMongoCoordinator, MongoEdgeError, MongoEdgeBusyError, bsonBinaryCodec } from '../../dist/db/index.js';
-import { coordinatorNamespace } from '../helpers.js';
+import { mongoEdge, defineMongoObject, MongoEdgeError, MongoEdgeBusyError, bsonBinaryCodec } from '../../dist/db/index.js';
+import { poolNamespace } from '../helpers.js';
 
 let rs;
 let uri;
@@ -34,15 +34,13 @@ const memoryStorage = () => {
  * A namespace of pool objects. Every RPC method is reached through structuredClone. Records the
  * location hint each name was first created with, and every call by method.
  */
-function namespace({ env: envIn = {}, objectOptions = {}, coordinator = {} } = {}) {
-  const coord = coordinatorNamespace(defineMongoCoordinator, coordinator);
-  const env = { MONGO_COORDINATOR: coord, ...envIn };
+function namespace({ env: envIn = {}, objectOptions = {} } = {}) {
+  const env = { ...envIn };
   const Pool = defineMongoObject({ base: class {}, MongoClient, bson: BSON, clientOptions: { waitQueueTimeoutMS: 60_000 }, ...objectOptions });
   const instances = new Map();
   const hints = new Map();
   const calls = new Map();
-  return {
-    coord,
+  const ns = {
     instances,
     hints,
     calls,
@@ -50,7 +48,7 @@ function namespace({ env: envIn = {}, objectOptions = {}, coordinator = {} } = {
     get(id, opts) {
       if (!instances.has(id)) {
         hints.set(id, opts?.locationHint ?? null);
-        instances.set(id, new Pool({ storage: memoryStorage() }, { POOL_IDLE_MS: '60000', ...env }));
+        instances.set(id, new Pool({ storage: memoryStorage() }, { POOL_IDLE_MS: '60000', ...env, MONGO_POOL: ns }));
       }
       const obj = instances.get(id);
       return new Proxy(
@@ -67,6 +65,7 @@ function namespace({ env: envIn = {}, objectOptions = {}, coordinator = {} } = {
       );
     },
   };
+  return ns;
 }
 const client = (pool, extra = {}) => mongoEdge({ pool, uri, bson: BSON, hedge: false, ...extra });
 
@@ -117,7 +116,7 @@ test('any driver method: db.command, listCollections, indexes, rename, run(), JS
   await assert.rejects(a.insertOne({ sku: 'x' }), (e) => e instanceof MongoEdgeError && e.code === 11000 && e.details.keyValue?.sku === 'x');
   assert.equal(await a.run('estimatedDocumentCount'), 1);
   assert.equal(await a.isCapped(), false, 'untyped driver methods pass through by name');
-  assert.deepEqual((await db.listCollections({ name: { $not: /^mep_/ } }, { nameOnly: true })).map((x) => x.name), ['a'], 'the pool board lives in mep_pool');
+  assert.deepEqual((await db.listCollections({ name: { $not: /^mep_/ } }, { nameOnly: true })).map((x) => x.name), ['a'], 'MEP collections (mep_idempotency) are left out');
   assert.equal((await a.rename('b')).name, 'b');
   assert.equal(await db.dropCollection('b'), true);
   await assert.rejects(a.run('watch'), /change streams/);
@@ -201,36 +200,28 @@ test('BSON bytes codec on both sides: types intact, cursors stream', async () =>
   assert.ok((await c.insertOne({ k: 1 }, { idempotencyKey: 'bin-1' })).insertedId.equals(again.insertedId), 'stored binary results replay');
 });
 
-test('pool board: one row per object, updated in place, and replies carry the others\' load', async () => {
-  // The MongoDB board, as used without a coordinator (coordinator: false).
-  const pool = namespace({ objectOptions: { board: { intervalMs: 0 }, coordinator: false } });
-  const db = 'it_board';
-  const req = (slot) => ({ v: 2, uri, db, lane: 'user', calls: [{ coll: 'x', op: 'countDocuments', args: '[{}]' }], from: { pool: 'mongo', slot } });
-  const s0 = pool.get('o0');
-  const s1 = pool.get('o1');
-  for (let i = 0; i < 30; i += 1) {
-    await Promise.all([s0.execute(req(0)), s1.execute(req(1))]);
-    await sleep(5);
-  }
-  const rows = await direct.db(db).collection('mep_pool').find({}).toArray();
-  assert.deepEqual(rows.map((r) => r._id).sort(), ['mongo:0', 'mongo:1'], 'bounded: 60 updates, still one row per object');
-  // Peers arrive with the next board read: poll for the condition instead of guessing a delay.
+test('pool coordination against a real server: object 0 hosts the table, replies carry peers, nothing is written to MongoDB', async () => {
+  const pool = namespace({ objectOptions: { beatMs: 0, coordinator: { budget: 12 } } });
+  const db = 'it_coord';
+  const req = (slot) => ({ v: 2, uri, db, lane: 'user', calls: [{ coll: 'x', op: 'countDocuments', args: '[{}]' }], from: { pool: 'mongo', slot, base: 'mongo-t' } });
+  const s0 = pool.get('mongo-t-0');
+  const s1 = pool.get('mongo-t-1');
+  // Peers arrive with the next heartbeat reply: poll for the condition instead of guessing a delay.
   let reply;
   for (let i = 0; i < 100; i += 1) {
     await s1.execute(req(1));
     reply = await s0.execute(req(0));
     if (reply.load.peers?.some(([slot]) => slot === 1)) break;
-    await sleep(20);
+    await sleep(10);
   }
-  assert.ok(reply.load.peers?.some(([slot, ratio, age]) => slot === 1 && ratio >= 0 && age >= 0 && age < 5000), 'pool-0 reports pool-1');
+  assert.ok(reply.load.peers?.some(([slot, ratio, age]) => slot === 1 && ratio >= 0 && age >= 0 && age < 5000), 'object 0 reports object 1');
   assert.ok(!reply.load.peers.some(([slot]) => slot === 0), 'never itself');
-  // The TTL index is created in the background (never on a request's path): wait for it.
-  let ttl;
-  for (let i = 0; i < 100 && !ttl; i += 1) {
-    ttl = (await direct.db(db).collection('mep_pool').indexes()).find((x) => x.expireAfterSeconds);
-    if (!ttl) await sleep(20);
-  }
-  assert.ok(ttl, 'rows of objects gone for an hour are removed by a TTL index');
+  const table = (await s0.stats()).pool;
+  assert.equal(table.budget, 12);
+  assert.ok(table.granted <= 12 && table.objects.length === 2, 'object 0 holds both rows and the leases');
+  assert.ok(pool.calls.get('coordBeat') >= 1, 'object 1 reported over RPC');
+  const names = (await direct.db(db).listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name);
+  assert.ok(!names.includes('mep_pool'), 'no pool board collection: coordination costs the cluster nothing');
 });
 
 test('location auto: one measurement for the deployment, then every object uses the winner', async () => {

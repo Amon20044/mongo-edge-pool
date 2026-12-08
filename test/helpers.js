@@ -71,27 +71,32 @@ export function manualClock(start = 0) {
   return { now: () => t, advance: (ms) => (t += ms), set: (ms) => (t = ms) };
 }
 
+/** Durable Object storage in memory, with structuredClone like the real one. */
+export function memoryStorage() {
+  const m = new Map();
+  return { m, get: async (k) => structuredClone(m.get(k)), put: async (k, v) => void m.set(k, structuredClone(v)) };
+}
+
 /**
- * A coordinator namespace in memory: one coordinator object per name, every call through
- * structuredClone like Workers RPC. Pass `define` = defineMongoCoordinator from the build.
+ * A namespace of pool objects (one class from defineMongoObject), bound in each object's env as
+ * MONGO_POOL like Wrangler does, so objects reach object 0 through it. Every RPC goes through
+ * structuredClone. Ids are `{ name, equals }`, like DurableObjectId. Records every call; names in
+ * `down` throw, as an unreachable object would.
  */
-export function coordinatorNamespace(define, options = {}, env = {}) {
-  const Coordinator = define({ base: class {}, ...options });
+export function poolNamespace(Pool, env = {}) {
   const instances = new Map();
   const calls = [];
-  const storage = () => {
-    const m = new Map();
-    return { get: async (k) => structuredClone(m.get(k)), put: async (k, v) => void m.set(k, structuredClone(v)) };
-  };
-  return {
+  const down = new Set();
+  const idOf = (name) => ({ name, equals: (other) => other?.name === name });
+  const ns = {
     instances,
     calls,
-    down: false,
-    idFromName: (name) => name,
-    get(id) {
-      if (!instances.has(id)) instances.set(id, new Coordinator({ storage: storage() }, env));
-      const obj = instances.get(id);
-      const ns = this;
+    down,
+    idFromName: (name) => idOf(name),
+    get(id, options) {
+      const name = id.name;
+      if (!instances.has(name)) instances.set(name, new Pool({ id: idOf(name), storage: memoryStorage(), location: options?.locationHint ?? null }, { ...env, MONGO_POOL: ns }));
+      const obj = instances.get(name);
       return new Proxy(
         {},
         {
@@ -99,12 +104,13 @@ export function coordinatorNamespace(define, options = {}, env = {}) {
             method === 'then'
               ? undefined
               : async (...args) => {
-                  calls.push({ id, method });
-                  if (ns.down) throw new Error('coordinator unreachable');
+                  calls.push({ name, method });
+                  if (down.has(name)) throw new Error(`${name} unreachable`);
                   return structuredClone(await obj[method](...structuredClone(args)));
                 },
         }
       );
     },
   };
+  return ns;
 }

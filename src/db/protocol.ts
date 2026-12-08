@@ -115,8 +115,11 @@ export interface OpRequest {
    * instead of refusing. Default false: refuse at once, so the caller spills to a free object.
    */
   wait?: boolean | undefined;
-  /** Which pool and slot the caller addressed, so the object can publish its load under that name. */
-  from?: { pool: string; slot: number } | undefined;
+  /**
+   * Which pool and slot the caller addressed, and `base`, the object-name prefix (`<prefix>-<cluster>`):
+   * object `slot` is named `<base>-<slot>`, and object 0 (`<base>-0`) coordinates the pool.
+   */
+  from?: { pool: string; slot: number; base?: string | undefined } | undefined;
 }
 
 /** Opens a server-side cursor and returns its first batch. */
@@ -139,9 +142,9 @@ export interface WireLoad {
   /** Smoothed queue delay, in ms. */
   queueMs: number;
   /**
-   * The other objects of the pool as this object last read them from the shared pool board:
+   * The other objects of the pool as object 0 last reported them to this object:
    * [slot, load ratio, age in ms]. Lets every Worker isolate balance on the whole pool's load from
-   * any reply, without extra requests. Absent when the board is off or not read yet.
+   * any reply, without extra requests. Absent when coordination is off or no heartbeat ran yet.
    */
   peers?: Array<[number, number, number]> | undefined;
 }

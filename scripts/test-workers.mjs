@@ -30,7 +30,7 @@ let failed = 0;
 try {
   await waitForServer();
   const run = `r${Date.now()}`;
-  for (const route of ['/rpc', '/crud', '/concurrent', '/nobson', '/busy', '/cursor', '/tx', '/idem', '/dynamic', '/coordinator', '/limits', '/board', '/auto']) {
+  for (const route of ['/rpc', '/crud', '/concurrent', '/nobson', '/busy', '/cursor', '/tx', '/idem', '/dynamic', '/coordinator', '/limits', '/auto']) {
     const res = await fetch(`${base}${route}?run=${run}`);
     const body = await res.json().catch(async () => ({ ok: false, checks: [{ name: 'response was not JSON', ok: false, detail: await res.text() }] }));
     console.log(`\n${body.ok ? '✔' : '✖'} ${route}`);
@@ -54,7 +54,7 @@ process.exit(failed ? 1 : 0);
 
 /**
  * Load: `waves` rounds of `parallel` Worker invocations at once, each running `n` mixed calls
- * (1 insert : 3 finds), with the pool board on and off. Fails on any error other than a clean busy
+ * (1 insert : 3 finds), with pool coordination on and off. Fails on any error other than a clean busy
  * refusal. Latencies are local (workerd and mongod on this machine): compare them, do not quote them.
  */
 async function load(run) {
@@ -63,8 +63,8 @@ async function load(run) {
   const waves = Number(process.env.LOAD_WAVES ?? 6);
   const q = (xs, p) => xs[Math.min(xs.length - 1, Math.floor(p * xs.length))]?.toFixed(1);
   let bad = 0;
-  const modes = ['on', 'mongo', 'off'];
-  console.log(`\nload: ${waves} waves × ${parallel} invocations × ${n} calls per mode, modes interleaved (on = coordinator, mongo = MongoDB board, off = no shared table)`);
+  const modes = ['on', 'off'];
+  console.log(`\nload: ${waves} waves × ${parallel} invocations × ${n} calls per mode, modes interleaved (on = coordinated by object 0, off = no shared table)`);
   const out = Object.fromEntries(modes.map((m) => [m, { lat: [], busy: 0, errors: 0 }]));
   for (let w = 0; w < waves * modes.length; w += 1) {
     const board = modes[w % modes.length];
