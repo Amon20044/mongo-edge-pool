@@ -1,4 +1,5 @@
 ---
+title: "MongoDB client for Cloudflare Workers: the full driver API"
 navTitle: Database client
 description: The mongo-edge-pool/db API. Create one db from your Durable Object binding and connection string, and use every driver method, cursors, interactive transactions and idempotency keys, while the pool handles routing, waiting and backpressure.
 ---

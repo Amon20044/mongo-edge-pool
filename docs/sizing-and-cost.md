@@ -1,3 +1,8 @@
+---
+title: "MongoDB connections and Durable Objects cost: sizing"
+navTitle: Sizing and cost
+---
+
 # Sizing and cost
 
 This page shows you how to choose `POOL_SIZE` and the client's `maxPoolSize`, check them against your

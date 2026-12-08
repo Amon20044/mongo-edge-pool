@@ -1,3 +1,8 @@
+---
+title: "Admission control: priority lanes and backpressure"
+navTitle: Admission control
+---
+
 # Admission control
 
 The pool host limits how many requests one object runs at once with `maxInFlight`. That is enough for

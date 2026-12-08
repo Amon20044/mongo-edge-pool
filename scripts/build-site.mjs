@@ -3,6 +3,8 @@
 //   node scripts/build-site.mjs                    the site
 //   node scripts/build-site.mjs --artifact <file>  the landing page as one self-contained HTML fragment
 //   BASE_PATH=/mongo-edge-pool/ node ...           absolute base for 404.html when served from a subpath
+//   SITE_MIRROR=1 node ...                         a mirror (GitHub Pages): every page redirects to its
+//                                                  canonical URL on mep.heyamon.com
 //
 // Sources
 //   site/index.html            landing page body ({{BASE}}, {{ICON:name}}, {{VERSION}}, <!--CHROME-->, <!--FOOTER-->)
@@ -16,6 +18,7 @@
 // Every page links with relative URLs, so the same build works at a domain root and under a subpath.
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, copyFileSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Marked } from 'marked';
@@ -29,6 +32,42 @@ const REPO = 'https://github.com/Amon20044/mongo-edge-pool';
 const NAME = 'MEP';
 const FULL_NAME = 'MEP: Mongo Edge Pool';
 const pkg = JSON.parse(read('package.json'));
+const MIRROR = process.env.SITE_MIRROR === '1';
+const TODAY = new Date().toISOString().slice(0, 10);
+// IndexNow (Bing, Yandex, Seznam, Naver): a public key, served at /<key>.txt. Not a secret.
+const INDEXNOW_KEY = '5d0f3a9c7e214b8a9f6c2e1d4b7a8c90';
+
+// The people and things the pages are about, as schema.org entities with stable ids.
+const AUTHOR = { '@type': 'Person', '@id': 'https://heyamon.com/#person', name: 'Amon Sharma', url: 'https://heyamon.com', sameAs: ['https://github.com/Amon20044'] };
+const AUTHOR_REF = { '@id': AUTHOR['@id'] };
+const WEBSITE_REF = { '@id': `${SITE}#website` };
+const SOFTWARE_REF = { '@id': `${SITE}#software` };
+
+/** The date of the last commit that touched any of `paths` (YYYY-MM-DD), or today outside git. */
+const gitDates = new Map();
+function gitDate(...paths) {
+  const key = paths.join('\0');
+  if (!gitDates.has(key)) {
+    let date = '';
+    try {
+      date = execFileSync('git', ['log', '-1', '--format=%cs', '--', ...paths], { cwd: root, encoding: 'utf8' }).trim();
+    } catch {
+      // not a git checkout
+    }
+    gitDates.set(key, date || TODAY);
+  }
+  return gitDates.get(key);
+}
+/** The date of the commit that added `path`, or its last change. */
+function gitCreated(path) {
+  try {
+    const all = execFileSync('git', ['log', '--diff-filter=A', '--format=%cs', '--', path], { cwd: root, encoding: 'utf8' }).trim().split('\n');
+    return all[all.length - 1] || gitDate(path);
+  } catch {
+    return gitDate(path);
+  }
+}
+const latest = (...dates) => dates.filter(Boolean).sort().at(-1) || TODAY;
 
 const DOC_GROUPS = [
   ['Start here', ['get-started', 'existing-app', 'environment', 'database-client', 'benchmarks']],
@@ -312,9 +351,10 @@ const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com">
 
 const THEME_INIT = `<script>try{var t=localStorage.getItem('mep-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>`;
 
-function page({ path, title, description, type = 'website', jsonLd, current, body, markdown, noindex = false, base = baseFor(path), extraHead = '' }) {
+function page({ path, title, description, type = 'website', jsonLd, current, body, markdown, noindex = false, base = baseFor(path), extraHead = '', modified = null }) {
   const url = SITE + path;
   const image = `${SITE}assets/og.png`;
+  const imageAlt = 'MEP: warm MongoDB connections for Cloudflare Workers, pooled in Durable Objects';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -322,7 +362,8 @@ function page({ path, title, description, type = 'website', jsonLd, current, bod
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${escapeHtml(description)}">
-${noindex ? '<meta name="robots" content="noindex">\n' : ''}<link rel="canonical" href="${url}">
+${noindex ? '<meta name="robots" content="noindex">\n' : '<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">\n'}<link rel="canonical" href="${url}">
+${MIRROR && !noindex ? `<meta http-equiv="refresh" content="0; url=${url}">\n` : ''}<meta name="author" content="${AUTHOR.name}">
 <link rel="icon" href="${base}favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="${base}apple-touch-icon.png">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -335,10 +376,14 @@ ${noindex ? '<meta name="robots" content="noindex">\n' : ''}<link rel="canonical
 <meta property="og:image" content="${image}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta name="twitter:card" content="summary_large_image">
+<meta property="og:image:alt" content="${imageAlt}">
+<meta property="og:locale" content="en_US">
+${type === 'article' && modified ? `<meta property="article:modified_time" content="${modified}">\n` : ''}<meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${escapeHtml(title)}">
 <meta name="twitter:description" content="${escapeHtml(description)}">
 <meta name="twitter:image" content="${image}">
+<meta name="twitter:image:alt" content="${imageAlt}">
+<link rel="alternate" type="application/atom+xml" title="MEP guides" href="${base}feed.xml">
 ${markdown ? `<link rel="alternate" type="text/markdown" href="${markdown}">\n` : ''}<link rel="alternate" type="text/plain" title="llms.txt" href="${base}llms.txt">
 ${FONTS}
 <link rel="stylesheet" href="${base}assets/style.css">
@@ -406,7 +451,7 @@ function docPage(doc) {
   const jsonLd = {
     '@context': 'https://schema.org',
     '@graph': [
-      { '@type': 'TechArticle', headline: doc.title, description: doc.description, url: SITE + doc.path, inLanguage: 'en', dateModified: new Date().toISOString().slice(0, 10), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' }, isPartOf: { '@type': 'WebSite', name: FULL_NAME, url: SITE }, about: ['MongoDB', 'Cloudflare Workers', 'Durable Objects', 'Connection pooling'] },
+      { '@type': 'TechArticle', '@id': `${SITE}${doc.path}#article`, headline: doc.title, description: doc.description, url: SITE + doc.path, mainEntityOfPage: SITE + doc.path, inLanguage: 'en', datePublished: gitCreated(doc.source), dateModified: gitDate(doc.source), author: AUTHOR, publisher: AUTHOR_REF, isPartOf: WEBSITE_REF, about: [SOFTWARE_REF, { '@type': 'Thing', name: 'MongoDB' }, { '@type': 'Thing', name: 'Cloudflare Workers' }, { '@type': 'Thing', name: 'Durable Objects' }, { '@type': 'Thing', name: 'Connection pooling' }], image: `${SITE}assets/og.png` },
       breadcrumbs([[FULL_NAME, ''], ['Docs', 'docs/'], [doc.title, doc.path]]),
     ],
   };
@@ -425,7 +470,7 @@ ${html}
   </article>
   ${tocHtml(list)}
 </main>`;
-  return page({ path: doc.path, title: `${doc.title} · ${FULL_NAME}`, description: doc.description, type: 'article', jsonLd, current: doc.slug === 'get-started' ? 'start' : doc.slug === 'benchmarks' ? 'bench' : 'docs', body, markdown: `../${doc.slug}.md` });
+  return page({ path: doc.path, title: `${doc.title} · ${NAME}`, description: doc.description, type: 'article', jsonLd, current: doc.slug === 'get-started' ? 'start' : doc.slug === 'benchmarks' ? 'bench' : 'docs', body, markdown: `../${doc.slug}.md`, modified: gitDate(doc.source) });
 }
 
 function guidePage(g) {
@@ -443,7 +488,7 @@ function guidePage(g) {
   const jsonLd = {
     '@context': 'https://schema.org',
     '@graph': [
-      { '@type': 'TechArticle', headline: g.title, description: g.description, url: SITE + g.path, inLanguage: 'en', keywords: g.keywords.join(', '), proficiencyLevel: g.audience === 'beginner' ? 'Beginner' : g.audience === 'advanced' ? 'Expert' : 'Intermediate', ...(g.updated ? { dateModified: g.updated, datePublished: g.updated } : {}), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' }, publisher: { '@type': 'Organization', name: FULL_NAME, url: SITE }, isPartOf: { '@type': 'WebSite', name: FULL_NAME, url: SITE } },
+      { '@type': 'TechArticle', '@id': `${SITE}${g.path}#article`, headline: g.title, description: g.description, url: SITE + g.path, mainEntityOfPage: SITE + g.path, inLanguage: 'en', keywords: g.keywords.join(', '), proficiencyLevel: g.audience === 'beginner' ? 'Beginner' : g.audience === 'advanced' ? 'Expert' : 'Intermediate', datePublished: gitCreated(g.source), dateModified: latest(g.updated, gitDate(g.source)), timeRequired: `PT${g.minutes}M`, author: AUTHOR, publisher: AUTHOR_REF, isPartOf: WEBSITE_REF, about: SOFTWARE_REF, image: `${SITE}assets/og.png` },
       breadcrumbs([[FULL_NAME, ''], ['Learn', 'learn/'], [g.h1, g.path]]),
       ...(faqItems.length ? [{ '@type': 'FAQPage', mainEntity: answerFaq(faqItems) }] : []),
     ],
@@ -454,7 +499,7 @@ function guidePage(g) {
   <article class="article">
     ${crumbsHtml(base, [['Learn', 'learn/'], [g.h1, g.path]])}
     <div class="prose"><h1>${escapeHtml(g.h1)}</h1></div>
-    <div class="article-meta"><span class="lvl ${g.audience}">${level}</span><span class="pill">${icon('timer')}${g.minutes} min read</span>${g.updated ? `<span class="pill">Updated ${g.updated}</span>` : ''}</div>
+    <div class="article-meta"><span class="lvl ${g.audience}">${level}</span><span class="pill">${icon('timer')}${g.minutes} min read</span><span class="pill">Updated <time datetime="${latest(g.updated, gitDate(g.source))}">${latest(g.updated, gitDate(g.source))}</time></span><span class="pill">By <a href="https://heyamon.com" rel="author">${AUTHOR.name}</a></span></div>
     ${answerHtml ? `<div class="answer">${answerHtml.replace(/^<p>|<\/p>\s*$/g, '')}</div>` : ''}
     <div class="prose">
 ${html}
@@ -468,7 +513,7 @@ ${faqItems.length ? `<h2 id="faq">Questions and answers<a class="h-anchor" href=
   </article>
   ${tocHtml(faqItems.length ? [...list, { depth: 2, id: 'faq', text: 'Questions and answers' }] : list)}
 </main>`;
-  return page({ path: g.path, title: `${g.title} · MEP`, description: g.description, type: 'article', jsonLd, current: 'learn', body, markdown: `../${g.slug}.md` });
+  return page({ path: g.path, title: /\bMEP\b/.test(g.title) ? g.title : `${g.title} · MEP`, description: g.description, type: 'article', jsonLd, current: 'learn', body, markdown: `../${g.slug}.md`, modified: latest(g.updated, gitDate(g.source)) });
 }
 
 function docsIndexPage() {
@@ -480,7 +525,7 @@ function docsIndexPage() {
   ${docGroups.map(([label, list]) => `<section class="section" style="padding-top:28px"><h2 class="group-title">${label}</h2><div class="index-grid">${list.map((d) => `<a class="card-link" href="${base}${d.path}"><b>${escapeHtml(d.navTitle)}</b><span>${escapeHtml(d.description)}</span></a>`).join('')}</div></section>`).join('')}
 </main>`;
   const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'CollectionPage', name: 'MEP documentation', url: SITE + path, hasPart: docs.map((d) => ({ '@type': 'TechArticle', headline: d.title, url: SITE + d.path })) }, breadcrumbs([[FULL_NAME, ''], ['Docs', path]])] };
-  return page({ path, title: `Documentation · ${FULL_NAME}`, description: 'MEP documentation: get started, architecture, sizing and cost, frameworks, operations and admission control for MongoDB on Cloudflare Workers.', jsonLd, current: 'docs', body });
+  return page({ path, title: `Documentation: MongoDB on Cloudflare Workers · MEP`, description: 'MEP documentation: get started, architecture, sizing and cost, frameworks, operations and admission control for MongoDB on Cloudflare Workers.', jsonLd, current: 'docs', body });
 }
 
 function learnIndexPage() {
@@ -495,7 +540,7 @@ function learnIndexPage() {
   }).join('')}
 </main>`;
   const jsonLd = { '@context': 'https://schema.org', '@graph': [{ '@type': 'CollectionPage', name: 'MEP guides', url: SITE + path, hasPart: guides.map((g) => ({ '@type': 'TechArticle', headline: g.title, url: SITE + g.path })) }, breadcrumbs([[FULL_NAME, ''], ['Learn', path]])] };
-  return page({ path, title: `Learn: load balancing, connection pooling and MongoDB on Workers · MEP`, description: 'Plain-language guides: what load balancing and connection pooling are, how to connect MongoDB to Cloudflare Workers, and how to fix too many connections.', jsonLd, current: 'learn', body });
+  return page({ path, title: `Learn: connection pooling and MongoDB on Workers · MEP`, description: 'Plain-language guides: what load balancing and connection pooling are, how to connect MongoDB to Cloudflare Workers, and how to fix too many connections.', jsonLd, current: 'learn', body });
 }
 
 function faqPage() {
@@ -519,8 +564,9 @@ function faqPage() {
 }
 
 const landing = {
-  title: 'MEP: Hyperdrive-style connection pooling for MongoDB on Cloudflare Workers',
-  description: 'The Hyperdrive-style pool for MongoDB on Cloudflare Workers. MEP keeps warm, pooled MongoDB connections in Durable Objects, wakes more only under load, and sleeps when idle. Free, MIT, zero dependencies.',
+  // Under 60 characters, the main query first, so search results show it whole.
+  title: 'MongoDB connection pooling for Cloudflare Workers · MEP',
+  description: 'The Hyperdrive-style pool for MongoDB and Mongoose on Cloudflare Workers: warm connections in Durable Objects that scale to zero. Free, MIT.',
 };
 
 function landingBody(base) {
@@ -546,12 +592,46 @@ function landingPage() {
   const jsonLd = {
     '@context': 'https://schema.org',
     '@graph': [
-      { '@type': 'SoftwareSourceCode', name: FULL_NAME, alternateName: ['mongo-edge-pool', 'MEP Cloudflare', 'Mongo Edge Pool', 'Hyperdrive alternative for MongoDB', 'MongoDB connection pooler for Cloudflare Workers'], description: landing.description, url: SITE, codeRepository: REPO, programmingLanguage: ['JavaScript', 'TypeScript'], runtimePlatform: 'Cloudflare Workers', license: 'https://opensource.org/licenses/MIT', version: pkg.version, keywords: pkg.keywords.join(', '), author: { '@type': 'Person', name: 'Amon Sharma', url: 'https://heyamon.com' } },
-      { '@type': 'SoftwareApplication', name: FULL_NAME, applicationCategory: 'DeveloperApplication', operatingSystem: 'Cloudflare Workers', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }, url: SITE, downloadUrl: 'https://www.npmjs.com/package/mongo-edge-pool', softwareVersion: pkg.version },
-      { '@type': 'WebSite', name: FULL_NAME, url: SITE, description: landing.description },
+      { '@type': 'WebSite', '@id': WEBSITE_REF['@id'], name: FULL_NAME, alternateName: ['MEP', 'Mongo Edge Pool', 'mongo-edge-pool'], url: SITE, description: landing.description, inLanguage: 'en', publisher: AUTHOR_REF, about: SOFTWARE_REF },
+      AUTHOR,
+      {
+        '@type': ['SoftwareApplication', 'SoftwareSourceCode'],
+        '@id': SOFTWARE_REF['@id'],
+        name: FULL_NAME,
+        alternateName: ['mongo-edge-pool', 'Mongo Edge Pool', 'MEP', 'Hyperdrive alternative for MongoDB', 'MongoDB connection pooler for Cloudflare Workers'],
+        description: landing.description,
+        url: SITE,
+        sameAs: [REPO, 'https://www.npmjs.com/package/mongo-edge-pool'],
+        applicationCategory: 'DeveloperApplication',
+        applicationSubCategory: 'Database connection pooling',
+        operatingSystem: 'Cloudflare Workers',
+        softwareRequirements: 'Cloudflare Workers with nodejs_compat, SQLite-backed Durable Objects, the MongoDB Node.js driver',
+        softwareVersion: pkg.version,
+        version: pkg.version,
+        dateModified: gitDate('src', 'package.json'),
+        downloadUrl: 'https://www.npmjs.com/package/mongo-edge-pool',
+        installUrl: `${SITE}docs/get-started/`,
+        codeRepository: REPO,
+        programmingLanguage: ['TypeScript', 'JavaScript'],
+        runtimePlatform: 'Cloudflare Workers',
+        license: 'https://opensource.org/licenses/MIT',
+        isAccessibleForFree: true,
+        offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+        keywords: pkg.keywords.join(', '),
+        featureList: [
+          'Warm, pooled MongoDB connections in Durable Objects',
+          'Load-aware routing: fill, ramp, weighted round robin, wait queue',
+          'Scale to zero: idle objects close their connection and hibernate',
+          'Self-coordinating pool: pool-0 shares load and a global connection budget',
+          'Every MongoDB driver method, cursors, transactions, idempotency keys',
+          'Runs an existing Mongoose, Express or Hono app unchanged',
+        ],
+        author: AUTHOR_REF,
+        publisher: AUTHOR_REF,
+      },
     ],
   };
-  return page({ path, base, title: landing.title, description: landing.description, jsonLd, current: 'home', body: landingBody(base), extraHead: `<script src="${base}assets/scene.js" defer></script>\n` });
+  return page({ path, base, title: landing.title, description: landing.description, jsonLd, current: 'home', body: landingBody(base), modified: gitDate('site/index.html'), extraHead: `<script src="${base}assets/scene.js" defer></script>\n` });
 }
 
 function notFoundPage() {
@@ -599,13 +679,78 @@ function llmsFull() {
 }
 
 function sitemap() {
-  const today = new Date().toISOString().slice(0, 10);
-  const urls = [['', '1.0'], ['docs/', '0.8'], ['learn/', '0.8'], ['faq/', '0.7'], ...docs.map((d) => [d.path, '0.8']), ...guides.map((g) => [g.path, '0.7', g.updated])];
+  // lastmod is the last commit that changed each page's source, so search engines can trust it.
+  const docsDate = latest(...docs.map((d) => gitDate(d.source)));
+  const guidesDate = latest(...guides.map((g) => latest(g.updated, gitDate(g.source))));
+  const urls = [
+    ['', latest(gitDate('site/index.html', 'site/assets'), gitDate('package.json'))],
+    ['docs/', docsDate],
+    ...(guides.length ? [['learn/', guidesDate]] : []),
+    ...(faq.items.length ? [['faq/', gitDate('content/faq.md')]] : []),
+    ...docs.map((d) => [d.path, gitDate(d.source)]),
+    ...guides.map((g) => [g.path, latest(g.updated, gitDate(g.source))]),
+  ];
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${urls.map(([u, p, mod]) => `  <url><loc>${SITE}${u}</loc><lastmod>${mod || today}</lastmod><priority>${p}</priority></url>`).join('\n')}
+${urls.map(([u, mod]) => `  <url><loc>${SITE}${u}</loc><lastmod>${mod}</lastmod></url>`).join('\n')}
 </urlset>
 `;
+}
+
+/** An Atom feed of the guides, newest change first. */
+function feed() {
+  const entries = guides
+    .map((g) => ({ g, updated: latest(g.updated, gitDate(g.source)) }))
+    .sort((a, b) => b.updated.localeCompare(a.updated));
+  const x = (t) => escapeHtml(t);
+  return `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>MEP guides: MongoDB on Cloudflare Workers</title>
+  <subtitle>Connection pooling, Durable Objects and MongoDB on Cloudflare Workers, explained.</subtitle>
+  <link href="${SITE}feed.xml" rel="self"/>
+  <link href="${SITE}learn/"/>
+  <id>${SITE}learn/</id>
+  <updated>${entries[0]?.updated ?? TODAY}T00:00:00Z</updated>
+  <author><name>${AUTHOR.name}</name><uri>${AUTHOR.url}</uri></author>
+${entries.map(({ g, updated }) => `  <entry>
+    <title>${x(g.h1)}</title>
+    <link href="${SITE}${g.path}"/>
+    <id>${SITE}${g.path}</id>
+    <published>${gitCreated(g.source)}T00:00:00Z</published>
+    <updated>${updated}T00:00:00Z</updated>
+    <summary>${x(g.description)}</summary>
+  </entry>`).join('\n')}
+</feed>
+`;
+}
+
+/**
+ * Cloudflare static-asset redirects: one permanent URL per page. A path without its trailing slash,
+ * an old .html URL, and the old /guides/ paths move to the canonical URL with a 301.
+ */
+function redirectsFile() {
+  const lines = ['/index.html / 301', '/docs /docs/ 301', '/faq /faq/ 301'];
+  for (const d of docs) lines.push(`/docs/${d.slug} /docs/${d.slug}/ 301`, `/docs/${d.slug}.html /docs/${d.slug}/ 301`);
+  if (guides.length) {
+    lines.push('/learn /learn/ 301', '/guides /learn/ 301', '/guides/ /learn/ 301');
+    for (const g of guides) lines.push(`/learn/${g.slug} /learn/${g.slug}/ 301`, `/guides/${g.slug} /learn/${g.slug}/ 301`, `/guides/${g.slug}/ /learn/${g.slug}/ 301`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Cloudflare static-asset headers. The Markdown copies of each page name the HTML page as canonical,
+ * so search engines index one URL per page while assistants can still read the Markdown.
+ */
+function headersFile() {
+  const rules = [
+    ['/*', ['X-Content-Type-Options: nosniff', 'Referrer-Policy: strict-origin-when-cross-origin']],
+    ['/assets/*', ['Cache-Control: public, max-age=3600, stale-while-revalidate=86400']],
+    ['/search.json', ['X-Robots-Tag: noindex']],
+    ...docs.map((d) => [`/docs/${d.slug}.md`, [`Link: <${SITE}${d.path}>; rel="canonical"`]]),
+    ...guides.map((g) => [`/learn/${g.slug}.md`, [`Link: <${SITE}${g.path}>; rel="canonical"`]]),
+  ];
+  return `${rules.map(([path, hs]) => `${path}\n${hs.map((h) => `  ${h}`).join('\n')}`).join('\n')}\n`;
 }
 
 // ── artifact fragment ──────────────────────────────────────────────────────────────────────────────
@@ -642,7 +787,8 @@ if (artifactAt !== -1) {
   for (const d of docs) {
     write(`${d.path}index.html`, docPage(d)); pages++;
     write(`docs/${d.slug}.md`, d.markdown);
-    write(`docs/${d.slug}.html`, redirect(`./${d.slug}/`));
+    // Old docs/<slug>.html URLs: a 301 in _redirects on Cloudflare; this page on a mirror.
+    if (MIRROR) write(`docs/${d.slug}.html`, redirect(`./${d.slug}/`));
   }
   if (guides.length) {
     write('learn/index.html', learnIndexPage()); pages++;
@@ -657,7 +803,13 @@ if (artifactAt !== -1) {
   write('llms.txt', llmsTxt());
   write('llms-full.txt', llmsFull());
   write('sitemap.xml', sitemap());
-  write('robots.txt', `User-agent: *\nAllow: /\n\nSitemap: ${SITE}sitemap.xml\n`);
+  write('feed.xml', feed());
+  write('_redirects', redirectsFile());
+  write('_headers', headersFile());
+  write(`${INDEXNOW_KEY}.txt`, INDEXNOW_KEY);
+  // Every crawler may read everything, search engines and AI assistants alike. A mirror points
+  // crawlers at the canonical site instead.
+  write('robots.txt', MIRROR ? `User-agent: *\nAllow: /\n\nSitemap: ${SITE}sitemap.xml\n` : `# MEP: Mongo Edge Pool. Search engines and AI assistants are welcome.\n# Plain-text docs for assistants: ${SITE}llms.txt and ${SITE}llms-full.txt\nUser-agent: *\nAllow: /\n\nSitemap: ${SITE}sitemap.xml\n`);
   write('.nojekyll', '');
   copyFileSync(join(root, 'site/favicon.svg'), join(out, 'favicon.svg'));
   copyFileSync(join(root, 'site/apple-touch-icon.png'), join(out, 'apple-touch-icon.png'));

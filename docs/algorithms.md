@@ -1,4 +1,5 @@
 ---
+title: "Load balancing and admission algorithms for MongoDB pools"
 navTitle: Algorithms
 description: Every algorithm MEP uses to route, admit, batch and budget MongoDB work on Cloudflare Workers, where it runs, and its time and memory cost.
 ---

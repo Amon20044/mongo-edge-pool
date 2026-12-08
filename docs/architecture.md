@@ -1,3 +1,8 @@
+---
+title: "Architecture of a MongoDB pool on Durable Objects"
+navTitle: Architecture
+---
+
 # Architecture
 
 This page explains how mongo-edge-pool is built, the rules it never breaks, and the trade-offs it

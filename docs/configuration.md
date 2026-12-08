@@ -1,4 +1,5 @@
 ---
+title: "Configuration: every MEP option and its default"
 navTitle: Configuration
 description: Every MEP setting with its battle-tested default and allowed range. POOL_SIZE, idle close, requests in flight, overflow and MongoDB client options can all be changed to fit your traffic.
 ---

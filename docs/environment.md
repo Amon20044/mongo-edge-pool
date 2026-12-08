@@ -1,4 +1,5 @@
 ---
+title: "Environment variables and bindings for MongoDB on Workers"
 navTitle: Environment variables
 description: Every environment variable, binding and setting MEP reads, whether it is required or optional, its default, where to find the value, and how to set it with Wrangler.
 ---

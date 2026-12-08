@@ -1,4 +1,5 @@
 ---
+title: "Get started: MongoDB on Cloudflare Workers in 4 steps"
 navTitle: Get started
 description: Add MEP to a Cloudflare Worker in four steps. Export one pool object class, create one db with the pool binding and your connection string, and query MongoDB through warm, pooled connections in Durable Objects that coordinate themselves.
 ---
