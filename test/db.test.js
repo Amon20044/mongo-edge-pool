@@ -419,3 +419,30 @@ test('cursor next(), hasNext() and close() follow the driver: one document at a 
   await cur.close();
   assert.equal(await cur.next(), null, 'closed');
 });
+
+test('cells: traffic fills cell 0, spills into cell 1 only when cell 0 is full, and each write runs once', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1', POOL_CELLS: '2' };
+  const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 30 }) });
+  const edge = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, cells: 2, maxAttempts: 4, waitWhenFull: false, retryBudget: { ratio: 1, minPerSecond: 100, maxTokens: 100 } });
+  const items = edge.db('shop').collection('items');
+  await items.updateOne({ _id: 1 }, { $set: { first: true } });
+  assert.match(pool.log.gets[0], /^mongo-[a-z0-9]+-0$/, 'a quiet app uses cell 0 object 0, under its pre-cells name');
+  const settled = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
+  assert.deepEqual(settled.filter((s) => s.status === 'rejected').map((s) => s.reason?.message), []);
+  assert.equal(c.stats.updateOne, 5, 'each write ran once');
+  const used = new Set(pool.log.gets);
+  assert.ok([...used].some((n) => /-c1-[01]$/.test(n)), `cell 1 took the overflow (${[...used].join(', ')})`);
+  assert.equal(edge.stats().objects, 4);
+  assert.equal(edge.stats().cells, 2);
+});
+
+test('cells: a Worker whose cell count differs from POOL_CELLS is refused before anything runs', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const pool = rpcNamespace({ c, env: { MONGODB_URI: 'mongodb://env' } });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, cells: 2 }).db('shop').collection('items');
+  await assert.rejects(items.updateOne({ _id: 1 }, { $set: { x: 1 } }), (e) => e instanceof MongoEdgeError && /POOL_CELLS=1/.test(e.message));
+  assert.equal(c.stats.updateOne, 0, 'nothing ran');
+});
