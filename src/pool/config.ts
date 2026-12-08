@@ -4,7 +4,7 @@
 /** Cloudflare location hints: https://developers.cloudflare.com/durable-objects/reference/data-location/ */
 export const LOCATION_HINTS: readonly string[] = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me']);
 
-type IntegerKey = 'size' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'replicaSetMembers';
+type IntegerKey = 'size' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'objectConnections' | 'replicaSetMembers';
 
 /** key → [var suffix, default, min, max, meaning] */
 const INTEGERS: Readonly<Record<IntegerKey, readonly [string, number, number, number, string]>> = {
@@ -13,7 +13,8 @@ const INTEGERS: Readonly<Record<IntegerKey, readonly [string, number, number, nu
   maxInFlight: ['MAX_INFLIGHT', 64, 1, 4096, 'requests one object runs at once before refusing the next (503, overflow)'],
   maxAttempts: ['OVERFLOW_ATTEMPTS', 2, 1, 64, 'objects one request may try before the caller gets 503'],
   hintTtlMs: ['BUSY_HINT_MS', 2_000, 100, 60_000, 'how long the router skips an object that said it is busy'],
-  maxConnections: ['MAX_CONNECTIONS', 0, 0, 1_000_000, 'cluster connections this app may use; sets maxPoolSize per object (0: use maxPoolSize 8)'],
+  maxConnections: ['MAX_CONNECTIONS', 0, 0, 1_000_000, 'connections per MongoDB node this app may use; pool-0 shares them as leases that grow and shrink with load (0: no budget, 8 per object)'],
+  objectConnections: ['OBJECT_CONNECTIONS', 0, 0, 1_000, 'most connections one object may open, its maxPoolSize (0: 8, or up to 100 inside its lease when MAX_CONNECTIONS is set)'],
   replicaSetMembers: ['REPLICA_MEMBERS', 3, 1, 50, 'replica-set members the driver monitors (2 sockets each), for the connection budget'],
 };
 const RATIO = ['BUSY_RATIO', 0.85, 0.1, 1, 'load (active/limit) at which the router starts skipping an object'] as const;
@@ -24,8 +25,10 @@ export interface PoolConfig {
   maxInFlight: number;
   maxAttempts: number;
   hintTtlMs: number;
-  /** Cluster connections this app may use; 0 means unset (maxPoolSize 8 per object). */
+  /** Connections per MongoDB node this app may use; 0 means unset (maxPoolSize 8 per object). */
   maxConnections: number;
+  /** Most connections one object may open (its maxPoolSize); 0 means automatic. */
+  objectConnections: number;
   /** Replica-set members, for the connection budget. */
   replicaSetMembers: number;
   busyRatio: number;

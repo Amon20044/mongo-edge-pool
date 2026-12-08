@@ -96,6 +96,10 @@ export default {
           check('coalesced inserts: duplicates fail alone', inserts.filter((s) => s.status === 'fulfilled').length === 8 && inserts.filter((s) => s.status === 'rejected').length === 2);
           const stats = await env.MONGO_POOL.get(env.MONGO_POOL.idFromName(`mongo-${clusterId(env.MONGODB_URI)}-0`)).stats();
           check('pool object stats over RPC', Array.isArray(stats.clusters) && stats.clusters.length >= 1, stats.clusters[0] && { consolidated: stats.clusters[0].consolidated, batched: stats.clusters[0].batched, maxPoolSize: stats.clusters[0].maxPoolSize });
+          const conn = stats.clusters[0]?.connections;
+          // POOL_MAX_CONNECTIONS is set in wrangler.jsonc: elastic leases, and the driver's pool
+          // events (connectionCreated / connectionClosed) must reach the object in workerd.
+          check('elastic connections: sockets counted from driver events in workerd', conn?.elastic === true && typeof conn.open === 'number' && conn.open >= 1 && conn.limit >= 1, conn);
           break;
         }
         case '/rpc': {

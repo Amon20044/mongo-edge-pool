@@ -24,7 +24,7 @@
  */
 import { createPoolHost, type PoolHost } from '../pool/host.js';
 import { readPoolConfig } from '../pool/config.js';
-import { planConnections } from '../pool/budget.js';
+import { MONITOR_SOCKETS, planConnections, planElastic } from '../pool/budget.js';
 import { edgeClientOptions } from '../mongo.js';
 import { Gate } from '../admission/gate.js';
 import { OverloadError, DEFAULT_LANES, type Lane, type AcquireOptions } from '../admission/admission.js';
@@ -77,6 +77,8 @@ export interface SessionLike {
 /** The parts of a MongoClient the object uses. The official driver's `MongoClient` fits. */
 export interface MongoClientLike {
   connect(): Promise<unknown>;
+  /** The driver's events; the object counts open sockets per node from `connectionCreated` and `connectionClosed`. */
+  on?(event: string, listener: (event: { address?: string }) => void): unknown;
   close(): Promise<void>;
   db(name: string): DbLike;
   startSession?(): SessionLike;
@@ -193,6 +195,12 @@ export interface MongoObjectStats {
     limit: number;
     maxPoolSize: number;
     connection: { open: boolean; opens: number; closes: number };
+    /**
+     * MongoDB connections: operation sockets open on the busiest node (null until the driver reports
+     * pool events), the gate's limit now, what it would take if its lease allowed, and whether the
+     * limit is elastic (grows and shrinks between 1 and maxPoolSize).
+     */
+    connections: { open: number | null; limit: number; wanted: number; elastic: boolean };
     gate: ReturnType<Gate['stats']>;
     consolidated: number;
     batched: { batches: number; items: number };
@@ -262,9 +270,32 @@ const TIMED_OPS: ReadonlySet<string> = new Set(['findOne', 'find', 'aggregate', 
 /** Never callable: change streams hold a connection open for the stream, which a hibernating pool cannot. */
 const ALWAYS_DENIED = new Set(['watch', 'constructor']);
 
+/** Operation sockets on the node that has the most: Atlas limits connections per node. O(nodes). */
+function busiestNode(sockets: ReadonlyMap<string, number>): number {
+  let most = 0;
+  for (const n of sockets.values()) if (n > most) most = n;
+  return most;
+}
+
 interface Runtime {
   host: PoolHost<MongoClientLike>;
   gate: Gate;
+  /** pool-0 enforces POOL_MAX_CONNECTIONS with leases counted in connections per node. */
+  leased: boolean;
+  /** The gate's limit grows and shrinks between 1 and maxPoolSize with load. */
+  elastic: boolean;
+  /** The limit an elastic gate starts at, and the least it shrinks to when healthy. */
+  start: number;
+  /**
+   * With leases: the ceiling until object 0 grants a lease, and again whenever the lease runs out
+   * unrenewed or the client closes. Object 0 keeps this much free for every sleeping object, so
+   * waking never pushes the pool over the budget. Without leases: maxPoolSize.
+   */
+  wake: number;
+  /** Operation sockets open per node, from the driver's pool events; empty until the driver reports any. */
+  sockets: Map<string, number>;
+  /** The driver reported pool events at least once, so `sockets` is real. */
+  socketsKnown: boolean;
   flights: SingleFlight<Payload>;
   finder: Batcher<{ id: unknown }, Payload> | null;
   inserter: Batcher<{ doc: Record<string, unknown> }, Payload> | null;
@@ -284,6 +315,8 @@ interface CoordState {
   epoch: number | undefined;
   /** Permits granted, or null without a budget. */
   granted: number | null;
+  /** Local time after which the lease may have run out on object 0 (measured from when the heartbeat was sent). */
+  leaseUntil: number;
   failures: number;
   retryAt: number;
   lastError: string | null;
@@ -353,6 +386,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   } = options;
   const coordOpts: PoolCoordinatorOptions | null = coordinator === false ? null : typeof coordinator === 'object' && coordinator ? coordinator : {};
   const peersFreshMs = coordOpts?.freshMs ?? 5000;
+  const leaseTtlMs = coordOpts?.leaseTtlMs ?? 30_000;
   if (typeof MongoClient !== 'function') throw new TypeError('defineMongoObject needs the MongoClient class');
   const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
   const denied = new Set([...ALWAYS_DENIED, ...deny]);
@@ -368,10 +402,40 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     if (existing) return existing;
     const config = readPoolConfig(env);
     const requested = clientOptions['maxPoolSize'];
-    const maxPoolSize = typeof requested === 'number' ? requested : config.maxConnections > 0 ? planConnections({ maxConnections: config.maxConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize : 8;
+    // With POOL_MAX_CONNECTIONS and coordination, pool-0 shares the budget live: each object may grow
+    // to a generous ceiling, and its lease keeps the pool inside the budget. Without coordination the
+    // budget can only be split statically (planConnections). Without a budget: 8, as before.
+    const leased = config.maxConnections > 0 && coordOpts !== null;
+    const plan = leased ? planElastic({ maxConnections: config.maxConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers, objectConnections: typeof requested === 'number' ? requested : config.objectConnections }) : null;
+    const maxPoolSize =
+      typeof requested === 'number' ? requested
+      : plan ? plan.maxPoolSize
+      : config.objectConnections > 0 ? config.objectConnections
+      : config.maxConnections > 0 ? planConnections({ maxConnections: config.maxConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize
+      : 8;
+    const start = Math.min(8, maxPoolSize);
+    const elastic = maxPoolSize > start;
+    const wake = plan ? plan.wake : maxPoolSize;
     const host = createPoolHost<MongoClientLike>({
       open: async () => {
+        // Sockets open on demand up to maxPoolSize, and the driver closes them after maxIdleTimeMS,
+        // so the gate's limit (and the lease) decides how many exist. Its pool events give the
+        // real count per node, which the heartbeat reports so pool-0 counts draining sockets too.
         const client = new MongoClient(uri, edgeClientOptions({ ...clientOptions, maxPoolSize }));
+        rt.sockets.clear();
+        if (typeof client.on === 'function') {
+          client.on('connectionCreated', (e) => {
+            const at = String(e?.address ?? '');
+            rt.socketsKnown = true;
+            rt.sockets.set(at, (rt.sockets.get(at) ?? 0) + 1);
+          });
+          client.on('connectionClosed', (e) => {
+            const at = String(e?.address ?? '');
+            const n = (rt.sockets.get(at) ?? 1) - 1;
+            if (n > 0) rt.sockets.set(at, n);
+            else rt.sockets.delete(at);
+          });
+        }
         await client.connect();
         return client;
       },
@@ -383,8 +447,12 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
         if (event.type === 'closed') onClosed?.(rt);
       },
     });
-    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: maxPoolSize, min: 1, max: maxPoolSize }, targetDelayMs });
-    const rt: Runtime = { host, gate, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, failures: 0, retryAt: 0, lastError: null } };
+    // Elastic: start at 8, grow ×1.5 per healthy second while calls wait for a slot, shrink ×0.75
+    // per second it uses under half, back off ×0.7 when MongoDB slows down or refuses.
+    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: start, min: 1, max: maxPoolSize, ...(elastic ? { burst: 0.5, shrink: 0.75, floor: start } : {}) }, targetDelayMs });
+    // Fail safe: until object 0 grants a lease, the object runs inside the wake reserve object 0 keeps for it.
+    if (leased) gate.capAt(wake);
+    const rt: Runtime = { host, gate, leased, elastic, start, wake, sockets: new Map(), socketsKnown: false, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, leaseUntil: 0, failures: 0, retryAt: 0, lastError: null } };
     if (batch) {
       const windowMs = batch.windowMs ?? 2;
       const maxSize = batch.maxSize ?? 100;
@@ -730,14 +798,26 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private beat(rt: Runtime, me: { pool: string; slot: number; base: string | null }): void {
       const c = rt.coord;
       const t = Date.now();
+      // Fail safe: a lease that was not renewed in time may already be granted to another object.
+      // Drop to the wake reserve (object 0 keeps it for objects it no longer hears from) until it answers again.
+      if (c.granted !== null && rt.leased && t >= c.leaseUntil) {
+        c.epoch = undefined;
+        c.granted = null;
+        rt.gate.capAt(rt.wake);
+      }
       if (c.running || t < c.retryAt || t - c.lastAt < beatMs) return;
       c.running = true;
       c.lastAt = t;
       const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
       const key = me.base ?? me.pool;
+      // In connections (POOL_MAX_CONNECTIONS), an object costs its operation sockets plus the
+      // driver's 2 monitoring sockets on each node; Atlas limits connections per node.
+      const extra = rt.leased ? MONITOR_SOCKETS : 0;
+      const want = (rt.elastic ? rt.gate.adaptive.wanted() : rt.maxPoolSize) + extra;
+      const held = rt.leased && rt.socketsKnown ? busiestNode(rt.sockets) + extra : undefined;
       const work = whereAmI()
         .catch(() => null)
-        .then((colo) => this.coordTarget(me).coordBeat({ pool: key, slot: me.slot, load, want: rt.maxPoolSize, colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
+        .then((colo) => this.coordTarget(me).coordBeat({ pool: key, slot: me.slot, load, want, ...(held !== undefined ? { held } : {}), colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
         .then(
           (reply) => {
             rt.peers.peers = Array.isArray(reply.peers) ? reply.peers : [];
@@ -745,7 +825,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
             if (reply.lease) {
               c.epoch = reply.lease.epoch;
               c.granted = reply.lease.granted;
-              rt.gate.capAt(Math.max(1, reply.lease.granted));
+              c.leaseUntil = t + leaseTtlMs;
+              rt.gate.capAt(Math.max(1, reply.lease.granted - extra));
             } else if (c.granted !== null) {
               c.epoch = undefined;
               c.granted = null;
@@ -775,6 +856,10 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       rt.coord.granted = null;
       rt.coord.lastAt = -Infinity;
       rt.peers.peers = [];
+      // The lease is returned: start over inside the wake reserve, so a reopened client never runs on
+      // a lease that object 0 may have given to someone else.
+      if (rt.leased) rt.gate.capAt(rt.wake);
+      if (rt.elastic) rt.gate.reset(rt.start);
       if (!coordOpts || !me) return;
       const work = Promise.resolve()
         .then(() => this.coordTarget(me).coordLeave(me.base ?? me.pool, me.slot, epoch))
@@ -1165,6 +1250,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           limit: rt.host.limit,
           maxPoolSize: rt.maxPoolSize,
           connection: rt.host.stats().connection,
+          connections: { open: rt.socketsKnown ? busiestNode(rt.sockets) : null, limit: rt.gate.admission.limit, wanted: rt.gate.adaptive.wanted(), elastic: rt.elastic },
           gate: rt.gate.stats(),
           consolidated: rt.flights.stats().shared,
           batched: {

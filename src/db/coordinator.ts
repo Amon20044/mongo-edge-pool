@@ -27,6 +27,8 @@
  */
 import { LeaseTable, type Lease } from '../admission/leases.js';
 import type { WireLoad } from './protocol.js';
+import { readPoolConfig } from '../pool/config.js';
+import { planElastic } from '../pool/budget.js';
 import type { Placement, DurableObjectBaseClass } from './object.js';
 
 /** Durable Object storage, as `ctx.storage` provides it. */
@@ -46,8 +48,17 @@ export interface Beat {
   pool: string;
   slot: number;
   load: Pick<WireLoad, 'active' | 'limit' | 'queueMs'>;
-  /** Permits wanted (the object's maxPoolSize). */
+  /**
+   * Permits wanted. Without elastic connections: the object's maxPoolSize. With them: the
+   * operations it would run at once if allowed, plus its 2 monitoring sockets per node.
+   */
   want: number;
+  /**
+   * Connections the object holds open now on its busiest node (operation sockets from the driver's
+   * pool events, plus monitoring), when it knows. Sockets above its lease that have not closed yet
+   * still count against the budget, so the budget holds while a shrinking object drains.
+   */
+  held?: number | undefined;
   /** The epoch of the lease the object holds, to renew it. */
   epoch?: number | undefined;
   /** The Cloudflare location of the object, when known. */
@@ -72,10 +83,16 @@ export interface CoordinatorRow {
   at: number;
   /** Permits held, when a budget is set. */
   permits: number | null;
+  /** Permits the object asked for at its last heartbeat. */
+  want?: number | undefined;
+  /** Connections it reported open at its last heartbeat. */
+  held?: number | undefined;
 }
 
 export interface CoordinatorStats {
   budget: number | null;
+  /** What the budget counts: connections per node (POOL_MAX_CONNECTIONS) or operations (DB_GLOBAL_BUDGET). */
+  unit?: 'connections' | 'operations' | null;
   granted: number;
   objects: CoordinatorRow[];
   placement: Placement | null;
@@ -98,11 +115,18 @@ export interface MongoCoordinator extends MongoCoordinatorRpc {
 
 type SavedLeases = { epoch: number; leases: Record<string, Lease> };
 
+/** POOL_MAX_CONNECTIONS (connections per node this app may use), or 0 when unset or invalid. */
+export function connectionBudget(env: Record<string, unknown>): number {
+  const n = Math.floor(Number(env['POOL_MAX_CONNECTIONS']));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 /** Settings of the pool's built-in coordination (`defineMongoObject({ coordinator })`). */
 export interface PoolCoordinatorOptions {
   /**
-   * Concurrent operations shared by every object of a pool (a global connection budget).
-   * DB_GLOBAL_BUDGET in the environment overrides it. Unset or 0: no budget, only the load table.
+   * Concurrent operations shared by every object of a pool. DB_GLOBAL_BUDGET in the environment
+   * overrides it, and POOL_MAX_CONNECTIONS (connections per node, monitoring included) overrides
+   * both. Unset or 0: no budget, only the load table.
    */
   budget?: number | undefined;
   /** How long a lease lasts without a heartbeat, in ms. Default 30000. */
@@ -121,6 +145,10 @@ export class CoordinatorTable {
   private readonly storage: StorageLike | null;
   private readonly key: string;
   readonly budget: number | null;
+  readonly unit: 'connections' | 'operations' | null;
+  /** Connections: objects that may wake (POOL_SIZE), and what each costs while waking (kept free for every sleeping one). */
+  private readonly poolSize: number;
+  private readonly wakeCost: number;
   private readonly leaseTtlMs: number;
   private readonly maxPerObject: number;
   private readonly freshMs: number;
@@ -131,9 +159,14 @@ export class CoordinatorTable {
   constructor(storage: StorageLike | null, options: PoolCoordinatorOptions = {}, env: Record<string, unknown> = {}, key = 'leases') {
     this.storage = storage;
     this.key = key;
+    const connections = connectionBudget(env);
     const fromEnv = Number(env['DB_GLOBAL_BUDGET']);
-    const b = Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : (options.budget ?? 0);
+    const b = connections > 0 ? connections : Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : (options.budget ?? 0);
     this.budget = b > 0 ? Math.floor(b) : null;
+    this.unit = this.budget === null ? null : connections > 0 ? 'connections' : 'operations';
+    const config = readPoolConfig(env);
+    this.poolSize = config.size;
+    this.wakeCost = this.unit === 'connections' ? planElastic({ maxConnections: connections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers, objectConnections: config.objectConnections }).wakeCost : 0;
     this.leaseTtlMs = options.leaseTtlMs ?? 30_000;
     this.maxPerObject = options.maxPerObject ?? Infinity;
     this.freshMs = options.freshMs ?? 5000;
@@ -147,7 +180,11 @@ export class CoordinatorTable {
       const table = new LeaseTable({ budget: this.budget as number, ttlMs: this.leaseTtlMs, maxBlock: this.maxPerObject });
       const saved = await this.storage?.get<SavedLeases>(this.key);
       if (saved) {
-        for (const [id, l] of Object.entries(saved.leases ?? {})) table.restore(id, l);
+        // Renewals extend leases in memory only, so a stored expiry may be older than the lease
+        // really is. An object stops using its lease within one TTL of its last renewal, which
+        // happened before this restart: until now + TTL, every stored lease may still be in use.
+        const until = Date.now() + this.leaseTtlMs;
+        for (const [id, l] of Object.entries(saved.leases ?? {})) table.restore(id, { ...l, expiresAt: Math.max(l.expiresAt, until) });
         table.epoch = Math.max(table.epoch, saved.epoch ?? 0);
       }
       this.leases = table;
@@ -168,19 +205,41 @@ export class CoordinatorTable {
     const t = Date.now();
     const key = `${pool}:${slot}`;
     const load = input.load ?? { active: 0, limit: 1, queueMs: 0 };
+    const want = Math.max(1, Math.floor(Number(input.want)) || 1);
+    const held = Number.isFinite(Number(input.held)) && Number(input.held) >= 0 ? Math.floor(Number(input.held)) : undefined;
     let lease: BeatReply['lease'] = null;
     const table = await this.table();
     if (table) {
-      if (input.epoch !== undefined && table.renew(key, Number(input.epoch))) {
-        const l = table.leases.get(key) as Lease;
-        lease = { granted: l.permits, epoch: l.epoch, expiresAt: l.expiresAt };
+      // The object's fair share when the pool wants more than the budget (max-min fairness over
+      // the fresh rows), and what is really free: other objects' sockets above their leases have
+      // not closed yet, so they still count. Growth comes only from that room; an object above its
+      // fair share is resized down and drains through the driver's idle close.
+      // What the other objects of the pool cost: every awake one the most of its lease, the
+      // connections it reported open (sockets above a smaller lease drain through the driver's idle
+      // close, and count until they do) and wakeCost; every sleeping one wakeCost, because it may
+      // wake at any time and open that much before its first lease. The grant comes only from what
+      // is left, and is at least wakeCost when that fits, so by induction the sum stays inside the
+      // budget. The target is the max-min fair share of the budget left after the sleepers.
+      const { cost, asleep } = this.othersCost(pool, key, slot, t, table);
+      const budget = this.budget as number;
+      const room = budget - cost;
+      const fair = this.fairShare(pool, key, want, t, budget - asleep * this.wakeCost);
+      const target = Math.min(want, fair.share);
+      const next = Math.max(0, Math.min(this.maxPerObject, room, Math.max(target, this.wakeCost)));
+      const current = table.leases.get(key);
+      // Hysteresis: while the pool wants no more than the budget, keep a lease that is still safe and
+      // only a little above the target, instead of writing a new one every heartbeat (each new
+      // lease is a storage write). Under contention the fair share always applies.
+      const keep = !fair.contended && current !== undefined && current.permits > next && current.permits <= room && current.permits - next < Math.max(2, Math.ceil(current.permits * 0.2));
+      if (current && input.epoch !== undefined && current.epoch === Number(input.epoch) && (current.permits === next || keep) && table.renew(key, current.epoch)) {
+        lease = { granted: current.permits, epoch: current.epoch, expiresAt: current.expiresAt };
       } else {
-        const g = table.grant(key, Math.max(1, Number(input.want) || 1));
+        const g = table.grant(key, next);
         await this.save(table);
         lease = { granted: g.granted, epoch: g.epoch, expiresAt: g.expiresAt };
       }
     }
-    this.rows.set(key, { pool, slot, active: Number(load.active) || 0, limit: Math.max(1, Number(load.limit) || 1), queueMs: Number(load.queueMs) || 0, colo: input.colo ?? null, at: t, permits: lease ? lease.granted : null });
+    this.rows.set(key, { pool, slot, active: Number(load.active) || 0, limit: Math.max(1, Number(load.limit) || 1), queueMs: Number(load.queueMs) || 0, colo: input.colo ?? null, at: t, permits: lease ? lease.granted : null, want, ...(held !== undefined ? { held } : {}) });
     const peers: Array<[number, number, number]> = [];
     for (const r of this.rows.values()) {
       if (r.pool !== pool || r.slot === slot) continue;
@@ -189,6 +248,59 @@ export class CoordinatorTable {
       peers.push([r.slot, Math.round((r.active / r.limit) * 1000) / 1000, age]);
     }
     return { peers, lease };
+  }
+
+  /**
+   * Max-min fair share of the budget for `key`: if the fresh rows of the pool want no more than the
+   * budget, everyone gets what they want; otherwise water-filling, smallest wants first. O(P log P)
+   * for P objects (at most 64).
+   */
+  private fairShare(pool: string, key: string, want: number, t: number, budget: number): { share: number; contended: boolean } {
+    const wants: Array<[string, number]> = [[key, want]];
+    let total = want;
+    for (const [k, r] of this.rows) {
+      if (k === key || r.pool !== pool || t - r.at > this.leaseTtlMs || r.want === undefined) continue;
+      wants.push([k, r.want]);
+      total += r.want;
+    }
+    if (total <= budget) return { share: want, contended: false };
+    wants.sort((a, b) => a[1] - b[1]);
+    let left = budget;
+    for (let i = 0; i < wants.length; i += 1) {
+      const [k, w] = wants[i] as [string, number];
+      const share = Math.min(w, Math.floor(left / (wants.length - i)));
+      if (k === key) return { share: Math.max(1, share), contended: true };
+      left -= share;
+    }
+    return { share: 1, contended: true };
+  }
+
+  /**
+   * What the other objects of the pool cost against the budget, and how many may still wake.
+   * Awake: a live lease or a heartbeat within the lease TTL; cost max(lease, held, wakeCost).
+   * Asleep: the rest of POOL_SIZE (or of the highest slot seen); wakeCost each. In operations
+   * (DB_GLOBAL_BUDGET) wakeCost and held are 0, so this is the other leases. O(P).
+   */
+  private othersCost(pool: string, key: string, slot: number, t: number, table: LeaseTable): { cost: number; asleep: number } {
+    table.granted(); // reclaim expired leases first
+    const prefix = `${pool}:`;
+    const awake = new Map<string, number>();
+    let highest = slot;
+    for (const [k, l] of table.leases) {
+      if (k === key || !k.startsWith(prefix)) continue;
+      awake.set(k, l.permits);
+      const n = Number(k.slice(prefix.length));
+      if (Number.isInteger(n) && n > highest) highest = n;
+    }
+    for (const [k, r] of this.rows) {
+      if (k === key || r.pool !== pool || t - r.at > this.leaseTtlMs) continue;
+      awake.set(k, Math.max(awake.get(k) ?? 0, r.held ?? 0));
+      if (r.slot > highest) highest = r.slot;
+    }
+    let cost = 0;
+    for (const c of awake.values()) cost += Math.max(c, this.wakeCost);
+    const asleep = this.wakeCost > 0 ? Math.max(0, Math.max(this.poolSize, highest + 1) - 1 - awake.size) : 0;
+    return { cost: cost + asleep * this.wakeCost, asleep };
   }
 
   async leave(pool: string, slot: number, epoch?: number): Promise<boolean> {
@@ -204,7 +316,7 @@ export class CoordinatorTable {
 
   async stats(): Promise<Omit<CoordinatorStats, 'placement'>> {
     const table = await this.table();
-    return { budget: this.budget, granted: table?.granted() ?? 0, objects: [...this.rows.values()].sort((a, b) => a.slot - b.slot) };
+    return { budget: this.budget, unit: this.unit, granted: table?.granted() ?? 0, objects: [...this.rows.values()].sort((a, b) => a.slot - b.slot) };
   }
 }
 
