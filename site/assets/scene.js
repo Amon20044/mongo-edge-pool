@@ -19,9 +19,11 @@
   const L = { grid: layer('grid'), plat: layer('plats'), shadow: layer('shadows'), lanes: layer('lanes'), blocks: layer('blocks'), parts: layer('parts'), labels: layer('labels') };
 
   // Model constants (time runs faster than production).
-  // Routing as in the library: fill pool-0 below RAMP, spill a growing share between RAMP and BUSY,
-  // weighted round robin when every object is at RAMP or more, and a queue when all are full.
-  const SIZE = 5, CAP = 90, RAMP = 0.6, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MAX_POOL = 8;
+  // As in the library: each object runs at most MAX_POOL queries at once (its gate's limit, which
+  // starts at maxPoolSize and only backs off when MongoDB itself slows down), so it serves at most
+  // CAP queries a second. Calls past that wait in its gate, its in-flight count passes 60% of
+  // MAX_INFLIGHT, and the Worker spills new calls to the next object. Past every object, calls wait.
+  const SIZE = 5, MAX_POOL = 8, QUERY_S = 0.089, CAP = MAX_POOL / QUERY_S, IDLE_S = 5, CONNECT_S = 0.8;
 
   // World layout: tiers run along x, items along y.
   const TX = { clients: 0, workers: 230, pool: 470, db: 720 };
@@ -198,28 +200,20 @@
   }
 
   /**
-   * Steady-state load per object (0..1) for `r` requests a second, and the calls left waiting.
-   * Ramp: an object at load x keeps (1 − f) of what reaches it, f = (x − RAMP) / (BUSY − RAMP), so
-   * x = a for a ≤ RAMP, else x = 3.4a / (1 + 4a) for a = arriving / CAP (the fixed point; x < BUSY).
+   * Steady-state share per object (0..1 of CAP) for `r` queries a second: fill an object's
+   * connections, then the next; past the last object the rest waits.
    */
-  let regime = 'idle', waiting = 0, rampTo = 0;
+  let regime = 'idle', waiting = 0, saturated = 0;
   function targets(r) {
     const x = new Array(SIZE).fill(0);
     let inflow = r;
-    rampTo = 0;
     for (let k = 0; k < SIZE && inflow > 0; k++) {
-      const a = inflow / CAP;
-      x[k] = k === SIZE - 1 ? a : a <= RAMP ? a : (3.4 * a) / (1 + 4 * a);
+      x[k] = Math.min(1, inflow / CAP);
       inflow -= x[k] * CAP;
-      if (inflow > 0.01) rampTo = k + 1;
     }
-    waiting = 0;
-    if (r <= 0) regime = 'idle';
-    else if (x.every((v) => v >= RAMP)) {
-      const each = r / (SIZE * CAP);
-      x.fill(Math.min(1, each));
-      if (each > 1) { waiting = r - SIZE * CAP; regime = 'full'; } else regime = 'round robin';
-    } else regime = rampTo > 0 ? 'ramp' : 'fill';
+    saturated = x.filter((v) => v >= 0.999).length;
+    waiting = Math.max(0, inflow);
+    regime = r <= 0 ? 'idle' : waiting > 0.5 ? 'full' : saturated > 0 ? 'ramp' : 'fill';
     return x;
   }
 
@@ -347,20 +341,17 @@
       const label = o.state === 'asleep' ? 'asleep'
         : o.state === 'connecting' ? 'connecting'
         : o.state === 'idle' ? `idle · ${Math.max(0, Math.ceil(IDLE_S - o.quiet))}s`
-        : regime === 'full' ? '64/64 + queue'
-        : `${Math.min(64, Math.round(o.load * 64))}/64`;
+        : `${connectionsOf(o)}/${MAX_POOL}${regime === 'full' || (target[o.i] >= 0.999 && o.load > 0.97) ? ' + queue' : ''}`;
       const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : regime === 'full' ? '--rose' : o.i === 0 ? '--blue' : '--orange-2';
       objBadges[i].set(label, color);
     });
     coordBadge.set(coord.state === 'serving' ? `admin · ${ADMIN_RATE}/s` : coord.state === 'asleep' ? 'admin · asleep' : `admin · ${coord.state}`, coord.state === 'serving' ? '--violet' : coord.state === 'connecting' ? '--cyan' : '--sleep');
     dbBadge.set(`primary · ${conns} conns`);
-    const next = Math.min(SIZE - 1, rampTo);
     const text = {
       idle: 'All asleep. Nothing billed.',
-      fill: 'pool-0 serves everything.',
-      ramp: `pool-0 is busy, spilling to pool-${next}.`,
-      'round robin': 'Every object busy, spread evenly.',
-      full: 'Pool full. Extra calls wait, none fail.',
+      fill: `pool-0 serves it all on ${connectionsOf(objects[0])} of ${MAX_POOL} connections.`,
+      ramp: saturated === 1 ? `pool-0 uses all ${MAX_POOL} connections. The rest goes to pool-1.` : `pool-0 to pool-${saturated - 1} use all their connections. The rest goes to pool-${Math.min(SIZE - 1, saturated)}.`,
+      full: `All ${SIZE * MAX_POOL} connections busy. Extra calls wait, none fail.`,
     }[regime];
     if (status.dataset.regime !== regime || status.lastChild.textContent !== text) {
       status.dataset.regime = regime;

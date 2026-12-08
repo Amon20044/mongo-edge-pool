@@ -182,7 +182,7 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
           <div class="field-v"><output data-out="hours">8</output><span>h</span></div>
           <input id="c-hours" type="range" min="1" max="24" step="1" value="8">
         </div>
-        <p class="calc-note">Quiet hours run at 10% of peak.<span class="tip" tabindex="0" role="note" data-tip="30 ms per query in MongoDB. MEP: Durable Objects at $0.15 per million requests after 1 million, and $12.50 per million GB-s after 400,000, billed only while awake. VM: a 2 GB DigitalOcean droplet at $12 a month, one per 1,000 queries a second, always on. Container: Cloudflare Containers basic (1 GiB, 1/4 vCPU, half busy) beside the same Durable Object. Worker requests and the $5 Workers Paid minimum apply to every option and are left out.">{{ICON:info}}</span></p>
+        <p class="calc-note">Quiet hours run at 10% of peak.<span class="tip" tabindex="0" role="note" data-tip="30 ms per query in MongoDB. Durable Objects: $0.15 per million requests after 1 million, $12.50 per million GB-s after 400,000, 128 MB each. MEP objects are billed only while awake and hold up to 8 connections each, plus 6 for monitoring. Worker alone: a new MongoClient per request, about 300 ms to connect (Cloudflare's MongoDB guide). One Durable Object: Cloudflare's suggested pattern, one object holding the driver's default pool of 100, open all month; one object handles about 1,000 requests a second. Worker requests and the $5 Workers Paid minimum are the same for every option and left out.">{{ICON:info}}</span></p>
       </div>
       <div class="panel calc-out" aria-live="polite">
         <div class="calc-hero">
@@ -190,10 +190,9 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
           <span class="calc-v" data-r="cost">$0</span>
           <span class="calc-s" data-r="detail"></span>
         </div>
-        <ul class="vs" aria-label="The same traffic with the other options">
-          <li><div class="vs-n"><b>New connection per request</b><span data-r="direct-s"></span></div><span class="vs-c" data-r="direct">$0</span><span class="win" data-r="direct-w"></span></li>
-          <li><div class="vs-n"><b>Server you run</b><span data-r="vm-s"></span></div><span class="vs-c" data-r="vm">$0</span><span class="win" data-r="vm-w"></span></li>
-          <li><div class="vs-n"><b>Container</b><span data-r="ct-s"></span></div><span class="vs-c" data-r="ct">$0</span><span class="win" data-r="ct-w"></span></li>
+        <ul class="vs" aria-label="The same traffic without MEP">
+          <li><div class="vs-n"><b>Worker alone</b><span data-r="direct-s"></span></div><span class="vs-c" data-r="direct">$0</span><span class="win" data-r="direct-w"></span></li>
+          <li><div class="vs-n"><b>One Durable Object</b><span data-r="one-s"></span></div><span class="vs-c" data-r="one">$0</span><span class="win" data-r="one-w"></span></li>
         </ul>
       </div>
     </div>
