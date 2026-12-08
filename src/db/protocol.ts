@@ -119,7 +119,8 @@ export interface OpRequest {
    * Which pool and slot the caller addressed, and `base`, the object-name prefix (`<prefix>-<cluster>`):
    * object `slot` is named `<base>-<slot>`, and object 0 (`<base>-0`) coordinates the pool.
    */
-  from?: { pool: string; slot: number; base?: string | undefined } | undefined;
+  /** Where the Worker addressed this request: pool name, slot in the cell, the cell's name base, and the cell count. */
+  from?: { pool: string; slot: number; base?: string | undefined; cells?: number | undefined } | undefined;
 }
 
 /** Opens a server-side cursor and returns its first batch. */

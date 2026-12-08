@@ -91,8 +91,15 @@ export interface MongoEdgeOptions {
   pool: NamespaceLike<unknown>;
   /** The connection string, for example `env.MONGODB_URI`. Without it, objects read their own variable. */
   uri?: string | undefined;
-  /** Most objects that may wake. Default 4. Accepts `...readPoolConfig(env)`. */
+  /** Most objects that may wake, per cell. Default 4. Accepts `...readPoolConfig(env)`. */
   size?: number | undefined;
+  /**
+   * Cells of `size` objects each (POOL_CELLS). Default 1. Each cell coordinates itself (its object 0)
+   * and gets an equal share of POOL_MAX_CONNECTIONS; traffic fills cell 0 first and spills to the
+   * next cell only when every object before it is busy, so a quiet app still wakes one object.
+   * Cell 0's objects keep the names they had before cells existed.
+   */
+  cells?: number | undefined;
   /** Objects one call may try. Default 2. */
   maxAttempts?: number | undefined;
   /** Load at which an object counts as busy and is skipped. Default 0.85. */
@@ -160,7 +167,10 @@ export interface MongoEdgeCounters {
 }
 
 export interface MongoEdgeStats {
+  /** Objects across every cell. */
   objects: number;
+  /** Cells of `size` objects. */
+  cells: number;
   /** The location hint in use (with 'auto', null until measured). */
   location: string | null;
   p50Ms: number;
@@ -367,21 +377,24 @@ function replyError(reply: Busy | Failed, decode: (p: Payload) => unknown): Mong
  * requests in the same isolate.
  */
 export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
-  const { pool, uri, size = 4, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now() } = options;
+  const { pool, uri, size = 4, cells = 1, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now() } = options;
   const waitQueue = waitWhenFull ? true : false;
   if (!pool || typeof pool.idFromName !== 'function') throw new TypeError('mongoEdge needs the pool object binding (for example env.MONGO_POOL)');
   if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
+  if (!Number.isInteger(cells) || cells < 1) throw new RangeError('cells must be a positive integer');
+  // Objects are numbered across cells: index = cell × size + slot.
+  const total = size * cells;
   if (location !== undefined && location !== 'auto' && !LOCATION_HINTS.includes(location)) throw new RangeError(`location must be 'auto' or one of ${LOCATION_HINTS.join(', ')}`);
   const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
   const cluster = uri ? fnv1a(uri).toString(36) : 'env';
 
   let byKey = states.get(pool);
   if (!byKey) states.set(pool, (byKey = new Map()));
-  const stateKey = `${prefix}:${cluster}:${size}`;
+  const stateKey = `${prefix}:${cluster}:${size}:${cells}`;
   let state = byKey.get(stateKey);
   if (!state) {
     state = {
-      router: createOverflowRouter({ size, ...(busyRatio !== undefined ? { busyRatio } : {}), ...(hintTtlMs !== undefined ? { hintTtlMs } : {}), ...(rampRatio !== undefined ? { rampRatio } : {}), ...(retryBudget !== undefined ? { retryBudget } : {}), now }),
+      router: createOverflowRouter({ size: total, ...(busyRatio !== undefined ? { busyRatio } : {}), ...(hintTtlMs !== undefined ? { hintTtlMs } : {}), ...(rampRatio !== undefined ? { rampRatio } : {}), ...(retryBudget !== undefined ? { retryBudget } : {}), now }),
       latency: new LatencyHistogram(),
       hedgeTokens: 0,
       counters: { calls: 0, retries: 0, hedges: 0, busy: 0, timeouts: 0, errors: 0, warms: 0, waits: 0, txRetries: 0 },
@@ -394,7 +407,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   }
   const st = state;
   const hedgeOpts = hedge === false ? null : { quantile: hedge.quantile ?? 0.95, minMs: hedge.minMs ?? 20, ratio: hedge.ratio ?? 0.05, warmupSamples: hedge.warmupSamples ?? 50 };
-  const attempts = Math.max(1, Math.min(maxAttempts, size));
+  const attempts = Math.max(1, Math.min(maxAttempts, total));
 
   /** Off the request path: never awaited by the caller, never throws, kept alive by waitUntil. */
   const background = (p: Promise<unknown>): void => {
@@ -402,7 +415,14 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     waitUntil?.(safe);
   };
   const named = (name: string, hint?: string | null): MongoObjectStub => pool.get(pool.idFromName(name) as never, hint ? { locationHint: hint } : undefined) as MongoObjectStub;
-  const stubAt = (index: number): MongoObjectStub => named(`${prefix}-${cluster}-${index}`, st.resolvedLocation);
+  /** A cell's object-name base: cell 0 keeps the pre-cells names, so existing objects keep their state. */
+  const cellBase = (cell: number): string => (cell === 0 ? `${prefix}-${cluster}` : `${prefix}-${cluster}-c${cell}`);
+  /** Where object `index` lives: its cell's base and its slot in the cell. O(1). */
+  const addressOf = (index: number): { pool: string; slot: number; base: string; cells: number } => ({ pool: prefix, slot: index % size, base: cellBase(Math.floor(index / size)), cells });
+  const stubAt = (index: number): MongoObjectStub => {
+    const a = addressOf(index);
+    return named(`${a.base}-${a.slot}`, st.resolvedLocation);
+  };
 
   async function withDeadline<T>(promise: Promise<T>, deadline: number, what = 'an answer'): Promise<T> {
     const left = deadline - now();
@@ -469,7 +489,11 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
 
   function learn(index: number, load: WireLoad | undefined, busy: boolean): void {
     const seen = st.router.observeLoad(index, (load ?? null) as Load | null, busy);
-    if (load?.peers?.length) st.router.observePeers(load.peers);
+    // Peers are the other objects of the same cell, by slot: shift them to this client's numbering.
+    if (load?.peers?.length) {
+      const first = index - (index % size);
+      st.router.observePeers(first === 0 ? load.peers : load.peers.map(([slot, ratio, age]) => [first + slot, ratio, age] as [number, number, number]));
+    }
     if (seen.warm !== null) {
       st.counters.warms += 1;
       background(stubAt(seen.warm).warm(uri));
@@ -492,10 +516,10 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   async function attempt<R extends { ok: true; load: WireLoad }>(order: number[], sendTo: (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number; base: string }, wait: boolean) => Promise<R | Busy | Failed>, deadline: number, cancelled: { done: boolean }): Promise<{ reply: R; index: number }> {
     let lastBusy: Busy | null = null;
     const nextTurn = (): number => {
-      st.turn = (st.turn + 1) % size;
+      st.turn = (st.turn + 1) % total;
       return st.turn;
     };
-    let wait = waitQueue && order.length > 0 && st.router.snapshot().length >= size;
+    let wait = waitQueue && order.length > 0 && st.router.snapshot().length >= total;
     let index = wait ? nextTurn() : (order[0] as number);
     let spilled = 0;
     let waited = 0;
@@ -506,7 +530,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
         st.counters.waits += 1;
         waited += 1;
       }
-      const reply = await withDeadline(sendTo(stubAt(index), deadline - now(), { pool: prefix, slot: index, base: `${prefix}-${cluster}` }, wait), deadline);
+      const reply = await withDeadline(sendTo(stubAt(index), deadline - now(), addressOf(index), wait), deadline);
       const busy = !reply.ok && reply.busy;
       learn(index, reply.load, busy);
       if (reply.ok) return { reply, index };
@@ -1033,7 +1057,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     db,
     async keepWarm(count = 1) {
       await resolvePlacement();
-      const n = Math.max(1, Math.min(Math.floor(count), size));
+      const n = Math.max(1, Math.min(Math.floor(count), total));
       return Promise.all(
         Array.from({ length: n }, async (_, index) => {
           st.counters.warms += 1;
@@ -1050,7 +1074,8 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     },
     stats() {
       return {
-        objects: size,
+        objects: total,
+        cells,
         location: st.resolvedLocation,
         p50Ms: st.latency.quantile(0.5),
         p95Ms: st.latency.quantile(0.95),

@@ -159,12 +159,14 @@ export class CoordinatorTable {
   constructor(storage: StorageLike | null, options: PoolCoordinatorOptions = {}, env: Record<string, unknown> = {}, key = 'leases') {
     this.storage = storage;
     this.key = key;
-    const connections = connectionBudget(env);
+    const config = readPoolConfig(env);
+    // With cells, each cell's object 0 shares only its cell's part of POOL_MAX_CONNECTIONS.
+    const total = connectionBudget(env);
+    const connections = total > 0 ? Math.max(1, Math.floor(total / config.cells)) : 0;
     const fromEnv = Number(env['DB_GLOBAL_BUDGET']);
     const b = connections > 0 ? connections : Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : (options.budget ?? 0);
     this.budget = b > 0 ? Math.floor(b) : null;
     this.unit = this.budget === null ? null : connections > 0 ? 'connections' : 'operations';
-    const config = readPoolConfig(env);
     this.poolSize = config.size;
     this.wakeCost = this.unit === 'connections' ? planElastic({ maxConnections: connections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers, objectConnections: config.objectConnections }).wakeCost : 0;
     this.leaseTtlMs = options.leaseTtlMs ?? 30_000;

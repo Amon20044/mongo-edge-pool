@@ -63,3 +63,22 @@ test('real driver: grows past 8 under load, counts sockets exactly, and stays in
   // sees the driver's monitoring sockets (2 per node). Object 0 is asleep here, so one client.
   assert.ok(Math.abs(s.connections.open + 2 - seen) <= 1, `object counts ${s.connections.open} + 2 monitoring, server sees ${seen}`);
 });
+
+test('real driver, two cells: each cell grows inside its half, and the server never sees more than POOL_MAX_CONNECTIONS', async (t) => {
+  const BUDGET = 40;
+  const Pool = defineMongoObject({ base: class {}, MongoClient, bson: BSON, beatMs: 20, clientOptions: { waitQueueTimeoutMS: 60_000 } });
+  const pool = poolNamespace(Pool, { MONGODB_URI: server.getUri(), POOL_MAX_CONNECTIONS: String(BUDGET), POOL_SIZE: '2', POOL_CELLS: '2', POOL_IDLE_MS: '60000' });
+  const inCell = (base) => ({ ...slow(1), from: { pool: 'mongo', slot: 1, base, cells: 2 } });
+  const a = pool.get(pool.idFromName('mongo-cells-1'));
+  const b = pool.get(pool.idFromName('mongo-cells-c1-1'));
+  let peakServer = 0;
+  for (let round = 0; round < 12; round += 1) {
+    const replies = await Promise.all([...Array.from({ length: 30 }, () => a.execute(inCell('mongo-cells'))), ...Array.from({ length: 30 }, () => b.execute(inCell('mongo-cells-c1')))]);
+    assert.ok(replies.every((r) => r.ok || r.busy), JSON.stringify(replies.find((r) => !r.ok && !r.busy)));
+    peakServer = Math.max(peakServer, await serverSide());
+  }
+  const [sa, sb] = [(await a.stats()).clusters[0], (await b.stats()).clusters[0]];
+  t.diagnostic(`peak server-side ${peakServer}, leases ${sa.coordinator.granted} + ${sb.coordinator.granted}, limits ${sa.connections.limit} / ${sb.connections.limit}`);
+  assert.ok(sa.coordinator.granted <= BUDGET / 2 && sb.coordinator.granted <= BUDGET / 2, 'each lease inside its cell');
+  assert.ok(peakServer <= BUDGET, `the server saw ${peakServer} connections from the pool, budget ${BUDGET}`);
+});
