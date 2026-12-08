@@ -14,8 +14,9 @@ All notable changes to this project are listed here. The format follows
   together stay inside the budget. The Worker fills cell 0 first and spills into the next cell only
   when every object before it is busy. Cell 0's objects keep their names, so one cell behaves
   exactly as before. Pool objects refuse a Worker whose cell count differs from `POOL_CELLS`.
-  This is the first step of the scale-out plan: a coordination tree that shares the budget
-  between cells as load moves, an autoscaler, and durable queues for deferrable work.
+  This is the first step of the scale-out design (docs/design/scale-out.md). It raises how many
+  objects can be addressed. It is not a throughput claim: measured numbers come with the
+  benchmark gates.
 
 ## 2.2.0 - 2026-12-08
 
