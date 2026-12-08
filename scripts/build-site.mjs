@@ -586,12 +586,18 @@ function landingPage() {
   const base = './';
   searchIndex.push({ t: 'MEP: Mongo Edge Pool', u: './', s: 'Home', x: landing.description });
   searchIndex.push({ t: 'What it saves: benchmarks', u: '#saves', s: 'Home', x: 'Median latency 37.9 ms to 4.7 ms, throughput 1,673 to 12,683 requests a second, 12,288 to 10 connections opened, 27% to 100% of a burst served.' });
-  searchIndex.push({ t: 'Pool calculator', u: '#calculator', s: 'Home', x: 'Objects awake, POOL_SIZE, MongoDB connections, and the Durable Objects cost for your traffic at Cloudflare prices.' });
+  searchIndex.push({ t: 'Cost calculator', u: '#calculator', s: 'Home', x: 'Your monthly MEP cost next to a new connection per request, a server you run, and Cloudflare Containers.' });
   searchIndex.push({ t: 'Simulator', u: '#simulator', s: 'Home', x: 'Watch the pool fill, ramp, round robin and queue as traffic grows.' });
   searchIndex.push({ t: 'Set it up with your AI', u: '#ai-setup', s: 'Home', x: 'One copyable prompt for Claude Code, Cursor, Copilot or Codex that installs and wires MEP.' });
+  // The landing FAQ (site/index.html, #faq) as FAQPage data, from the same text the page shows.
+  const strip = (h) => h.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&hellip;|…/g, '…').replace(/\s+/g, ' ').trim();
+  const faqSection = (read('site/index.html').match(/data-landing-faq>([\s\S]*?)<\/div>\s*<p class="faq-more"/) || [])[1] || '';
+  const landingFaq = [...faqSection.matchAll(/<summary>([\s\S]*?)<\/summary><div class="a">([\s\S]*?)<\/div>/g)]
+    .map(([, q, a]) => ({ question: strip(q), answerText: strip(a.replace(/\{\{BASE\}\}/g, SITE)) }));
   const jsonLd = {
     '@context': 'https://schema.org',
     '@graph': [
+      ...(landingFaq.length ? [{ '@type': 'FAQPage', '@id': `${SITE}#faq`, mainEntity: answerFaq(landingFaq) }] : []),
       { '@type': 'WebSite', '@id': WEBSITE_REF['@id'], name: FULL_NAME, alternateName: ['MEP', 'Mongo Edge Pool', 'mongo-edge-pool'], url: SITE, description: landing.description, inLanguage: 'en', publisher: AUTHOR_REF, about: SOFTWARE_REF },
       AUTHOR,
       {

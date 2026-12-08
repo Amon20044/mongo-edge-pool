@@ -76,60 +76,67 @@
     btn.addEventListener('click', () => copy($(`[data-step-code="${current}"]`).textContent.replace(/^#.*\n/gm, '').trim(), btn));
   }
 
+  // ── sliders: fill the track up to the thumb ──
+  const fill = (r) => r.style.setProperty('--p', `${((r.value - r.min) / (r.max - r.min || 1)) * 100}%`);
+  $$('input[type=range]').forEach(fill);
+  document.addEventListener('input', (e) => { if (e.target.matches?.('input[type=range]')) fill(e.target); });
+
   // ── calculator ──
-  // Durable Objects pricing, Workers Paid (developers.cloudflare.com/durable-objects/platform/pricing):
-  // requests $0.15/M after 1M a month (every RPC call is one), duration $12.50/M GB-s after
-  // 400,000 GB-s, 128 MB per object, billed while awake and unable to hibernate. A pool object holds
-  // a MongoDB connection, so it is billed while awake. Coordination adds heartbeat requests from the
-  // awake objects other than pool-0, and no duration: pool-0 keeps the table and is awake anyway.
+  // MEP against the three other ways to reach MongoDB from Workers, at published prices:
+  // Durable Objects (developers.cloudflare.com/durable-objects/platform/pricing): $0.15/M requests
+  //   after 1M a month (every query is one), $12.50/M GB-s after 400,000 GB-s, 128 MB per object,
+  //   billed only while awake. Idle objects close their connection and hibernate.
+  // Containers (developers.cloudflare.com/containers/pricing): basic = 1 GiB, 1/4 vCPU; memory
+  //   $0.0000025/GiB-s after 25 GiB-h, CPU $0.00002/vCPU-s of active use after 375 vCPU-min, plus
+  //   the Durable Object in front of every container. VM: a $12 2 GB droplet, always on.
   const calc = $('[data-calc]');
   if (calc) {
     const fmt = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Math.round(n).toLocaleString('en-US'));
-    const money = (n) => (n < 0.005 ? '$0' : n < 10 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`);
-    const qpsFrom = (v) => Math.max(1, Math.round(Math.pow(10, (v / 100) * 4))); // 1 .. 10,000, log scale
-    const duration = (h) => (h >= 48 ? `${Math.round(h / 24).toLocaleString('en-US')} days` : `${Math.round(h).toLocaleString('en-US')} h`);
-    const inputs = { qps: $('#c-qps'), hours: $('#c-hours'), quiet: $('#c-quiet'), ms: $('#c-ms') };
+    const money = (n) => (n < 0.005 ? '$0' : n < 100 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`);
+    const plural = (n, w) => `${fmt(n)} ${w}${n === 1 ? '' : 's'}`;
+    const MAX_QPS = 5000;
+    const qpsFrom = (v) => Math.max(1, Math.round(Math.pow(MAX_QPS, v / 100))); // 1 .. 5,000, log scale
+    const inputs = { qps: $('#c-qps'), hours: $('#c-hours') };
     const out = (k, v) => { const o = $(`[data-out="${k}"]`, calc); if (o) o.textContent = v; };
-    const res = (k) => $(`[data-r="${k}"]`, calc);
-    const MONTH_S = 30 * 86400;
+    const res = (k, v) => { const o = $(`[data-r="${k}"]`, calc); if (o) o.textContent = v; };
+    const MONTH_S = 30 * 86400, QUIET = 0.1, QUERY_S = 0.03, CONNECT_S = 0.3;
     const update = () => {
       const qps = qpsFrom(Number(inputs.qps.value));
       const hours = Number(inputs.hours.value);
-      const quietShare = Number(inputs.quiet.value) / 100;
-      const ms = Number(inputs.ms.value);
-      out('qps', fmt(qps)); out('hours', `${hours} h`); out('quiet', `${Math.round(quietShare * 100)}% of peak`); out('ms', `${ms} ms`);
+      out('qps', fmt(qps)); out('hours', String(hours));
 
-      // One object serves the lower of Cloudflare's ~1,000 requests/s soft limit and 64 in flight at 85%.
-      const perObject = Math.min(1000, (64 * 0.85) / (ms / 1000));
-      const need = (q) => (q > 0 ? Math.ceil(q / perObject) : 0);
-      const peakObjects = Math.max(1, need(qps));
-      const quietQps = qps * quietShare;
-      const quietObjects = need(quietQps);
-      const poolSize = Math.min(64, Math.max(2, peakObjects + 1));
-      const conns = poolSize * (8 + 2 * 3);
-
-      const busyS = (hours / 24) * MONTH_S;
-      const quietS = MONTH_S - busyS;
+      const busyS = (hours / 24) * MONTH_S, quietS = MONTH_S - busyS, quietQps = qps * QUIET;
       const queries = qps * busyS + quietQps * quietS;
-      const beats = Math.max(0, peakObjects - 1) * busyS + Math.max(0, quietObjects - 1) * quietS; // ≤ 1 per awake object but pool-0 per second
-      const gbs = 0.125 * (peakObjects * busyS + quietObjects * quietS);
-      const requestsCost = (Math.max(0, queries + beats - 1e6) * 0.15) / 1e6;
-      const durationCost = (Math.max(0, gbs - 400000) * 12.5) / 1e6;
-      const total = requestsCost + durationCost;
-      const alwaysOnDuration = (Math.max(0, 0.125 * poolSize * MONTH_S - 400000) * 12.5) / 1e6;
-      const alwaysOn = requestsCost + alwaysOnDuration;
+      // One object serves the lower of ~1,000 requests/s and 64 in flight at 85%.
+      const perObject = Math.min(1000, (64 * 0.85) / QUERY_S);
+      const need = (q) => (q > 0 ? Math.ceil(q / perObject) : 0);
+      const peak = Math.max(1, need(qps)), quiet = need(quietQps);
+      const awakeS = peak * busyS + quiet * quietS; // object-seconds awake
+      const beats = Math.max(0, peak - 1) * busyS + Math.max(0, quiet - 1) * quietS; // to pool-0, ≤ 1/s each
+      const doReq = (Math.max(0, queries + beats - 1e6) * 0.15) / 1e6;
+      const doDur = (Math.max(0, 0.125 * awakeS - 400000) * 12.5) / 1e6;
+      const mep = doReq + doDur;
+      const mepConns = peak * (8 + 2 * 3);
 
-      res('objects').textContent = String(peakObjects);
-      res('poolsize').textContent = `set POOL_SIZE to ${poolSize}`;
-      res('conns').textContent = String(conns);
-      res('time').textContent = duration((queries * 0.265) / 3600);
-      res('avoided').textContent = fmt(queries * 2);
-      res('cost').textContent = `${money(total)} / month`;
-      res('req').textContent = `requests ${fmt(queries + beats)} → ${money(requestsCost)}`;
-      res('dur').textContent = `duration ${fmt(gbs)} GB-s → ${money(durationCost)}`;
-      const saved = alwaysOn > 0 ? Math.max(0, 1 - total / alwaysOn) : 0;
-      res('bar').style.width = `${Math.max(3, (1 - saved) * 100).toFixed(1)}%`;
-      res('vs').textContent = alwaysOn > total ? `${Math.round(saved * 100)}% less than ${money(alwaysOn)} with ${poolSize} objects always awake.` : 'Within the included usage of Workers Paid.';
+      // New connection per request: no extra bill, ~300 ms of setup, one client per request in flight.
+      const directConns = Math.ceil(qps * (CONNECT_S + QUERY_S)) * 2;
+      // A server you run: always on, one per 1,000 queries/s.
+      const vm = Math.max(1, Math.ceil(qps / 1000)) * 12;
+      // A container per object, awake as long as the pool, with the same Durable Object in front.
+      const ct = mep + (Math.max(0, awakeS - 90000) * 0.0000025) + (Math.max(0, awakeS * 0.25 * 0.5 - 22500) * 0.00002);
+
+      res('cost', money(mep));
+      res('detail', `${plural(peak, 'object')} at peak · ${mepConns} MongoDB connections · asleep when idle`);
+      res('direct', '$0');
+      res('direct-s', `+265 ms a query · ${fmt(directConns)} connections at peak`);
+      const fewer = Math.round(directConns / mepConns);
+      res('direct-w', fewer >= 3 ? `265 ms faster, ${fewer}× fewer connections` : '265 ms faster per query');
+      res('vm', money(vm));
+      res('vm-s', `${plural(vm / 12, 'server')}, on all month, yours to patch`);
+      res('vm-w', vm > mep ? `${money(vm - mep)} less, no server` : 'No server to run');
+      res('ct', money(ct));
+      res('ct-s', 'Cloudflare Containers, plus an image to ship');
+      res('ct-w', ct - mep >= 0.005 ? `${money(ct - mep)} less` : 'Same cost, no image');
     };
     Object.values(inputs).forEach((i) => i.addEventListener('input', update));
     update();

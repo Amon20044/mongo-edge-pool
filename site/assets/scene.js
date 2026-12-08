@@ -145,9 +145,7 @@
   const WEIGHTS = [0.34, 0.28, 0.22, 0.16];
   const workers = ROWS4.map((y, i) => Object.assign(block({ cx: TX.workers, cy: y, w: 62, d: 62, h: 30, kind: 'orange', icon: 'zap', name: 'worker' }), { colo: COLOS[i] }));
   const objects = POOL_Y.map((y, i) => Object.assign(block({ cx: TX.pool, cy: y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: `pool-${i}` }), { i, state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0 }));
-  // The object beside the pool: the admin object (existing-app setup: dashboard traffic on its own
-  // object, never refused). Hidden in the Worker client setup, where pool-0 coordinates the pool
-  // and admin calls use a reserved lane inside every object.
+  // The object beside the pool: the admin object (dashboard traffic on its own object, never refused).
   const coord = Object.assign(block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 26, kind: 'sleep', icon: 'moon', name: 'coord' }), { i: -1, state: 'asleep', load: 0, quiet: 0, timer: 0 });
   const primary = cylinder({ cx: TX.db, cy: -6, r: 44, h: 70, kind: 'green', icon: 'leaf' });
   const secondaries = [cylinder({ cx: TX.db, cy: -122, r: 32, h: 50, kind: 'green', icon: 'database' }), cylinder({ cx: TX.db, cy: 112, r: 32, h: 50, kind: 'green', icon: 'database' })];
@@ -161,7 +159,6 @@
   const clientLanes = workers.map(() => lane('slate'));
   const workLanes = workers.map(() => objects.map(() => lane('blue')));
   const sockLanes = objects.map(() => lane('blue', 'sock'));
-  const beatLanes = objects.map(() => lane('violet', 'beat'));
   const adminLanes = workers.map(() => lane('violet'));
   const adminSock = lane('violet', 'sock');
   secondaries.forEach((s) => el('path', { class: 'repl', d: arc(primary.top(), s.top(), 26) }, L.lanes));
@@ -169,7 +166,7 @@
   // ── labels ──
   tierLabel(TX.clients, 205, 'users', 'Clients', 'apps and browsers');
   tierLabel(TX.workers, 205, 'zap', 'Workers', '4 isolates, one view of the pool');
-  const poolSub = tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, admin object');
+  tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, admin object');
   tierLabel(TX.db, 200, 'database', 'MongoDB', 'replica set');
   const crowd = badge('0 users');
   const workerBadges = workers.map((w) => badge(`${w.colo} · 0/s`, '--orange'));
@@ -180,7 +177,6 @@
 
   // ── model ──
   let rate = 60;
-  let mode = 'app'; // 'app' (default): the app in the pool + admin object · 'client': mongoEdge, pool-0 coordinates
   const ADMIN_RATE = 6; // admin requests a second while anyone uses the API
   const KIND = { asleep: 'sleep', connecting: 'cyan', idle: 'sleep' };
   function advance(o, hasWork, dt) {
@@ -235,20 +231,13 @@
       o.load += (target[o.i] - o.load) * Math.min(1, dt * 3);
       advance(o, target[o.i] > 0.005, dt);
     }
-    if (mode === 'client') {
-      // No object beside the pool: pool-0 keeps the pool table.
-      coord.state = 'asleep';
-      coord.awake = false;
-      coord.load = 0;
-    } else {
-      // Its own object and connection: it wakes for admin work and sleeps after the idle time.
-      advance(coord, rate > 0, dt);
-      coord.awake = coord.state !== 'asleep';
-      coord.setName('admin');
-      coord.setKind(coord.state === 'serving' || coord.state === 'idle' ? 'violet' : KIND[coord.state]);
-      coord.setIcon({ asleep: 'moon', connecting: 'plug', serving: 'shield-check', idle: 'timer' }[coord.state]);
-      coord.load = coord.state === 'serving' ? ADMIN_RATE / CAP : 0;
-    }
+    // Its own object and connection: it wakes for admin work and sleeps after the idle time.
+    advance(coord, rate > 0, dt);
+    coord.awake = coord.state !== 'asleep';
+    coord.setName('admin');
+    coord.setKind(coord.state === 'serving' || coord.state === 'idle' ? 'violet' : KIND[coord.state]);
+    coord.setIcon({ asleep: 'moon', connecting: 'plug', serving: 'shield-check', idle: 'timer' }[coord.state]);
+    coord.load = coord.state === 'serving' ? ADMIN_RATE / CAP : 0;
   }
 
   // ── particles ──
@@ -260,12 +249,10 @@
     for (const o of objects) { r -= o.share; if (r <= 0) return o; }
     return objects[SIZE - 1];
   }
-  function spawn(beatFrom, admin = false) {
+  function spawn(admin = false) {
     if (parts.length >= MAX_PARTS) return;
     const segs = [];
-    if (beatFrom) {
-      segs.push([beatFrom, objects[0], 'p-lane', 22]);
-    } else if (admin) {
+    if (admin) {
       const w = workers[pick(WEIGHTS)];
       const device = devices[Math.floor(Math.random() * devices.length)];
       segs.push([device, w, 'p-violet', 40], [w, coord, 'p-lane', 30], [coord, primary, 'p-lane', 40]);
@@ -276,7 +263,7 @@
       const tone = regime === 'full' ? 'p-rose' : o.i === 0 ? 'p-blue' : 'p-amber';
       segs.push([device, w, 'p-violet', 40], [w, o, tone, 34], [o, primary, tone, 40]);
     }
-    const node = el('circle', { r: beatFrom ? 3 : 4.2, class: `part ${segs[0][2]}` }, L.parts);
+    const node = el('circle', { r: 4.2, class: `part ${segs[0][2]}` }, L.parts);
     parts.push({ segs, i: 0, t: 0, node });
   }
 
@@ -301,33 +288,21 @@
       p.setAttribute('d', arc(o.top(), primary.top(), 36));
       p.setAttribute('class', `sock k-${o.kind === 'sleep' && o.state !== 'asleep' ? 'blue' : o.kind}`);
       p.style.opacity = o.state === 'asleep' ? 0 : o.state === 'idle' ? 0.35 : 0.85;
-      // Heartbeats: every other serving object reports to pool-0 (pool-0 updates its own row locally).
-      const b = beatLanes[oi];
-      b.setAttribute('d', arc(o.top(), objects[0].top(), 22));
-      b.style.opacity = mode === 'client' && oi > 0 && o.state === 'serving' ? 0.55 : 0;
     });
-    coord.g.style.visibility = coord.shade.style.visibility = adminPlate.g.style.visibility = mode === 'client' ? 'hidden' : 'visible';
     workers.forEach((w, wi) => {
       adminLanes[wi].setAttribute('d', arc(w.top(), coord.top(), 26));
-      adminLanes[wi].style.opacity = mode === 'app' && coord.state === 'serving' ? 0.28 : 0;
+      adminLanes[wi].style.opacity = coord.state === 'serving' ? 0.28 : 0;
     });
     adminSock.setAttribute('d', arc(coord.top(), primary.top(), 36));
-    adminSock.style.opacity = mode === 'app' ? (coord.state === 'asleep' ? 0 : coord.state === 'idle' ? 0.35 : 0.85) : 0;
+    adminSock.style.opacity = coord.state === 'asleep' ? 0 : coord.state === 'idle' ? 0.35 : 0.85;
 
     // particles
     if (!reduce) {
       spawnDebt += (Math.min(rate, 180) / 7) * dt;
-      while (spawnDebt >= 1) { spawnDebt -= 1; spawn(false); }
-      if (mode === 'client') {
-        // About one heartbeat per second from each serving object other than pool-0, to pool-0.
-        const reporting = objects.filter((o) => o.i > 0 && o.state === 'serving');
-        beatDebt += reporting.length * 0.8 * dt;
-        while (beatDebt >= 1) { beatDebt -= 1; if (reporting.length) spawn(reporting[Math.floor(Math.random() * reporting.length)]); }
-      } else {
-        // Admin requests go to their own object, even when every pool object is full.
-        beatDebt += (coord.state === 'serving' ? 1.2 : 0) * dt;
-        while (beatDebt >= 1) { beatDebt -= 1; spawn(null, true); }
-      }
+      while (spawnDebt >= 1) { spawnDebt -= 1; spawn(); }
+      // Admin requests go to their own object, even when every pool object is full.
+      beatDebt += (coord.state === 'serving' ? 1.2 : 0) * dt;
+      while (beatDebt >= 1) { beatDebt -= 1; spawn(true); }
     }
     for (let k = parts.length - 1; k >= 0; k--) {
       const p = parts[k];
@@ -346,7 +321,7 @@
     // badges follow their blocks
     workers.forEach((w, i) => { const [x, y] = P(...w.top()); workerBadges[i].at(x, y - 26); });
     all.forEach((o, i) => { const [x, y] = P(...o.top()); objBadges[i].at(x, y - 24); });
-    { const [x, y] = P(...coord.top()); coordBadge.at(x, y - 24); coordBadge.g.style.visibility = mode === 'client' ? 'hidden' : 'visible'; }
+    { const [x, y] = P(...coord.top()); coordBadge.at(x, y - 24); }
     { const [x, y] = P(TX.clients, -150, 30); crowd.at(x, y - 10); }
     { const [x, y] = P(...primary.top()); dbBadge.at(x, y - 58); }
   }
@@ -359,22 +334,14 @@
     if (o.state === 'connecting' || o.state === 'idle') return 1;
     return Math.max(1, Math.min(MAX_POOL, Math.ceil(Math.min(1, o.load) * MAX_POOL)));
   }
+  const status = $('timing');
   function readouts() {
     const awake = objects.filter((o) => o.state !== 'asleep').length;
-    const conns = objects.reduce((n, o) => n + connectionsOf(o), 0) + (mode === 'app' && coord.state !== 'asleep' ? (coord.state === 'serving' ? 2 : 1) : 0);
-    const users = Math.round(rate * 42);
+    const conns = objects.reduce((n, o) => n + connectionsOf(o), 0) + (coord.state === 'serving' ? 2 : coord.state === 'asleep' ? 0 : 1);
     $('m-awake').textContent = String(awake);
-    $('m-awake-s').textContent = awake === 0 ? 'nothing billed' : `of ${SIZE} objects`;
     $('m-conn').textContent = String(conns);
     $('m-wait').textContent = nf.format(Math.round(waiting));
-    const zeroAwake = objects[0].state !== 'asleep';
-    const beats = objects.filter((o) => o.i > 0 && o.state === 'serving').length;
-    $('m-side-k').textContent = mode === 'client' ? 'Coordinator: pool-0' : 'Admin object';
-    $('m-coord').textContent = (mode === 'client' ? zeroAwake : coord.awake) ? 'awake' : 'asleep';
-    $('m-coord-s').textContent = mode === 'client'
-      ? (!zeroAwake ? 'sleeps with the pool' : beats ? `${beats} heartbeat${beats === 1 ? '' : 's'}/s in` : 'no extra object')
-      : (coord.state === 'serving' ? `${ADMIN_RATE}/s, never refused` : coord.awake ? 'idle, then sleeps' : 'sleeps without admins');
-    crowd.set(`${nf.format(users)} users`);
+    crowd.set(`${nf.format(Math.round(rate * 42))} users`);
     workers.forEach((w, i) => workerBadges[i].set(`${w.colo} · ${Math.round(rate * WEIGHTS[i])}/s`));
     objects.forEach((o, i) => {
       const label = o.state === 'asleep' ? 'asleep'
@@ -383,19 +350,22 @@
         : regime === 'full' ? '64/64 + queue'
         : `${Math.min(64, Math.round(o.load * 64))}/64`;
       const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : regime === 'full' ? '--rose' : o.i === 0 ? '--blue' : '--orange-2';
-      objBadges[i].set(mode === 'client' && i === 0 && o.state !== 'asleep' ? `${label} · coordinator` : label, color);
+      objBadges[i].set(label, color);
     });
-    if (mode === 'app') coordBadge.set(coord.state === 'serving' ? `admin · ${ADMIN_RATE}/s` : coord.state === 'asleep' ? 'admin · asleep' : `admin · ${coord.state}`, coord.state === 'serving' ? '--violet' : coord.state === 'connecting' ? '--cyan' : '--sleep');
+    coordBadge.set(coord.state === 'serving' ? `admin · ${ADMIN_RATE}/s` : coord.state === 'asleep' ? 'admin · asleep' : `admin · ${coord.state}`, coord.state === 'serving' ? '--violet' : coord.state === 'connecting' ? '--cyan' : '--sleep');
     dbBadge.set(`primary · ${conns} conns`);
-    const share = rampTo > 0 && target[0] > RAMP ? Math.round(Math.min(1, (target[0] - RAMP) / (BUSY - RAMP)) * 100) : 0;
+    const next = Math.min(SIZE - 1, rampTo);
     const text = {
-      idle: mode === 'client' ? 'No traffic. Every object, pool-0 included, is asleep: nothing is billed.' : 'No traffic. Every object and the admin object are asleep: nothing is billed.',
-      fill: 'Fill first. pool-0 serves everything on one warm connection; the rest sleep.',
-      ramp: `Ramp. pool-0 is past 60%, so ${share}% of new calls start on the next object.`,
-      'round robin': 'Round robin. Every object is busy, so calls spread by free capacity.',
-      full: `Every object is full. ${nf.format(Math.round(waiting))} calls/s wait their turn, round robin, instead of failing.${mode === 'app' ? ' Admin requests still go straight through.' : ''}`,
+      idle: 'All asleep. Nothing billed.',
+      fill: 'pool-0 serves everything.',
+      ramp: `pool-0 is busy, spilling to pool-${next}.`,
+      'round robin': 'Every object busy, spread evenly.',
+      full: 'Pool full. Extra calls wait, none fail.',
     }[regime];
-    $('timing').innerHTML = `<span class="h">routing:</span> <span class="d">${text}</span>`;
+    if (status.dataset.regime !== regime || status.lastChild.textContent !== text) {
+      status.dataset.regime = regime;
+      status.lastChild.textContent = text;
+    }
   }
 
   // ── fit the viewBox to the content ──
@@ -409,26 +379,13 @@
   // ── controls ──
   const rateInput = $('rate');
   function setRate(v) {
-    rate = v; rateInput.value = String(v); $('rate-out').textContent = String(v);
+    rate = v; rateInput.value = String(v); $('rate-out').textContent = String(v); rateInput.style.setProperty('--p', `${(v / 600) * 100}%`);
     document.querySelectorAll('[data-rate]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === v)));
   }
   rateInput.addEventListener('input', () => setRate(Number(rateInput.value)));
   document.querySelectorAll('[data-rate]').forEach((b) => b.addEventListener('click', () => setRate(Number(b.dataset.rate))));
-  function setMode(m) {
-    mode = m;
-    poolSub.textContent = m === 'client' ? 'pool-0 coordinates pool-1 to pool-4' : 'pool-0 to pool-4, admin object';
-    coord.state = 'asleep'; coord.quiet = 0;
-    document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === m)));
-    const note = document.getElementById('mode-note');
-    if (note) note.innerHTML = m === 'client'
-      ? 'Your Worker calls <code>mongoEdge(…).db()</code>; pool objects run the queries, and pool-0 also coordinates the pool in its own SQLite: one class, no extra object. <a href="docs/database-client/">Database client</a>'
-      : 'Your whole app (Mongoose, Express, Hono) runs in the pool; no query changes. Admin requests get their own object, served even when the pool is full. <a href="docs/existing-app/">Move an existing app</a>';
-  }
-  document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
-
-  // Links can open a view: ?setup=app&rate=560
+  // Links can open a load: ?rate=560
   const params = new URLSearchParams(location.search);
-  setMode(params.get('setup') === 'client' ? 'client' : 'app');
   const linkedRate = Number(params.get('rate'));
   if (Number.isFinite(linkedRate) && linkedRate >= 0 && linkedRate <= 600 && params.has('rate')) setRate(Math.round(linkedRate / 5) * 5);
 
