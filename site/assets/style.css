@@ -966,11 +966,19 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 @media (max-width: 1000px) { .calc-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 900px) { .calc { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 620px) {
-  .calc-cards { grid-template-columns: minmax(0, 1fr); }
-  .mcard { grid-template-columns: 56px minmax(0, 1fr); gap: 12px; padding: 14px; }
-  .mcard-pic { width: 56px; height: 56px; border-radius: 12px; }
-  .iso-pic { width: 46px; height: 46px; }
-  .mcard-v b { font-size: 22px; }
+  /* Compact: two cards a row, the pictogram above, the value and one comparison. */
+  .calc-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mcard { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; }
+  .mcard-pic { width: 44px; height: 44px; border-radius: 12px; }
+  .iso-pic { width: 36px; height: 36px; }
+  .mcard-b { gap: 4px; }
+  .mcard h3 { font-size: 10.5px; letter-spacing: 0.04em; line-height: 1.3; }
+  .mcard-v { display: grid; gap: 2px; }
+  .mcard-v b { font-size: 20px; }
+  .mcard-v small { font-size: 11px; line-height: 1.3; }
+  .mcard-vs > div { grid-template-columns: minmax(0, 1fr); gap: 0; font-size: 11.5px; line-height: 1.35; }
+  .mcard-vs > div + div, .mcard .win { display: none; }
+  .mcard-vs dt { font-size: 10.5px; }
 }
 @media (max-width: 480px) { .calc-in { padding: 18px; } .calc-hero { padding: 16px; } .vs li { padding: 12px 8px; } }
 

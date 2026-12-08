@@ -83,10 +83,12 @@
 
   // ── calculator ──
   // MEP against the two ways to reach MongoDB from Workers without it, at published prices.
-  // Workers Paid ($5 a month) includes 1M Durable Object requests and 400,000 GB-s; above that,
-  // $0.15 per million requests and $12.50 per million GB-s, at 128 MB per object, billed while awake
-  // (developers.cloudflare.com/durable-objects/platform/pricing). Worker requests are the same for
-  // every option and left out.
+  // Workers Paid ($5 a month, developers.cloudflare.com/workers/platform/pricing) includes 10M Worker
+  // requests ($0.30 per million after), 1M Durable Object requests ($0.15 per million after; every
+  // RPC call is one) and 400,000 GB-s of Durable Object time ($12.50 per million GB-s after, at
+  // 128 MB per object, billed while awake). One query is one Worker request in every option.
+  // CPU time (30M ms included) and SQLite rows are left out: a few ms of CPU per request, and MEP
+  // writes a lease row only when a lease changes.
   // MEP (2.2): one object takes up to ~1,000 requests/s (Cloudflare's guidance) and grows its
   //   connections to what its calls need; it hibernates 60 s after its last call. Objects beyond
   //   the first send pool-0 a heartbeat at most once a second.
@@ -104,8 +106,9 @@
     const res = (k, v) => { const o = $(`[data-r="${k}"]`, calc); if (o) o.textContent = v; };
     const bar = (k, frac) => { const o = $(`[data-bar="${k}"]`, calc); if (o) o.style.width = `${Math.min(100, frac * 100).toFixed(1)}%`; };
     const MONTH_S = 30 * 86400, DAYS = 30, QUERY_S = 0.03, CONNECT_S = 0.3, GB = 0.125, IDLE_TAIL_S = 60;
-    const PLAN = 5, REQ_FREE = 1e6, GBS_FREE = 400000, PER_OBJECT = 1000, POOL_MAX = 64;
+    const PLAN = 5, REQ_FREE = 1e6, GBS_FREE = 400000, WORKER_FREE = 10e6, PER_OBJECT = 1000, POOL_MAX = 100;
     const usage = (requests, gbs) => (Math.max(0, requests - REQ_FREE) * 0.15) / 1e6 + (Math.max(0, gbs - GBS_FREE) * 12.5) / 1e6;
+    const workerUsage = (requests) => (Math.max(0, requests - WORKER_FREE) * 0.3) / 1e6;
     const update = () => {
       const qps = qpsFrom(Number(inputs.qps.value));
       const hours = Number(inputs.hours.value);
@@ -119,10 +122,11 @@
       const mepGbs = GB * objects * (busyS + (hours < 24 ? IDLE_TAIL_S * DAYS : 0));
       const beats = (objects - 1) * busyS;
       const mepReq = queries + beats;
-      const mepUse = usage(mepReq, mepGbs);
+      const workers = workerUsage(queries); // the same in every option
+      const mepUse = usage(mepReq, mepGbs) + workers;
       // One Durable Object: awake all month; past ~1,000/s it cannot keep up.
       const oneGbs = GB * MONTH_S;
-      const oneUse = usage(queries, oneGbs);
+      const oneUse = usage(queries, oneGbs) + workers;
       const oneFits = qps <= PER_OBJECT;
 
       res('bill', money(PLAN + mepUse));
@@ -136,7 +140,7 @@
       res('one-w', !oneFits ? `MEP serves all ${fmt(qps)}/s on ${plural(objects, 'object')}`
         : saved >= 0.005 ? `MEP is ${money(saved)} less a month`
         : `Same bill, MEP uses ${Math.max(1, Math.round(oneGbs / mepGbs))}× less of the plan`);
-      res('direct', money(PLAN));
+      res('direct', money(PLAN + workers));
       res('direct-s', 'No Durable Objects · a new connection every request');
       res('direct-w', `MEP is ${Math.round((CONNECT_S - 0.035) * 1000)} ms faster per query`);
 

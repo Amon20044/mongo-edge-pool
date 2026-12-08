@@ -23,11 +23,13 @@
   //   object costs its connections plus 2 monitoring sockets, and a starting share stays free for
   //   every object that is asleep.
   // - An awake object starts at its starting share (at most 8) and, each second calls waited and
-  //   MongoDB stayed fast, grows its limit by half, up to its lease and to POOL_MAX_INFLIGHT (64);
-  //   each second it used under half, it shrinks by a quarter, never below the starting share.
-  // - The Worker fills pool-0 first and spills to the next object once it is busy (85% of 64
-  //   in flight); past every object, calls wait in a bounded queue.
-  const SIZE = 5, MAX_INFLIGHT = 64, QUERY_S = 0.089, CAP = MAX_INFLIGHT / QUERY_S, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MONITOR = 2;
+  //   MongoDB stayed fast, grows its limit by half, up to maxPoolSize and its lease; each second it
+  //   used under half, it shrinks by a quarter, never below the starting share.
+  // - One object serves at most ~1,000 requests a second (Cloudflare's guidance) and at most
+  //   lease ÷ query time. The Worker fills pool-0 first and spills to the next object once it is
+  //   busy (85%); past every object, calls wait in a bounded queue.
+  const SIZE = 5, OBJ_RPS = 1000, QUERY_S = 0.089, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MONITOR = 2, MAX_RATE = 5000;
+  const TIER_NAME = { 500: 'Free', 1500: 'M10', 3000: 'M30', 6000: 'M40', 16000: 'M50', 32000: 'M60' };
   const plan = { tier: 500, budget: 400, maxPool: 100, wake: 8 };
   function setPlan(tier) {
     plan.tier = tier;
@@ -216,9 +218,10 @@
    * Steady-state calls a second per object for `r`: fill pool-0 to busy, then the next; past busy
    * on every object, fill each to its full limit; the rest waits. O(SIZE).
    */
-  let regime = 'idle', waiting = 0, saturated = 0;
+  let regime = 'idle', waiting = 0, saturated = 0, connCap = 100, rpsCap = OBJ_RPS;
   function targets(r) {
     const x = new Array(SIZE).fill(0);
+    const CAP = rpsCap;
     let inflow = r;
     for (let k = 0; k < SIZE && inflow > 0; k++) { x[k] = Math.min(inflow, BUSY * CAP); inflow -= x[k]; }
     for (let k = 0; k < SIZE && inflow > 0; k++) { const more = Math.min(inflow, CAP - x[k]); x[k] += more; inflow -= more; }
@@ -238,8 +241,11 @@
 
   let target = targets(rate);
   function step(dt) {
+    // The connections each object may use now (maxPoolSize, then its lease), and what that serves.
+    connCap = Math.min(plan.maxPool, leaseCap());
+    rpsCap = Math.min(OBJ_RPS, connCap / QUERY_S);
     target = targets(rate);
-    const cap = Math.min(MAX_INFLIGHT, plan.maxPool, leaseCap());
+    const cap = connCap;
     for (const o of objects) {
       o.share = target[o.i];
       o.need = o.share * QUERY_S; // connections the calls need (Little's law)
@@ -254,7 +260,7 @@
       }
       o.limit = Math.min(o.limit, cap);
       o.used += (Math.min(o.need, o.limit) - o.used) * Math.min(1, dt * 4);
-      o.load = o.limit ? Math.min(1, o.used / MAX_INFLIGHT) : 0;
+      o.load = Math.min(1, o.share / OBJ_RPS);
     }
     // Its own object and connection: it wakes for admin work and sleeps after the idle time.
     advance(coord, rate > 0, dt);
@@ -384,7 +390,9 @@
       idle: 'All asleep. No connections, nothing billed.',
       fill: growing(p0) ? `Calls wait, so pool-0 grows: ${connectionsOf(p0)} connections and rising.` : `pool-0 serves it all on ${connectionsOf(p0)} connection${connectionsOf(p0) === 1 ? '' : 's'}.`,
       ramp: saturated === 1 ? `pool-0 is busy at ${connectionsOf(p0)} connections. pool-1 takes the rest.` : `pool-0 to pool-${saturated - 1} are busy. pool-${Math.min(SIZE - 1, saturated)} takes the rest.`,
-      full: objects.every((o) => connectionsOf(o) >= Math.min(MAX_INFLIGHT, plan.maxPool) - 1) ? `All ${SIZE} objects at ${Math.min(MAX_INFLIGHT, plan.maxPool)} connections. Extra calls wait, none fail.` : 'Every object is awake and growing its connections. Extra calls wait, none fail.',
+      full: connCap / QUERY_S < OBJ_RPS && conns >= plan.budget * 0.95 ? `The ${TIER_NAME[plan.tier]} plan is full: ${nf.format(conns)} of ${nf.format(plan.budget)} connections. Extra calls wait, none fail.`
+        : objects.some(growing) ? 'Every object is awake and growing its connections. Extra calls wait, none fail.'
+        : `All ${SIZE} objects at about ${nf.format(Math.round(rpsCap))} req/s. Extra calls wait, none fail.`,
     }[regime];
     if (status.dataset.regime !== regime || status.lastChild.textContent !== text) {
       status.dataset.regime = regime;
@@ -403,7 +411,7 @@
   // ── controls ──
   const rateInput = $('rate');
   function setRate(v) {
-    rate = v; rateInput.value = String(v); $('rate-out').textContent = nf.format(v); rateInput.style.setProperty('--p', `${(v / 4000) * 100}%`);
+    rate = v; rateInput.value = String(v); $('rate-out').textContent = nf.format(v); rateInput.style.setProperty('--p', `${(v / MAX_RATE) * 100}%`);
     document.querySelectorAll('[data-rate]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === v)));
   }
   rateInput.addEventListener('input', () => setRate(Number(rateInput.value)));
@@ -411,7 +419,7 @@
   // Links can open a load: ?rate=560
   const params = new URLSearchParams(location.search);
   const linkedRate = Number(params.get('rate'));
-  if (Number.isFinite(linkedRate) && linkedRate >= 0 && linkedRate <= 4000 && params.has('rate')) setRate(Math.round(linkedRate / 10) * 10);
+  if (Number.isFinite(linkedRate) && linkedRate >= 0 && linkedRate <= MAX_RATE && params.has('rate')) setRate(Math.round(linkedRate / 10) * 10);
   // The plan pill: the tier's per-node limit; the pool may use 80% of it.
   const planButtons = [...document.querySelectorAll('[data-tier]')];
   const planGroup = planButtons[0]?.parentElement;
@@ -419,7 +427,7 @@
     setPlan(Number(button.dataset.tier));
     planButtons.forEach((b) => { const on = b === button; b.setAttribute('aria-checked', String(on)); b.tabIndex = on ? 0 : -1; });
     planGroup?.style.setProperty('--i', String(planButtons.indexOf(button)));
-    $('plan-note').textContent = `${nf.format(plan.budget)} of ${nf.format(plan.tier)} connections per node for the pool. Each object grows to ${Math.min(MAX_INFLIGHT, plan.maxPool)} at a time.`;
+    $('plan-note').textContent = `POOL_MAX_CONNECTIONS ${nf.format(plan.budget)}: 80% of ${nf.format(plan.tier)} per node. Each object grows up to ${plan.maxPool}, inside its share.`;
     readouts();
   }
   planButtons.forEach((b, k) => {

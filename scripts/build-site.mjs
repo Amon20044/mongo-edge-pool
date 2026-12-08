@@ -19,6 +19,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, copyFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Marked } from 'marked';
@@ -106,6 +107,10 @@ const sprite = readdirSync(join(root, 'site/icons'))
     return `<symbol id="i-${file.replace('.svg', '')}" viewBox="0 0 24 24">${inner}</symbol>`;
   })
   .join('');
+
+// Content hashes for the assets: a deploy changes the URL, so no browser keeps a stale copy.
+const assetHash = Object.fromEntries(['style.css', 'site.js', 'scene.js'].map((f) => [f, createHash('sha256').update(readFileSync(join(root, 'site/assets', f))).digest('hex').slice(0, 10)]));
+const asset = (base, f) => `${base}assets/${f}?v=${assetHash[f]}`;
 
 const icon = (name) => `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
@@ -342,7 +347,7 @@ function footer(base) {
   <form method="dialog" role="search">${icon('search')}<input type="search" placeholder="Search docs, guides and questions" aria-label="Search" autocomplete="off" spellcheck="false" data-search-input><kbd>esc</kbd></form>
   <ul class="search-results" data-search-results role="listbox"></ul>
 </dialog>
-<script src="${base}assets/site.js" defer></script>`;
+<script src="${asset(base, 'site.js')}" defer></script>`;
 }
 
 const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com">
@@ -386,7 +391,7 @@ ${type === 'article' && modified ? `<meta property="article:modified_time" conte
 <link rel="alternate" type="application/atom+xml" title="MEP guides" href="${base}feed.xml">
 ${markdown ? `<link rel="alternate" type="text/markdown" href="${markdown}">\n` : ''}<link rel="alternate" type="text/plain" title="llms.txt" href="${base}llms.txt">
 ${FONTS}
-<link rel="stylesheet" href="${base}assets/style.css">
+<link rel="stylesheet" href="${asset(base, 'style.css')}">
 ${THEME_INIT}
 <script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}</script>
 ${extraHead}</head>
@@ -637,7 +642,7 @@ function landingPage() {
       },
     ],
   };
-  return page({ path, base, title: landing.title, description: landing.description, jsonLd, current: 'home', body: landingBody(base), modified: gitDate('site/index.html'), extraHead: `<script src="${base}assets/scene.js" defer></script>\n` });
+  return page({ path, base, title: landing.title, description: landing.description, jsonLd, current: 'home', body: landingBody(base), modified: gitDate('site/index.html'), extraHead: `<script src="${asset(base, 'scene.js')}" defer></script>\n` });
 }
 
 function notFoundPage() {
@@ -751,7 +756,7 @@ function redirectsFile() {
 function headersFile() {
   const rules = [
     ['/*', ['X-Content-Type-Options: nosniff', 'Referrer-Policy: strict-origin-when-cross-origin']],
-    ['/assets/*', ['Cache-Control: public, max-age=3600, stale-while-revalidate=86400']],
+    ['/assets/*', ['Cache-Control: public, max-age=31536000, immutable']],
     ['/search.json', ['X-Robots-Tag: noindex']],
     ...docs.map((d) => [`/docs/${d.slug}.md`, [`Link: <${SITE}${d.path}>; rel="canonical"`]]),
     ...guides.map((g) => [`/learn/${g.slug}.md`, [`Link: <${SITE}${g.path}>; rel="canonical"`]]),

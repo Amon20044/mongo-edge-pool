@@ -40,12 +40,12 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
         <div class="sim-rate">
           <label for="rate" class="sim-label">Traffic</label>
           <div class="sim-value"><output id="rate-out" for="rate">150</output><span>req/s</span></div>
-          <input id="rate" type="range" min="0" max="4000" step="10" value="150">
+          <input id="rate" type="range" min="0" max="5000" step="10" value="150">
           <div class="presets" role="group" aria-label="Traffic presets">
             <button type="button" data-rate="0">{{ICON:moon}}<span>Night</span></button>
             <button type="button" data-rate="150" aria-pressed="true">{{ICON:sun}}<span>Day</span></button>
-            <button type="button" data-rate="1200">{{ICON:rocket}}<span>Launch</span></button>
-            <button type="button" data-rate="3800">{{ICON:flame}}<span>Peak</span></button>
+            <button type="button" data-rate="1500">{{ICON:rocket}}<span>Launch</span></button>
+            <button type="button" data-rate="4500">{{ICON:flame}}<span>Peak</span></button>
           </div>
         </div>
         <div class="sim-plan">
@@ -194,7 +194,7 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
           <div class="field-v"><output data-out="hours">8</output><span>h</span></div>
           <input id="c-hours" type="range" min="1" max="24" step="1" value="8">
         </div>
-        <p class="calc-note">The rest of the day is idle.<span class="tip" tabindex="0" role="note" data-tip="Workers Paid is $5 a month and includes 1 million Durable Object requests and 400,000 GB-s of Durable Object time; above that, $0.15 per million requests and $12.50 per million GB-s, at 128 MB per object. Worker requests are the same for every option and left out. 30 ms per query in MongoDB. MEP: one object takes up to about 1,000 requests a second (Cloudflare's guidance), grows its connections while calls wait, and hibernates 60 s after the last call. One Durable Object: Cloudflare's example keeps one MongoClient open, so the object never hibernates. Worker alone: a new MongoClient per request, about 300 ms to connect (Cloudflare's MongoDB guide).">{{ICON:info}}</span></p>
+        <p class="calc-note">The rest of the day is idle.<span class="tip" tabindex="0" role="note" data-tip="Cloudflare's published prices. Workers Paid is $5 a month and includes 10 million Worker requests ($0.30 per million after), 1 million Durable Object requests ($0.15 per million after) and 400,000 GB-s of Durable Object time ($12.50 per million GB-s after, at 128 MB per object). One query is one Worker request. CPU time (30 million ms included, then $0.02 per million ms) depends on your code and is left out, as are storage rows. 30 ms per query in MongoDB. MEP: one object takes up to about 1,000 requests a second (Cloudflare's guidance), grows its connections while calls wait, and hibernates 60 s after the last call. One Durable Object: Cloudflare's example keeps one MongoClient open, so the object never hibernates. Worker alone: a new MongoClient per request, about 300 ms to connect (Cloudflare's MongoDB guide).">{{ICON:info}}</span></p>
       </div>
       <div class="panel calc-out" aria-live="polite">
         <div class="calc-hero">
@@ -243,7 +243,7 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
         <article class="mcard">
           <figure class="mcard-pic"><svg class="iso-pic" viewBox="-63.6 -51 127.2 89" aria-hidden="true"><polygon class="iso-plate" points="0,-35 60.6,0 0,35 -60.6,0"/><g class="blk k-orange"><polygon class="right" points="34.6,-28 0,-8 0,20 34.6,0"/><polygon class="left" points="-34.6,-28 0,-8 0,20 -34.6,0"/><polygon class="top" points="0,-48 34.6,-28 0,-8 -34.6,-28"/><g class="glyph" transform="matrix(0.9,0.5,-0.9,0.5,0,-40)"><use href="#i-zap" width="24" height="24"/></g></g></svg></figure>
           <div class="mcard-b">
-            <h3>Connection setup per query</h3>
+            <h3>Setup per query</h3>
             <div class="mcard-v"><b data-r="lat"></b><small data-r="lat-u"></small></div>
             <dl class="mcard-vs"><div><dt>1 DO</dt><dd data-r="lat-one"></dd></div><div><dt>Worker</dt><dd data-r="lat-direct"></dd></div></dl>
             <span class="win" data-r="lat-w"></span>
