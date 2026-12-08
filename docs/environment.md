@@ -15,8 +15,7 @@ items.
 | Name | Needed | Default | Where to get the value |
 |---|---|---|---|
 | `MONGODB_URI`<br><small>Secret</small> | <span class="need req">Required</span> unless you pass `uri` in code | none | Atlas → your cluster → **Connect** → **Drivers**. [How](#mongodb-uri-secret) |
-| `MONGO_POOL`<br><small>Durable Object binding</small> | <span class="need req">Required</span> | none | Name it yourself in `wrangler.jsonc`. [How](#mongo-pool-durable-object-binding) |
-| `MONGO_COORDINATOR`<br><small>Durable Object binding</small> | <span class="need req">Required</span> | none | This exact name, in `wrangler.jsonc`. [How](#mongo-coordinator-durable-object-binding) |
+| `MONGO_POOL`<br><small>Durable Object binding</small> | <span class="need req">Required</span> | none | Add it in `wrangler.jsonc`; another name needs `binding`. [How](#mongo-pool-durable-object-binding) |
 | `nodejs_compat`<br><small>Compatibility flag</small> | <span class="need req">Required</span> | none | Add it in `wrangler.jsonc`. [How](#nodejs-compat-compatibility-flag) |
 | `new_sqlite_classes`<br><small>Migration</small> | <span class="need req">Required</span> | none | Add it in `wrangler.jsonc`. [How](#migration-new-sqlite-classes) |
 | `POOL_LOCATION`<br><small>Variable</small> | <span class="need rec">Recommended</span> | Cloudflare decides | Your Atlas cluster's region, or `auto`. [Map it](#pool-location) |
@@ -28,7 +27,7 @@ items.
 | `POOL_BUSY_RATIO`<br><small>Variable</small> | <span class="need opt">Optional</span> | `0.85` | Load at which an object counts as busy |
 | `POOL_MAX_CONNECTIONS`<br><small>Variable</small> | <span class="need opt">Optional</span> | unset (8 per object) | Your Atlas tier's limit, minus other apps. [Atlas limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/) |
 | `POOL_REPLICA_MEMBERS`<br><small>Variable</small> | <span class="need opt">Optional</span> | `3` | Members in your replica set (Atlas: 3) |
-| `DB_GLOBAL_BUDGET`<br><small>Variable</small> | <span class="need opt">Optional</span> | the coordinator's `budget` (none) | Operations all pool objects may run at once. [How](#optional-global-budget) |
+| `DB_GLOBAL_BUDGET`<br><small>Variable</small> | <span class="need opt">Optional</span> | `coordinator: { budget }` (none) | Operations all pool objects may run at once. [How](#optional-global-budget) |
 
 ## Required
 
@@ -70,8 +69,8 @@ different string gets its own pool objects, so one Worker can talk to several cl
 
 ### `MONGO_POOL` — Durable Object binding
 
-How your Worker reaches the pool objects. The binding name is yours to choose; `class_name` must
-match the class you export.
+How your Worker reaches the pool objects, and how the pool objects reach `pool-0`, the object that
+coordinates the pool. `class_name` must match the class you export.
 
 ```jsonc
 "durable_objects": {
@@ -79,31 +78,16 @@ match the class you export.
 }
 ```
 
-See [Durable Object bindings](https://developers.cloudflare.com/durable-objects/get-started/#4-configure-durable-object-bindings).
-
-### `MONGO_COORDINATOR` — Durable Object binding
-
-The pool's coordinator: every pool object reports its load to it, about once a second while it has
-traffic, and gets back the other objects' load and, with a budget, a lease. Export the class and bind
-it under this name (or pass `coordinator: 'OTHER_NAME'` to `defineMongoObject`):
+Under another name, tell the class which binding is its own:
 
 ```ts
-import { defineMongoCoordinator } from 'mongo-edge-pool/db';
-export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
+export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON, binding: 'ORDERS_POOL' }) {}
 ```
 
-```jsonc
-"durable_objects": {
-  "bindings": [
-    { "name": "MONGO_POOL", "class_name": "MongoPool" },
-    { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
-  ]
-}
-```
-
-Without it, every query fails with `MongoEdgeConfigError` naming the missing binding, so you find out
-on the first request after a deploy. It costs nothing while the pool is idle: it gets no
-heartbeats and leaves memory. See [The coordinator](architecture.md#the-coordinator).
+A wrong name does not break queries: they keep working, and each object's `stats()` reports
+`coordinator.degraded: true` with the binding it could not use. There is no second binding: the pool
+coordinates itself. See [Pool coordination](architecture.md#pool-coordination) and
+[Durable Object bindings](https://developers.cloudflare.com/durable-objects/get-started/#4-configure-durable-object-bindings).
 
 ### `nodejs_compat` — compatibility flag
 
@@ -120,12 +104,13 @@ See [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-ap
 Every Durable Object class needs a migration the first time you deploy it.
 
 ```jsonc
-"migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }]
+"migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }]
 ```
 
-Upgrading a Worker that already has `MongoPool`? Keep `v1` unchanged and add
-`{ "tag": "v2", "new_sqlite_classes": ["MongoCoordinator"] }`. A deployed migration must never be
-edited.
+`new_sqlite_classes` gives every object its own SQLite storage; `pool-0` keeps the leases of a global
+budget there. A deployed migration must never be edited. Coming from 2.0 with a `MongoCoordinator`
+class? It is no longer called. To remove it, delete its export and binding and add
+`{ "tag": "<your next tag>", "deleted_classes": ["MongoCoordinator"] }`.
 
 See [Durable Object migrations](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 
@@ -138,7 +123,7 @@ them in the same region. An object keeps the location it was created in.
 
 Set it to `auto` to let MEP measure: on the first request, one Worker places a probe object in each
 of the 9 regions, each connects to your cluster and pings it three times, and the region with the
-lowest round trip is stored in the coordinator for the whole deployment. That first request waits
+lowest round trip is stored in a small registry object for the whole deployment. That first request waits
 about one to two seconds; every later one uses the answer.
 
 **Where to find it:** your cluster's region in Atlas (the cluster card shows it, for example
@@ -189,11 +174,12 @@ counting one named object and a second copy of the pool during a deploy. See
 
 | Variable | Default | What it controls |
 |---|---|---|
-| `DB_GLOBAL_BUDGET` | the `budget` passed to `defineMongoCoordinator` (none) | Operations every pool object together may run at once. The coordinator splits it as leases; each object's gate is capped at its lease. Set it to your cluster's comfortable concurrency, for example a third of its connection limit. Unset: no budget. |
+| `DB_GLOBAL_BUDGET` | `defineMongoObject({ coordinator: { budget } })` (none) | Operations every pool object together may run at once. `pool-0` splits it as leases; each object's gate is capped at its lease. Set it to your cluster's comfortable concurrency, for example a third of its connection limit. Unset: no budget. |
 
 ## Using another prefix
 
-To run two pools with different settings in one Worker, give each its own prefix:
+To run two pools with different settings in one Worker, give each its own prefix (and each class
+its own `binding`, as above):
 
 ```ts
 mongoEdge({ pool: env.ORDERS_POOL, uri: env.ORDERS_URI, ...readPoolConfig(env, { prefix: 'ORDERS_POOL_' }) });
@@ -208,12 +194,9 @@ mongoEdge({ pool: env.ORDERS_POOL, uri: env.ORDERS_URI, ...readPoolConfig(env, {
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [
-      { "name": "MONGO_POOL", "class_name": "MongoPool" },
-      { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
-    ]
+    "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
   "vars": {
     "POOL_LOCATION": "weur",
     "POOL_SIZE": "4",

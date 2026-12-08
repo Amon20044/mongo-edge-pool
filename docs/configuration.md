@@ -87,7 +87,7 @@ new MongoClient(env.MONGODB_URI, edgeClientOptions({ maxPoolSize: 16, appName: '
 | `busyBody` | a JSON error | The body of the `503` a full object returns, built from `{ active, limit, request }`. |
 | `onEvent` | none | Called with `{ type: 'closed' }` after an idle close, and `{ type: 'close-failed', error }` if closing fails. |
 
-## Routing, waiting and the coordinator
+## Routing, waiting and coordination
 
 These are options in code, not variables. Their defaults are the ones the tests and the workerd
 load runs use.
@@ -99,10 +99,11 @@ load runs use.
 | `waitWhenFull` | `mongoEdge` | `true` | When every object is full, wait in one object's queue instead of failing. |
 | `timeoutMs` | `mongoEdge` | `10000` | The deadline of every call, including any wait. |
 | `waitQueue` | `defineMongoObject` | `8` | How many times its in-flight limit an object may queue for waiting calls. `0` refuses instead. |
-| `beatMs` | `defineMongoObject` | `1000` | Least time between two heartbeats of one object to the coordinator. |
-| `coordinator` | `defineMongoObject` | `'MONGO_COORDINATOR'` | The coordinator's binding. Required in production. |
-| `budget` | `defineMongoCoordinator` (`DB_GLOBAL_BUDGET`) | none | Operations every pool object together may run at once. |
-| `leaseTtlMs`, `freshMs` | `defineMongoCoordinator` | `30000`, `5000` | How long a lease lasts without a heartbeat; how old a heartbeat may be to be shared. |
+| `beatMs` | `defineMongoObject` | `1000` | Least time between two heartbeats of one object to `pool-0`. |
+| `coordinator` | `defineMongoObject` | on | Pool coordination by `pool-0`. `{ budget, leaseTtlMs, maxPerObject, freshMs }` tunes it; `false` turns it off. |
+| `coordinator.budget` | `defineMongoObject` (`DB_GLOBAL_BUDGET`) | none | Operations every pool object together may run at once, granted by `pool-0` as leases. |
+| `coordinator.leaseTtlMs`, `coordinator.freshMs` | `defineMongoObject` | `30000`, `5000` | How long a lease lasts without a heartbeat; how old a heartbeat may be to be shared. |
+| `binding` | `defineMongoObject` | `'MONGO_POOL'` | The class's own binding, which objects use to reach `pool-0`. |
 
 ## When to change the defaults
 

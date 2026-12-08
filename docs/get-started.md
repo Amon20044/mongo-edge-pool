@@ -1,6 +1,6 @@
 ---
 navTitle: Get started
-description: Add MEP to a Cloudflare Worker in four steps. Export the pool object and its coordinator, create one db with the pool binding and your connection string, and query MongoDB through warm, pooled connections in Durable Objects.
+description: Add MEP to a Cloudflare Worker in four steps. Export one pool object class, create one db with the pool binding and your connection string, and query MongoDB through warm, pooled connections in Durable Objects that coordinate themselves.
 ---
 
 # Get started
@@ -31,34 +31,34 @@ npm i mongo-edge-pool mongodb
 
 `mongodb` is the official driver. MEP does not bundle it: you pass it in, so you choose its version.
 
-## 2. Export the pool object and its coordinator
+## 2. Export the pool object
 
-Export two Durable Object classes from your Worker's entry file. Everything they need is passed in:
+Export one Durable Object class from your Worker's entry file. Everything it needs is passed in:
 Cloudflare's `DurableObject` base class and the driver's `MongoClient` and `BSON`.
 
 ```ts
 // src/index.ts
 import { DurableObject } from 'cloudflare:workers';
 import { MongoClient, BSON } from 'mongodb';
-import { defineMongoObject, defineMongoCoordinator } from 'mongo-edge-pool/db';
+import { defineMongoObject } from 'mongo-edge-pool/db';
 
 export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
-export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 ```
 
 - **`MongoPool`** runs your queries. Each instance opens one `MongoClient`, shares it with every
   query it serves, and closes it after a quiet minute so the object can leave memory.
-- **`MongoCoordinator`** is required. Pool objects send it a heartbeat at most once a second while
-  they have traffic, never on the path of a query. It shares each object's load with the others,
-  so every Worker balances on the whole pool, and it enforces a global connection budget if you set
-  one. When the pool goes idle it gets no heartbeats and sleeps too. See
-  [Architecture](architecture.md#the-coordinator).
+- **The pool coordinates itself.** Object 0 of the pool (`pool-0`) also keeps the pool table: the
+  other objects send it a heartbeat at most once a second while they have traffic, never on the
+  path of a query, and it tells each of them the others' load, so every Worker balances on the
+  whole pool. With a global connection budget it also grants leases, stored in its own SQLite.
+  `pool-0` is the object the router fills first, so this adds no extra object and no extra wake.
+  See [Architecture](architecture.md#pool-coordination).
 - `base: DurableObject` is required: Cloudflare only allows the RPC calls MEP makes on classes that
   extend it.
 - `bson: BSON` makes every value an instance of the driver's own classes. Pass it to `mongoEdge()`
   too.
-- Both are real classes, so Wrangler binds them by name, `DurableObjectNamespace<MongoPool>` is
-  fully typed, and you can add your own RPC methods.
+- It is a real class, so Wrangler binds it by name, `DurableObjectNamespace<MongoPool>` is fully
+  typed, and you can add your own RPC methods.
 
 ## 3. Create one db and query it
 
@@ -71,7 +71,6 @@ import { readPoolConfig } from 'mongo-edge-pool';
 
 interface Env {
   MONGO_POOL: DurableObjectNamespace<MongoPool>;
-  MONGO_COORDINATOR: DurableObjectNamespace<MongoCoordinator>;
   MONGODB_URI: string;
 }
 
@@ -102,7 +101,7 @@ with `for await`), interactive transactions, `db.command`, indexes. See
 
 ## 4. Configure Wrangler and deploy
 
-Bind both classes, add their migration, and enable `nodejs_compat` (the driver needs it):
+Bind the class, add its migration, and enable `nodejs_compat` (the driver needs it):
 
 ```jsonc
 {
@@ -111,12 +110,9 @@ Bind both classes, add their migration, and enable `nodejs_compat` (the driver n
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [
-      { "name": "MONGO_POOL", "class_name": "MongoPool" },
-      { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
-    ]
+    "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
   "vars": {
     "POOL_SIZE": "4",
     "POOL_LOCATION": "weur"
@@ -125,12 +121,16 @@ Bind both classes, add their migration, and enable `nodejs_compat` (the driver n
 ```
 
 > [!IMPORTANT]
-> Upgrading an existing Worker? Keep your `v1` migration as it is and add a new one for the
-> coordinator: `{ "tag": "v2", "new_sqlite_classes": ["MongoCoordinator"] }`. Without the
-> `MONGO_COORDINATOR` binding, every query fails with `MongoEdgeConfigError` naming the binding, so
-> a missing binding shows up on the first request after a deploy, not later under load.
+> Bind the class as `MONGO_POOL`: pool objects reach `pool-0` through that binding. Under another
+> name, pass it as `defineMongoObject({ …, binding: 'MY_POOL' })`. `new_sqlite_classes` gives each
+> object its SQLite storage, where `pool-0` keeps the leases.
 
-`MONGODB_URI`, both bindings, the flag and the migration are required. Every variable is listed,
+> [!NOTE]
+> **Upgrading from 2.0?** Nothing breaks: pool objects no longer call the separate
+> `MongoCoordinator`, and its export still builds. To remove it, delete its export and binding and
+> add a migration with your next tag: `{ "tag": "v3", "deleted_classes": ["MongoCoordinator"] }`.
+
+`MONGODB_URI`, the binding, the flag and the migration are required. Every variable is listed,
 with where to find its value, in [Environment variables](environment.md).
 
 Set `POOL_LOCATION` to the [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/#provide-a-location-hint)
@@ -150,9 +150,9 @@ npx wrangler deploy
 ## Check that it works
 
 Call your route twice. The first request after a deploy opens the connection and is slower; the
-next ones reuse it. In the dashboard, both classes appear under **Durable Objects**. A pool object's
-`stats()` shows its connections, queue delay, shared reads and whether its coordinator heartbeat is
-healthy; the coordinator's `stats()` shows every active object's load. See
+next ones reuse it. In the dashboard, the class appears under **Durable Objects**. A pool object's
+`stats()` shows its connections, queue delay, shared reads and whether its heartbeat to `pool-0` is
+healthy; on `pool-0`, `stats().pool` also shows every active object's load. See
 [Observe the pool](database-client.md#observe-the-pool).
 
 ## Next steps

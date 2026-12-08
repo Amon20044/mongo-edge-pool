@@ -214,12 +214,30 @@ exactly once. Before, a burst larger than the pool's in-flight limits was mostly
 waiting, calls queue in the objects in round robin, each until its deadline, and the burst is
 served. The queue is bounded, so a burst far beyond it is still refused cleanly.
 
-### Coordinator vs MongoDB board
+### Pool coordination under load
 
-The same load, with the three ways to share the pool table, in classes that differ only in that
-option. Modes were interleaved wave by wave, after one warm-up wave each. Runs 1–4 used the first
-version of the coordinator; runs 5–6 the released one (see below). Each run measured 7 waves
-(5,600 calls per mode), except run 3 (3 waves, 2,400 calls). Every call was served in every run.
+**2.1: coordinated by `pool-0`.** The same load, in two classes that differ only in the
+`coordinator` option: on (the default, `pool-0` hosts the pool table) and off (no shared table).
+Modes were interleaved wave by wave, after one warm-up wave each. Each run measured 5 waves per mode
+(4,000 calls per mode). Every call was served in every run, with no refusals and no errors. Run on
+December 8, 2026.
+
+| Run | Coordinated by `pool-0` p50 / p95 / p99 | None p50 / p95 / p99 |
+|---|---|---|
+| 1 | 158 / 584 / 659 ms | 141 / 566 / 643 ms |
+| 2 | 162 / 571 / 654 ms | 162 / 576 / 676 ms |
+| 3 | 191 / 628 / 765 ms | 169 / 642 / 806 ms |
+| 4 | 161 / 602 / 712 ms | 186 / 627 / 714 ms |
+
+Neither mode is consistently faster: each wins some percentiles in some runs, and a mode's p50
+moves by up to 33 ms between its own runs, more than between modes. That is expected: a heartbeat is
+sent after a reply is built and is never awaited by a call, and on `pool-0` it is in-memory work.
+
+**2.0: a separate coordinator object vs a MongoDB collection.** Before 2.1 the table lived in a
+separate coordinator object, and a MongoDB collection (the "board", one row per object) was the
+alternative. Same load and method; runs 1–4 used the first version of the coordinator, runs 5–6 the
+released 2.0 one. Each run measured 7 waves (5,600 calls per mode), except run 3 (3 waves, 2,400
+calls). Every call was served in every run.
 
 | Run | Coordinator p50 / p95 / p99 | MongoDB board p50 / p95 / p99 | None p50 / p95 / p99 |
 |---|---|---|---|
@@ -227,25 +245,20 @@ version of the coordinator; runs 5–6 the released one (see below). Each run me
 | 2 (first version) | 163 / 628 / 727 ms | 154 / 617 / 711 ms | 162 / 613 / 716 ms |
 | 3 (first version) | 184 / 661 / 777 ms | 141 / 558 / 670 ms | 125 / 537 / 613 ms |
 | 4 (first version) | 163 / 640 / 833 ms | 174 / 612 / 711 ms | 149 / 570 / 668 ms |
-| 5 (released) | 141 / 537 / 631 ms | 150 / 584 / 675 ms | 145 / 574 / 674 ms |
-| 6 (released) | 153 / 583 / 684 ms | 135 / 574 / 664 ms | 138 / 554 / 642 ms |
+| 5 (2.0) | 141 / 537 / 631 ms | 150 / 584 / 675 ms | 145 / 574 / 674 ms |
+| 6 (2.0) | 153 / 583 / 684 ms | 135 / 574 / 664 ms | 138 / 554 / 642 ms |
 
-**What changed between the versions.** In the first version, a load relayed by the coordinator
-could mark another object busy. In all four runs the coordinator mode then had the highest p95 and
-p99, 2% to 27% above no shared table: a relayed load is up to a few seconds old, and calls kept
-away from objects that had already drained. In the released version relayed loads only steer the
-ramp and the round-robin weights, and only an object's own reply marks it busy. In runs 5 and 6 the
-coordinator mode was the fastest at every percentile once and 5% to 13% slower once: within the
-spread between runs of the same mode.
-
-**No consistent effect on a call's median.** p50 moved by up to 43 ms between runs of the same mode,
-more than between modes. That is expected: in every mode the table is updated after a reply is
-built and is never awaited by a call.
+In the first version, a load relayed by the coordinator could mark another object busy, and the
+coordinator mode had the highest p95 and p99 in all four runs, 2% to 27% above no shared table: a
+relayed load is up to a few seconds old, and calls kept away from objects that had already drained.
+Since 2.0, relayed loads only steer the ramp and the round-robin weights, and only an object's own
+reply marks it busy; 2.1 keeps that rule.
 
 **The difference is where the cost lands.** By construction (it is not measured here), the MongoDB
-board sends every active pool object's two commands per second to your cluster, and the
-coordinator sends one Durable Object request per active object per second and nothing to your
-cluster. That is why the coordinator is the default and the board is a mirror for dashboards.
+board sent every active pool object's two commands per second to your cluster. A heartbeat is one
+Durable Object request per active object per second and nothing on your cluster; in 2.1 it goes to
+`pool-0`, which is awake anyway whenever the pool is busy. That is why 2.1 keeps the table in
+`pool-0` and removed the board.
 
 **What these runs do not show.** The pool table matters when isolates differ in what they have
 seen, for example a new isolate that has only talked to `pool-0`. One laptop with 8 invocations

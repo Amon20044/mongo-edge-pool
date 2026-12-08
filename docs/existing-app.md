@@ -171,7 +171,8 @@ npx wrangler secret put MONGODB_URI
 npx wrangler deploy
 ```
 
-The request-level path needs no coordinator object: each shard reports its load on its replies.
+The request-level path needs no coordination at all: each shard reports its load on its replies,
+and the Worker balances on them. One class, one binding.
 Every variable, with where to find its value: [Environment variables](environment.md).
 
 ## Settings that matter

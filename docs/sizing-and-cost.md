@@ -75,33 +75,25 @@ Each request to a pool object is also a Durable Object request. A refused attemp
 the next object counts twice, so a high overflow rate adds request charges. If `overflow` appears on
 many responses, raise `POOL_MAX_INFLIGHT` or `POOL_SIZE`.
 
-### The coordinator
+### Pool coordination
 
-The coordinator is one more Durable Object per pool and cluster. On
-[Cloudflare's pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), an
-object that is idle and able to hibernate is not billed for duration. The coordinator holds no
-connections, sets no alarms and keeps no timers, so it is billed only while it handles a heartbeat.
-What it costs:
+`pool-0` keeps the pool table; there is no extra object. On
+[Cloudflare's pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), each
+request to a Durable Object is billed, and an object is billed for duration while it is in memory
+and not able to hibernate. What coordination adds:
 
-- **Requests:** at most one heartbeat per active pool object per `beatMs` (default 1 second): at
-  most 86,400 per object per day while that object has traffic all day, none while it is idle.
-  Four objects busy around the clock send at most 10.4 million a month, $1.41 at $0.15 per million
-  after the included million.
-- **Duration:** the time to handle each heartbeat. No MongoDB connection, so no idle time is billed.
-- **Storage:** one small record per lease and one for the placement, written on grant and release,
-  not on every heartbeat.
+- **Requests:** at most one heartbeat per active pool object other than `pool-0` per `beatMs`
+  (default 1 second): at most 86,400 per object per day while that object has traffic all day,
+  none while it is idle. `pool-0` updates its own row without a request. Three other objects busy
+  around the clock send at most 7.8 million a month, $1.02 at $0.15 per million after the included
+  million.
+- **Duration:** none extra in practice. The router fills `pool-0` first, so whenever another object
+  is busy `pool-0` is almost always awake already, holding its own connection.
+- **Storage:** one small record of leases in `pool-0`'s SQLite, written on grant and release, not on
+  every heartbeat.
 
 It adds nothing to your MongoDB cluster. Raise `beatMs` to send fewer heartbeats; the pool table is
 then refreshed less often.
-
-### Requests are the larger cost at high traffic
-
-Every query is one Durable Object request (an RPC call is billed as one request), and so is every
-page of a streamed cursor and every step of a transaction. At $0.15 per million after the included
-million, 100 queries a second around the clock is 259 million requests, about $39 a month. Connecting
-per request has no Durable Object requests, but every request pays the connection setup and opens
-new connections on your cluster. The [calculator](https://mep.heyamon.com/#calculator) shows both
-parts for your traffic.
 
 ## Related
 

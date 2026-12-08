@@ -57,12 +57,11 @@ npm install mongo-edge-pool mongodb
 import { DurableObject } from 'cloudflare:workers';
 import { MongoClient, BSON } from 'mongodb';
 import { readPoolConfig } from 'mongo-edge-pool';
-import { defineMongoObject, defineMongoCoordinator, mongoEdge } from 'mongo-edge-pool/db';
+import { defineMongoObject, mongoEdge } from 'mongo-edge-pool/db';
 
-// The pool object holds warm connections and sleeps when idle. The coordinator shares every
-// object's load and an optional global budget; it sleeps with the pool. Both are required.
+// The pool object holds warm connections and sleeps when idle. Its first object, pool-0, also
+// coordinates the pool: every object's load, and an optional global budget in its SQLite.
 export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
-export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 
 export default {
   async fetch(request, env, ctx) {
@@ -90,12 +89,9 @@ export default {
   "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],          // the MongoDB driver needs Node.js APIs
   "durable_objects": {
-    "bindings": [
-      { "name": "MONGO_POOL", "class_name": "MongoPool" },
-      { "name": "MONGO_COORDINATOR", "class_name": "MongoCoordinator" }
-    ]
+    "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoCoordinator"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }],
   "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "weur" } // near your cluster, or "auto"
 }
 ```
@@ -109,9 +105,9 @@ Behind that one line, the client sends each query to `pool-0` while it is lightl
 growing share to the next object at medium load, spreads by weighted round robin at high load, and
 waits its turn in round robin when every object is full, instead of failing. It hedges slow reads,
 wakes the next object ahead of need and passes a deadline. The object shares identical reads,
-batches `_id` lookups, and bounds its queue. The coordinator tells every object, and through it
-every Worker, how loaded the others are. See [Database client](docs/database-client.md),
-[Architecture](docs/architecture.md#the-coordinator) and [Algorithms](docs/algorithms.md).
+batches `_id` lookups, and bounds its queue. `pool-0` tells every object, and through it every
+Worker, how loaded the others are. See [Database client](docs/database-client.md),
+[Architecture](docs/architecture.md#pool-coordination) and [Algorithms](docs/algorithms.md).
 
 **Already have an app** (Mongoose, Express, Hono)? Run the whole app inside the pool and keep every
 query as it is: [Move an existing app](docs/existing-app.md) is the recommended setup.
@@ -250,7 +246,7 @@ request ever runs on a connection that is being torn down.
 
 ## API
 
-- `mongo-edge-pool/db`: the dependency-injected client (`mongoEdge`, `defineMongoObject`, `defineMongoCoordinator`). See
+- `mongo-edge-pool/db`: the dependency-injected client (`mongoEdge`, `defineMongoObject`). See
   [Database client](docs/database-client.md).
 - `mongo-edge-pool`: the pool itself, for your own Durable Object. Documented below.
 - `mongo-edge-pool/admission`: admission control and the algorithm building blocks. See
@@ -406,7 +402,7 @@ troubleshooting.
 |---|---|
 | [Website](https://mep.heyamon.com/) | An overview with a live model of the pool. |
 | [Get started](docs/get-started.md) | Four steps from install to deploy. |
-| [Database client](docs/database-client.md) | `mongoEdge`, `defineMongoObject` and `defineMongoCoordinator`: every driver method, cursors, transactions, idempotency keys, options, errors. |
+| [Database client](docs/database-client.md) | `mongoEdge` and `defineMongoObject`: every driver method, cursors, transactions, idempotency keys, options, errors. |
 | [Architecture](docs/architecture.md) | Coordination layers, design decisions, invariants and trade-offs. |
 | [Algorithms](docs/algorithms.md) | Every algorithm, where it runs, and its time and memory cost. |
 | [Configuration](docs/configuration.md) | Every setting and its battle-tested default. |

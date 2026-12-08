@@ -10,9 +10,8 @@ of Durable Objects that hold warm connections. You set it up once, in two places
 needs is passed in: no hidden globals, nothing to mock in tests.
 
 ```ts
-// Durable Object side: the pool and its coordinator
+// Durable Object side: the pool (its first object, pool-0, also coordinates it)
 export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
-export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 
 // Worker side: create the db, then query it
 const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON }).db('shop');
@@ -31,12 +30,12 @@ db.collection('items').find(f).limit(20)
                                             identical read in flight? → share it
                                             gate: lane, adaptive limit, CoDel
                                             driver call ─────────────────────────►  query
-  ◄──────────────────────────── reply + load (its own, and its peers' from the coordinator)
+  ◄──────────────────────────── reply + load (its own, and its peers' from pool-0)
   busy? → next object; every object full? → wait in one object's queue, round robin
   slow read? → hedge to another object (within 5%)
   decode result
                                             later, off the request path:
-                                            heartbeat ──► coordinator: peers, lease
+                                            heartbeat ──► pool-0: peers, lease
 ```
 
 Arguments and results cross as relaxed Extended JSON by default, so `ObjectId`, `Date`,
@@ -199,7 +198,7 @@ use `db.transaction` when a write depends on what you read.
 
 ## Under load
 
-Every reply carries the object's load, and the coordinator adds the other objects' load. The client
+Every reply carries the object's load, and `pool-0` adds the other objects' load. The client
 uses both to pick an object for the next call, in three regimes:
 
 | Pool state | What the client does |
@@ -265,8 +264,9 @@ const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, c
 | `base` | required | `DurableObject` from `cloudflare:workers`. Cloudflare allows RPC only on classes that extend it. |
 | `MongoClient` | required | `MongoClient` from `mongodb`, or any compatible class. MEP never imports a driver. |
 | `bson` | none | The driver's `BSON`, so values use the driver's own classes. |
-| `coordinator` | `'MONGO_COORDINATOR'` | The coordinator's binding. Required; `false` runs without one (tests only: no global budget). |
-| `beatMs` | `1000` | Least time between two heartbeats of one object. |
+| `coordinator` | on | Pool coordination: `pool-0` keeps the pool table and, with `{ budget }` (or `DB_GLOBAL_BUDGET`), grants leases from its SQLite. Also `leaseTtlMs` (30000), `maxPerObject` (unlimited), `freshMs` (5000). `false` turns it off. |
+| `binding` | `'MONGO_POOL'` | The class's own binding, which objects use to reach `pool-0`. |
+| `beatMs` | `1000` | Least time between two heartbeats of one object to `pool-0`. |
 | `waitQueue` | `8` | When every object is full, an object queues up to this many times its in-flight limit more. `0`: refuse. |
 | `uriVar` | `'MONGODB_URI'` | The variable read when a request carries no connection string. |
 | `clientOptions` | `{}` | Extra `MongoClient` options, merged over [`edgeClientOptions()`](configuration.md#mongodb-client-settings). |
@@ -278,7 +278,6 @@ const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, c
 | `idempotencyCollection`, `idempotencyTtlSec` | `'mep_idempotency'`, `86400` | Where idempotency keys are kept, and for how long. |
 | `consolidate` | `true` | Identical reads in flight at the same time share one execution. |
 | `batch` | off | Micro-batching: `{ windowMs: 2, maxSize: 100, findById: true, inserts: false }`. |
-| `board` | off with a coordinator | Mirror the pool table into a MongoDB collection (`mep_pool`, one row per object). |
 | `deny` | `[]` | Methods to refuse. `watch` is always refused. |
 | `laneShares` | `{ batch: 0.75, background: 0.5 }` | The share of the in-flight limit each lane may use. |
 | `adminReserve` | `4` | In-flight calls above the limit that only strict lanes (admin) may use. |
@@ -289,16 +288,6 @@ const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, c
 The pool size, idle close and in-flight limit come from the object's environment through
 [`readPoolConfig`](configuration.md). Set `POOL_MAX_CONNECTIONS` to derive `maxPoolSize` from a
 cluster-wide connection budget.
-
-### `defineMongoCoordinator(options)`: the coordinator
-
-| Option | Default | What it does |
-|---|---|---|
-| `base` | required | `DurableObject` from `cloudflare:workers`. |
-| `budget` | none | Concurrent operations shared by every object of a pool. `DB_GLOBAL_BUDGET` overrides it. Unset: no budget, only the pool table. |
-| `leaseTtlMs` | `30000` | A lease lasts this long without a heartbeat. |
-| `maxPerObject` | unlimited | The most permits one object may hold. |
-| `freshMs` | `5000` | Heartbeats older than this are not shared. |
 
 ### `mongoEdge(options)`: the Worker client
 
@@ -336,7 +325,7 @@ Every error is a `MongoEdgeError`, so one `instanceof` catches them all.
 | `MongoEdgeBusyError` | Every object was full, and waiting did not get a slot before the deadline (or `waitWhenFull` is off). | Answer `503` with `Retry-After: ceil(retryAfterMs / 1000)`. Nothing ran. |
 | `MongoEdgeTimeoutError` | No answer within `timeoutMs`. | A write may or may not have run: use an [idempotency key](#idempotency-keys) where it matters. |
 | `MongoEdgeError` | The database or the driver failed, for example a duplicate key. | Read `code` (11000), `codeName`, `errorLabels` and `details` (keyValue, writeErrors). |
-| `MongoEdgeError` named `MongoEdgeConfigError` | The coordinator binding or the connection string is missing. | Fix the Wrangler config; the message names what is missing. |
+| `MongoEdgeError` named `MongoEdgeConfigError` | The connection string is missing. | Set `MONGODB_URI` or pass `uri`; the message names what is missing. |
 
 ## Observe the pool
 
@@ -344,10 +333,10 @@ Every error is a `MongoEdgeError`, so one `instanceof` catches them all.
   retries, hedges, waits, busy, timeouts, errors, warm-ups, transaction retries.
 - **Pool object:** `stats()` (RPC) or `GET /stats` returns, per cluster: active work, the in-flight
   limit, `maxPoolSize`, connection opens and closes, the gate's lanes and queue delay, shared reads,
-  batch sizes, open cursors and transactions, and the coordinator heartbeat (`granted`,
+  batch sizes, open cursors and transactions, and the heartbeat to `pool-0` (`granted`,
   `degraded`, last error).
-- **Coordinator:** `stats()` or `GET /stats` returns the budget, the permits granted, every active
-  object's load and location, and the placement.
+- **The pool table:** on `pool-0`, `stats().pool` returns the budget, the permits granted, and every
+  active object's load and location.
 - **Analytics Engine:** pass `analytics: env.MEP_ANALYTICS` and query latency by collection,
   operation and outcome with SQL.
 
@@ -355,13 +344,13 @@ Every error is a `MongoEdgeError`, so one `instanceof` catches them all.
 
 | Cloudflare feature | How MEP uses it |
 |---|---|
-| [Durable Objects](https://developers.cloudflare.com/durable-objects/) | Each pool object holds one warm `MongoClient` per cluster; the coordinator holds the pool table and leases. |
+| [Durable Objects](https://developers.cloudflare.com/durable-objects/) | Each pool object holds one warm `MongoClient` per cluster; `pool-0` also holds the pool table and leases. |
 | [Workers RPC](https://developers.cloudflare.com/durable-objects/best-practices/create-durable-object-stubs-and-send-requests/) | The client calls `execute()`, `cursorNext()`, `txCommit()` on stubs directly. Requires `extends DurableObject`. |
-| [Durable Object storage](https://developers.cloudflare.com/durable-objects/api/storage-api/) | The coordinator stores leases and the placement, so a restart never grants permits twice. |
+| [Durable Object storage](https://developers.cloudflare.com/durable-objects/api/storage-api/) | Each object gets SQLite storage: `pool-0` stores leases, so a restart never grants permits twice; a registry object stores the placement. |
 | [Location hints](https://developers.cloudflare.com/durable-objects/reference/data-location/) | `POOL_LOCATION` places new objects near your cluster; `auto` measures it. |
 | [`ctx.waitUntil`](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil) | Warm-ups, heartbeats and hint sharing keep running after your response is sent. |
 | [Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) | Optional per-call metrics. |
-| [Hibernation and billing](https://developers.cloudflare.com/durable-objects/platform/pricing/) | Objects close their connection after `POOL_IDLE_MS` and stop heartbeats, so pool and coordinator leave memory together. |
+| [Hibernation and billing](https://developers.cloudflare.com/durable-objects/platform/pricing/) | Objects close their connection after `POOL_IDLE_MS` and stop heartbeats, so the whole pool, `pool-0` included, leaves memory together. |
 | `nodejs_compat` | Lets the MongoDB driver run in the object. |
 
 ## Limits

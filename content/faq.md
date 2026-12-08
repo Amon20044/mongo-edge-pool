@@ -30,7 +30,7 @@ Connection pooling means opening a few database connections once and reusing the
 
 ## What is load balancing, and does MEP do it?
 
-Yes. Load balancing means spreading requests across several servers so none is overloaded. MEP changes how it spreads with the load: at low load it fills `pool-0` and keeps the other objects asleep; at medium load it sends a growing share to the next object before `pool-0` is full; when every object is loaded it uses weighted round robin by free capacity; and when every object is full, calls wait their turn in the objects in round robin instead of failing. The coordinator shares every object's load, so each Worker balances on the whole pool. Read [What is load balancing?](/guides/what-is-load-balancing) for round robin, least connections, and other rules.
+Yes. Load balancing means spreading requests across several servers so none is overloaded. MEP changes how it spreads with the load: at low load it fills `pool-0` and keeps the other objects asleep; at medium load it sends a growing share to the next object before `pool-0` is full; when every object is loaded it uses weighted round robin by free capacity; and when every object is full, calls wait their turn in the objects in round robin instead of failing. pool-0, the pool's first object, shares every object's load, so each Worker balances on the whole pool. Read [What is load balancing?](/guides/what-is-load-balancing) for round robin, least connections, and other rules.
 
 ## What is a Durable Object?
 

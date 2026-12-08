@@ -11,7 +11,7 @@ where each one runs, and what it costs.
 
 The hot path stays effectively O(1): per query, the Worker does O(pool size) work (at most 64) and
 the Durable Object O(lanes) work (4 by default). No query waits on a central service: the
-coordinator is updated beside the queries, about once per second per active object.
+pool table in `pool-0` is updated beside the queries, about once per second per active object.
 
 Symbols: **N** pool size, **A** overflow attempts, **L** lanes, **W** waiting requests, **n** latency
 samples per window, **B** histogram buckets, **K** executors, **E** objects holding a lease,
@@ -20,7 +20,7 @@ samples per window, **B** histogram buckets, **K** executors, **E** objects hold
 ## Routing between pool objects
 
 The Worker orders the pool objects for every call, from the load each object reported on its last
-reply and the load the coordinator reported for the others. Four regimes, each O(N):
+reply and the load `pool-0` reported for the others. Four regimes, each O(N):
 
 | Regime | When | Order |
 |---|---|---|
@@ -39,8 +39,8 @@ limit) and by the call's deadline.
 | Algorithm | What it decides | Time | Memory |
 |---|---|---|---|
 | Fill, ramp, weighted round robin, rotation | Which object a call tries first (see above). | O(N) | O(N) per isolate |
-| Peer load adoption | Loads relayed from the coordinator replace this isolate's own view of an object only when they are newer. They steer the ramp and the round robin weights, but never set a busy hint: a relayed load is up to a few seconds old, and the object may have drained since. Only an object's own reply marks it busy. | O(P), P peers | O(N) |
-| Placement by measurement | With `location: 'auto'`, one isolate wins a claim in the coordinator, probes the 9 location hints in parallel (connect time, best of 3 pings), stores the fastest; every other isolate waits for that answer. | O(regions) once per deployment | O(regions) |
+| Peer load adoption | Loads relayed from `pool-0` replace this isolate's own view of an object only when they are newer. They steer the ramp and the round robin weights, but never set a busy hint: a relayed load is up to a few seconds old, and the object may have drained since. Only an object's own reply marks it busy. | O(P), P peers | O(N) |
+| Placement by measurement | With `location: 'auto'`, one isolate wins a claim in a registry object, probes the 9 location hints in parallel (connect time, best of 3 pings), stores the fastest; every other isolate waits for that answer. | O(regions) once per deployment | O(regions) |
 | Soft-state busy hints with a TTL | Skip an object for `POOL_BUSY_HINT_MS` after it reports load ≥ `busyRatio` or a queue delay above target. No shared state. | O(1) per reply | O(N) |
 | Proactive warm-up | At 60% load, wake the next object in the background (`waitUntil`) so overflow lands on an open connection. Once per 10 s per object. | O(1) | O(N) |
 | Retry budget | Overflow retries and hedges may add at most 10% load, plus a small per-second floor. Stops retry storms when every object is full. | O(1) | O(1) |
@@ -66,13 +66,13 @@ limit) and by the call's deadline.
 | AIMD adaptive limit | Grow the concurrency limit by 1 while latency is healthy; multiply by 0.7 on overload. p90 by quickselect, not sorting. | amortized O(1); O(n) per window | O(n) |
 | Token buckets with borrowing | Operations-per-second budget shared by lanes; idle lanes' tokens go to a spare pool. | O(L) | O(L) |
 
-## In the coordinator
+## In `pool-0` (pool coordination)
 
 | Algorithm | What it decides | Time | Memory |
 |---|---|---|---|
 | Pool table | One row per active object (load, location, lease), in memory; a heartbeat updates its row and reads the others still fresh (5 s). | O(P) per heartbeat | O(P) |
 | Lease grant on heartbeat | With a budget, a heartbeat renews the object's lease (same epoch) or grants a new one; leases are stored on grant and release, not on renewal. | O(log E) | O(E) |
-| Fail open | A pool object that cannot reach the coordinator keeps its last lease and peers, and backs off; queries never wait for it. | O(1) | O(1) |
+| Fail open | A pool object that cannot reach `pool-0` keeps its last lease and peers, and backs off; queries never wait for it. | O(1) | O(1) |
 
 ## Global budget and lower-level coordination
 
@@ -106,7 +106,7 @@ problem setter would try.
 | Ramp | Exactly 0, 500 and 800 of 1,000 calls spill at loads 0.6, 0.725 and 0.8; never two spills in a row at 50%. |
 | Weighted round robin | Loads 0.6, 0.7, 0.8 give exactly 400 : 300 : 200 of 900 calls; the most loaded object never twice in a row. |
 | Router fuzz | 200 random pools × 100 random steps (loads, refusals, peers, merges, time): `order()` is always a permutation of every object. |
-| Coordinator budget | 2,000 random heartbeats, renewals and leaves over 10 objects: granted ≤ budget after every step; a restart restores leases without double grants. |
+| Pool budget in `pool-0` | 2,000 random heartbeats, renewals and leaves over 10 objects: granted ≤ budget after every step; a restart restores leases without double grants. |
 | Waiting under load | Real MongoDB in workerd: 8 parallel invocations × 100 calls on 3 objects, repeated: every call served, none refused, every acknowledged write stored exactly once. |
 | Transactions | 20–30 concurrent read-modify-write transactions on one document against a real replica set: no lost update. |
 | Idempotency | 20 simultaneous sends with one key against a real replica set: one write, one result. |
