@@ -130,47 +130,47 @@
       const oneFits = qps <= PER_OBJECT;
 
       res('bill', money(PLAN + mepUse));
-      res('bill-s', `Workers Paid $5 + ${money(mepUse)} usage${mepUse < 0.005 ? ', inside what the plan includes' : ''}`);
+      res('bill-s', `$5 plan + ${money(mepUse)} usage`);
       bar('mep', mepGbs / GBS_FREE); bar('one', oneGbs / GBS_FREE);
       res('mep-pct', `${Math.round((mepGbs / GBS_FREE) * 100)}%`); res('one-pct', `${Math.round((oneGbs / GBS_FREE) * 100)}%`);
 
       const saved = oneUse - mepUse;
       res('one', money(PLAN + oneUse));
-      res('one-s', oneFits ? "Cloudflare's example · awake all month" : `Cloudflare's example · one object tops out near ${fmt(PER_OBJECT)}/s`);
-      res('one-w', !oneFits ? `MEP serves all ${fmt(qps)}/s on ${plural(objects, 'object')}`
-        : saved >= 0.005 ? `MEP is ${money(saved)} less a month`
-        : `Same bill, MEP uses ${Math.max(1, Math.round(oneGbs / mepGbs))}× less of the plan`);
+      res('one-s', oneFits ? 'Awake all month' : `Tops out near ${fmt(PER_OBJECT)}/s`);
+      res('one-w', !oneFits ? `MEP serves all ${fmt(qps)}/s`
+        : saved >= 0.005 ? `MEP: ${money(saved)} less`
+        : `MEP: ${Math.max(1, Math.round(oneGbs / mepGbs))}× less DO time`);
       res('direct', money(PLAN + workers));
-      res('direct-s', 'No Durable Objects · a new connection every request');
-      res('direct-w', `MEP is ${Math.round((CONNECT_S - 0.035) * 1000)} ms faster per query`);
+      res('direct-s', 'Connects every query');
+      res('direct-w', `MEP: ${Math.round((CONNECT_S - 0.035) * 1000)} ms faster`);
 
       // Cards: MEP first, then the others.
       res('req', fmt(mepReq)); res('req-u', 'a month');
       res('req-one', `${fmt(queries)}${oneFits ? '' : ', cannot keep up'}`);
-      res('req-w', beats > 0 ? `One per query, plus ${fmt(beats)} heartbeats` : 'One per query, no extra');
+      res('req-w', beats > 0 ? `+ ${fmt(beats)} heartbeats` : 'One per query');
 
       res('time', fmt(mepGbs)); res('time-u', 'GB-s');
-      res('time-one', `${fmt(oneGbs)} GB-s, never sleeps`);
-      res('time-w', hours < 24 ? `${Math.max(1, Math.round(oneGbs / mepGbs))}× less, asleep ${24 - hours} h a day` : 'Same, busy all day');
+      res('time-one', `${fmt(oneGbs)}, never sleeps`);
+      res('time-w', hours < 24 ? `${Math.max(1, Math.round(oneGbs / mepGbs))}× less, asleep ${24 - hours} h/day` : 'Same, busy all day');
 
       const mepConn = Math.min(objects * POOL_MAX, inFlight) + objects * 2;
-      res('conn', fmt(mepConn)); res('conn-u', 'at peak, 0 when idle');
-      res('conn-one', `${fmt(Math.min(100, inFlight) + 2)} at peak, held open`);
-      res('conn-direct', `${fmt(Math.ceil(qps * (CONNECT_S + QUERY_S)) * 3)} at peak, ${fmt(qps)} new a second`);
-      res('conn-w', 'Grows with load, inside your Atlas limit');
+      res('conn', fmt(mepConn)); res('conn-u', 'at peak, 0 idle');
+      res('conn-one', `${fmt(Math.min(100, inFlight) + 2)}, held open`);
+      res('conn-direct', `${fmt(Math.ceil(qps * (CONNECT_S + QUERY_S)) * 3)}, ${fmt(qps)} new/s`);
+      res('conn-w', 'Inside your Atlas limit');
 
-      res('lat', '0 ms'); res('lat-u', 'warm connection');
-      res('lat-one', '0 ms, warm connection');
-      res('lat-direct', `~${Math.round(CONNECT_S * 1000)} ms, connects every time`);
-      res('lat-w', `${Math.round((CONNECT_S - 0.035) * 1000)} ms faster than Worker alone`);
+      res('lat', '0 ms'); res('lat-u', 'warm');
+      res('lat-one', '0 ms, warm');
+      res('lat-direct', `~${Math.round(CONNECT_S * 1000)} ms`);
+      res('lat-w', `${Math.round((CONNECT_S - 0.035) * 1000)} ms faster`);
 
-      res('cap', fmt(64 * PER_OBJECT)); res('cap-u', 'per second, up to 64 objects');
-      res('cap-one', `~${fmt(PER_OBJECT)}/s on one thread`);
-      res('cap-w', `${plural(objects, 'object')} awake at your peak`);
+      res('cap', fmt(64 * PER_OBJECT)); res('cap-u', 'req/s max');
+      res('cap-one', `~${fmt(PER_OBJECT)}/s`);
+      res('cap-w', `${plural(objects, 'object')} at your peak`);
 
-      res('burst', 'Waits'); res('burst-u', 'bounded queue, no lost calls');
-      res('burst-one', 'No admission control');
-      res('burst-w', '800 at once: all served, 0 errors');
+      res('burst', 'Waits'); res('burst-u', 'in a queue');
+      res('burst-one', 'no admission');
+      res('burst-w', '800 at once, 0 errors');
     };
     Object.values(inputs).forEach((i) => i.addEventListener('input', update));
     update();
