@@ -27,16 +27,29 @@
   //   used under half, it shrinks by a quarter, never below the starting share.
   // - One object serves at most ~1,000 requests a second (Cloudflare's guidance) and at most
   //   lease ÷ query time. The Worker fills pool-0 first and spills to the next object once it is
-  //   busy (85%); past every object, calls wait in a bounded queue.
-  const SIZE = 5, OBJ_RPS = 1000, QUERY_S = 0.089, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MONITOR = 2, MAX_RATE = 5000;
+  //   busy (85%); past every object, calls wait in a bounded queue (1,000 per awake object, 5 s at
+  //   most), and past that they get 429 with Retry-After.
+  // - POOL_SIZE follows the plan: as many objects as the budget gives ~1,000 req/s each, from 5 up to
+  //   the library's 64. The scene draws pool-0 to pool-3 and folds the rest into the fifth block.
+  const SIZE = 5, MAX_SIZE = 64, OBJ_RPS = 1000, QUERY_S = 0.089, BUSY = 0.85, IDLE_S = 5, CONNECT_S = 0.8, MONITOR = 2;
+  const MAX_QUEUE = 1000, MAX_WAIT_S = 5, ADMIN_RATE = 6; // admin requests a second while anyone uses the API
+  const ADMIN_COST = Math.ceil(ADMIN_RATE * QUERY_S) + MONITOR;
   const TIER_NAME = { 500: 'Free', 1500: 'M10', 3000: 'M30', 6000: 'M40', 16000: 'M50', 32000: 'M60' };
-  const plan = { tier: 500, budget: 400, maxPool: 100, wake: 8 };
+  const plan = { tier: 500, budget: 400, maxPool: 100, wake: 8, size: SIZE, ceiling: 0, max: 6000, step: 10 };
   function setPlan(tier) {
     plan.tier = tier;
     plan.budget = Math.floor(tier * 0.8);
     plan.maxPool = Math.max(8, Math.min(100, Math.floor(plan.budget / 2) - MONITOR));
-    const split = Math.floor(plan.budget / (2 * (SIZE + 1))) - 2 * 3; // the uncoordinated split
+    const perObject = Math.ceil(OBJ_RPS * QUERY_S) + MONITOR; // what one object needs at its request cap
+    plan.size = Math.max(SIZE, Math.min(MAX_SIZE, Math.floor((plan.budget - ADMIN_COST) / perObject)));
+    const split = Math.floor(plan.budget / (2 * (plan.size + 1))) - 2 * 3; // the uncoordinated split
     plan.wake = Math.max(1, Math.min(8, plan.maxPool, split));
+    // The most the pool serves with every object awake, and a slider that reaches a bit past it.
+    const lease = Math.floor((plan.budget - ADMIN_COST - plan.size * MONITOR) / plan.size);
+    plan.ceiling = plan.size * Math.min(OBJ_RPS, Math.min(plan.maxPool, lease) / QUERY_S);
+    const unit = plan.ceiling * 1.2 <= 10000 ? 1000 : 5000;
+    plan.max = Math.ceil((plan.ceiling * 1.2) / unit) * unit;
+    plan.step = plan.max <= 10000 ? 10 : 50;
   }
 
   // World layout: tiers run along x, items along y.
@@ -160,7 +173,15 @@
   const COLOS = ['BOM', 'SIN', 'FRA', 'IAD'];
   const WEIGHTS = [0.34, 0.28, 0.22, 0.16];
   const workers = ROWS4.map((y, i) => Object.assign(block({ cx: TX.workers, cy: y, w: 62, d: 62, h: 30, kind: 'orange', icon: 'zap', name: 'worker' }), { colo: COLOS[i] }));
-  const objects = POOL_Y.map((y, i) => Object.assign(block({ cx: TX.pool, cy: y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: `pool-${i}` }), { i, state: 'asleep', load: 0, share: 0, quiet: 0, timer: 0, limit: 8, need: 0, used: 0, window: 0 }));
+  // Drawn blocks: pool-0 to pool-3, then one block for pool-4 and every object after it.
+  const objects = POOL_Y.map((y, i) => Object.assign(block({ cx: TX.pool, cy: y, w: 60, d: 60, h: 34, kind: 'sleep', icon: 'moon', name: `pool-${i}` }), { i, state: 'asleep', share: 0, quiet: 0 }));
+  // The model: one entry per object in POOL_SIZE.
+  const pool = [];
+  function sizePool(n) {
+    while (pool.length < n) pool.push({ i: pool.length, state: 'asleep', share: 0, quiet: 0, timer: 0, limit: 8, need: 0, used: 0, window: 0 });
+    pool.length = n;
+  }
+  const members = (b) => (b.i < SIZE - 1 ? [pool[b.i]] : pool.slice(SIZE - 1));
   // The object beside the pool: the admin object (dashboard traffic on its own object, never refused).
   const coord = Object.assign(block({ cx: TX.pool, cy: ADMIN_Y, w: 60, d: 60, h: 26, kind: 'sleep', icon: 'moon', name: 'coord' }), { i: -1, state: 'asleep', load: 0, quiet: 0, timer: 0 });
   const primary = cylinder({ cx: TX.db, cy: -6, r: 44, h: 70, kind: 'green', icon: 'leaf' });
@@ -182,7 +203,7 @@
   // ── labels ──
   tierLabel(TX.clients, 205, 'users', 'Clients', 'apps and browsers');
   tierLabel(TX.workers, 205, 'zap', 'Workers', '4 isolates, one view of the pool');
-  tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, admin object');
+  const poolSub = tierLabel(TX.pool, 284, 'boxes', 'Durable Objects', 'pool-0 to pool-4, admin object');
   tierLabel(TX.db, 200, 'database', 'MongoDB', 'replica set');
   const crowd = badge('0 users');
   const workerBadges = workers.map((w) => badge(`${w.colo} · 0/s`, '--orange'));
@@ -193,7 +214,6 @@
 
   // ── model ──
   let rate = 150;
-  const ADMIN_RATE = 6; // admin requests a second while anyone uses the API
   const coordConns = () => (coord.state === 'serving' ? Math.max(1, Math.ceil(ADMIN_RATE * QUERY_S)) : 0);
   const KIND = { asleep: 'sleep', connecting: 'cyan', idle: 'sleep' };
   function advance(o, hasWork, dt) {
@@ -207,46 +227,57 @@
       o.quiet += dt;
       if (o.quiet >= IDLE_S) o.state = 'asleep';
     }
-    const target = { asleep: 0, connecting: 10, serving: 18, idle: 12 }[o.state];
-    o.setLift(o.z + (target - o.z) * Math.min(1, dt * 6));
-    const tone = o.i === 0 ? 'blue' : 'amber';
-    o.setKind(o.state === 'serving' || o.state === 'idle' ? tone : KIND[o.state]);
-    o.setIcon({ asleep: 'moon', connecting: 'plug', serving: 'box', idle: 'timer' }[o.state]);
+  }
+  const raise = (b, dt) => { const target = { asleep: 0, connecting: 10, serving: 18, idle: 12 }[b.state]; b.setLift(b.z + (target - b.z) * Math.min(1, dt * 6)); };
+  /** A drawn block shows the busiest state of the objects it stands for. */
+  function paint(b, dt) {
+    const m = members(b);
+    b.state = m.some((o) => o.state === 'serving') ? 'serving' : m.some((o) => o.state === 'connecting') ? 'connecting' : m.some((o) => o.state === 'idle') ? 'idle' : 'asleep';
+    b.quiet = Math.max(0, ...m.filter((o) => o.state === 'idle').map((o) => o.quiet));
+    b.share = m.reduce((n, o) => n + o.share, 0);
+    raise(b, dt);
+    b.setName(m.length > 1 ? `pool-${b.i}+` : `pool-${b.i}`);
+    b.setKind(b.state === 'serving' || b.state === 'idle' ? (b.i === 0 ? 'blue' : 'amber') : KIND[b.state]);
+    b.setIcon({ asleep: 'moon', connecting: 'plug', serving: 'box', idle: 'timer' }[b.state]);
   }
 
   /**
    * Steady-state calls a second per object for `r`: fill pool-0 to busy, then the next; past busy
    * on every object, fill each to its full limit; the rest waits. O(SIZE).
    */
-  let regime = 'idle', waiting = 0, saturated = 0, connCap = 100, rpsCap = OBJ_RPS;
-  function targets(r) {
-    const x = new Array(SIZE).fill(0);
+  let regime = 'idle', excess = 0, saturated = 0, connCap = 100, rpsCap = OBJ_RPS;
+  let queued = 0, served = 0, refused = 0; // calls waiting now, calls a second served, calls a second refused (429)
+  /** `r` is the arrival rate; `backlog` is the queue, which the objects work off within a second. */
+  function targets(r, backlog = 0) {
+    const n = pool.length;
+    const x = new Array(n).fill(0);
     const CAP = rpsCap;
-    let inflow = r;
-    for (let k = 0; k < SIZE && inflow > 0; k++) { x[k] = Math.min(inflow, BUSY * CAP); inflow -= x[k]; }
-    for (let k = 0; k < SIZE && inflow > 0; k++) { const more = Math.min(inflow, CAP - x[k]); x[k] += more; inflow -= more; }
+    let inflow = r + backlog;
+    for (let k = 0; k < n && inflow > 0; k++) { x[k] = Math.min(inflow, BUSY * CAP); inflow -= x[k]; }
+    for (let k = 0; k < n && inflow > 0; k++) { const more = Math.min(inflow, CAP - x[k]); x[k] += more; inflow -= more; }
     saturated = x.filter((v) => v >= BUSY * CAP - 0.5).length;
-    waiting = Math.max(0, inflow);
-    regime = r <= 0 ? 'idle' : waiting > 0.5 ? 'full' : saturated > 0 ? 'ramp' : 'fill';
+    excess = Math.max(0, r - n * CAP);
+    regime = r <= 0 && backlog < 1 ? 'idle' : excess > 0.5 ? 'full' : saturated > 0 ? 'ramp' : 'fill';
     return x;
   }
 
   /** The lease each awake object may use (operation connections), as pool-0 shares the budget. */
   function leaseCap() {
-    const awake = objects.filter((o) => o.state !== 'asleep').length;
+    const awake = pool.filter((o) => o.state !== 'asleep').length;
     const admin = coord.state === 'asleep' ? 0 : coordConns() + MONITOR;
-    const free = plan.budget - admin - awake * MONITOR - (SIZE - awake) * (plan.wake + MONITOR);
+    const free = plan.budget - admin - awake * MONITOR - (pool.length - awake) * (plan.wake + MONITOR);
     return Math.max(1, Math.floor(free / Math.max(1, awake)));
   }
 
+  setPlan(500); sizePool(plan.size);
   let target = targets(rate);
   function step(dt) {
     // The connections each object may use now (maxPoolSize, then its lease), and what that serves.
     connCap = Math.min(plan.maxPool, leaseCap());
     rpsCap = Math.min(OBJ_RPS, connCap / QUERY_S);
-    target = targets(rate);
+    target = targets(rate, queued);
     const cap = connCap;
-    for (const o of objects) {
+    for (const o of pool) {
       o.share = target[o.i];
       o.need = o.share * QUERY_S; // connections the calls need (Little's law)
       advance(o, o.share > 0.05, dt);
@@ -260,10 +291,22 @@
       }
       o.limit = Math.min(o.limit, cap);
       o.used += (Math.min(o.need, o.limit) - o.used) * Math.min(1, dt * 4);
-      o.load = Math.min(1, o.share / OBJ_RPS);
     }
+    // The queue: what arrives past what the serving objects can take now (their limit ÷ query
+    // time) waits, and drains when they have room. It holds at most 1,000 calls per awake object
+    // and 5 s of work; past that, calls are refused at once with 429 and Retry-After.
+    const capacity = pool.reduce((n, o) => n + (o.state === 'serving' ? Math.min(rpsCap, o.limit / QUERY_S) : 0), 0);
+    const awakeNow = pool.filter((o) => o.state !== 'asleep').length;
+    const bound = Math.max(MAX_QUEUE, Math.min(awakeNow * MAX_QUEUE, capacity * MAX_WAIT_S));
+    const room = queued / dt + rate;
+    served = Math.min(capacity, room);
+    const next = queued + (rate - served) * dt;
+    refused = next > bound ? (next - bound) / dt : 0;
+    queued = Math.max(0, Math.min(bound, next));
+    objects.forEach((b) => paint(b, dt));
     // Its own object and connection: it wakes for admin work and sleeps after the idle time.
     advance(coord, rate > 0, dt);
+    raise(coord, dt);
     coord.awake = coord.state !== 'asleep';
     coord.setName('admin');
     coord.setKind(coord.state === 'serving' || coord.state === 'idle' ? 'violet' : KIND[coord.state]);
@@ -277,7 +320,7 @@
   function route() {
     let r = Math.random() * rate;
     for (const o of objects) { r -= o.share; if (r <= 0) return o; }
-    return objects[SIZE - 1];
+    return objects[SIZE - 1]; // a queued call
   }
   function spawn(admin = false) {
     if (parts.length >= MAX_PARTS) return;
@@ -290,7 +333,7 @@
       const w = workers[pick(WEIGHTS)];
       const device = devices[Math.floor(Math.random() * devices.length)];
       const o = route();
-      const tone = regime === 'full' ? 'p-rose' : o.i === 0 ? 'p-blue' : 'p-amber';
+      const tone = queued >= 1 && regime === 'full' ? 'p-rose' : o.i === 0 ? 'p-blue' : 'p-amber';
       segs.push([device, w, 'p-violet', 40], [w, o, tone, 34], [o, primary, tone, 40]);
     }
     const node = el('circle', { r: 4.2, class: `part ${segs[0][2]}` }, L.parts);
@@ -362,38 +405,50 @@
   /** Operation sockets an object has open: what its calls use now, 0 asleep. */
   const connectionsOf = (o) => (o.state === 'asleep' ? 0 : o.state === 'connecting' ? 0 : Math.max(o.state === 'serving' ? 1 : 0, Math.ceil(o.used - 0.05)));
   const growing = (o) => o.state === 'serving' && o.need > o.limit + 0.5;
+  const blockConns = (b) => members(b).reduce((n, o) => n + connectionsOf(o), 0);
+  const blockGrowing = (b) => members(b).some(growing);
   const status = $('timing');
   function readouts() {
-    const awake = objects.filter((o) => o.state !== 'asleep').length;
-    const ops = objects.reduce((n, o) => n + connectionsOf(o), 0) + coordConns();
+    const awake = pool.filter((o) => o.state !== 'asleep').length;
+    const ops = pool.reduce((n, o) => n + connectionsOf(o), 0) + coordConns();
     const conns = ops + (awake + (coord.state === 'asleep' ? 0 : 1)) * MONITOR;
+    const inFlight = Math.round(pool.reduce((n, o) => n + (o.state === 'serving' ? Math.min(o.used, o.limit) : 0), 0)) + coordConns();
+    const q = Math.round(queued);
     $('m-awake').textContent = String(awake);
+    $('m-size').textContent = `/${plan.size}`;
     $('m-conn').textContent = nf.format(conns);
     $('m-budget').textContent = `/${nf.format(plan.budget)}`;
-    $('m-wait').textContent = nf.format(Math.round(waiting));
+    $('m-flight').textContent = nf.format(inFlight);
+    $('m-wait').textContent = nf.format(q);
+    $('m-wait-s').textContent = refused >= 1 ? `${nf.format(Math.round(refused))}/s get 429` : q > 0 && served > 0 ? `~${nf.format(Math.round((q / served) * 1000))} ms wait` : '';
     crowd.set(`${nf.format(Math.round(rate * 42))} users`);
     workers.forEach((w, i) => workerBadges[i].set(`${w.colo} · ${nf.format(Math.round(rate * WEIGHTS[i]))}/s`));
     objects.forEach((o, i) => {
-      const c = connectionsOf(o);
-      const label = o.state === 'asleep' ? 'asleep'
-        : o.state === 'connecting' ? 'connecting'
-        : o.state === 'idle' ? `idle · ${Math.max(0, Math.ceil(IDLE_S - o.quiet))}s`
-        : `${c} conn${c === 1 ? '' : 's'}${regime === 'full' ? ' + queue' : growing(o) ? ' ↑' : ''}`;
+      const c = blockConns(o);
+      const m = members(o);
+      const up = m.filter((x) => x.state !== 'asleep').length;
+      const group = m.length > 1 && o.state !== 'asleep' ? `${up}/${m.length} · ` : '';
+      const label = o.state === 'asleep' ? (m.length > 1 ? `${m.length} asleep` : 'asleep')
+        : o.state === 'connecting' ? `${group}connecting`
+        : o.state === 'idle' ? `${group}idle · ${Math.max(0, Math.ceil(IDLE_S - o.quiet))}s`
+        : `${group}${nf.format(c)} conn${c === 1 ? '' : 's'}${regime === 'full' && q > 0 ? ' + queue' : blockGrowing(o) ? ' ↑' : ''}`;
       const color = o.state === 'asleep' || o.state === 'idle' ? '--sleep' : o.state === 'connecting' ? '--cyan' : regime === 'full' ? '--rose' : o.i === 0 ? '--blue' : '--orange-2';
       objBadges[i].set(label, color);
     });
     const ac = coordConns();
     coordBadge.set(coord.state === 'serving' ? `admin · ${ac} conn${ac === 1 ? '' : 's'}` : coord.state === 'asleep' ? 'admin · asleep' : coord.state === 'idle' ? `admin · idle ${Math.max(0, Math.ceil(IDLE_S - coord.quiet))}s` : 'admin · connecting', coord.state === 'serving' ? '--violet' : coord.state === 'connecting' ? '--cyan' : '--sleep');
     dbBadge.set(`primary · ${nf.format(conns)} conns`);
-    const p0 = objects[0];
-    const text = {
+    const p0 = pool[0];
+    let text = {
       idle: 'All asleep. No connections, nothing billed.',
       fill: growing(p0) ? `Calls wait, so pool-0 grows: ${connectionsOf(p0)} connections and rising.` : `pool-0 serves it all on ${connectionsOf(p0)} connection${connectionsOf(p0) === 1 ? '' : 's'}.`,
-      ramp: saturated === 1 ? `pool-0 is busy at ${connectionsOf(p0)} connections. pool-1 takes the rest.` : `pool-0 to pool-${saturated - 1} are busy. pool-${Math.min(SIZE - 1, saturated)} takes the rest.`,
-      full: connCap / QUERY_S < OBJ_RPS && conns >= plan.budget * 0.95 ? `The ${TIER_NAME[plan.tier]} plan is full: ${nf.format(conns)} of ${nf.format(plan.budget)} connections. Extra calls wait, none fail.`
-        : objects.some(growing) ? 'Every object is awake and growing its connections. Extra calls wait, none fail.'
-        : `All ${SIZE} objects at about ${nf.format(Math.round(rpsCap))} req/s. Extra calls wait, none fail.`,
+      ramp: saturated === 1 ? `pool-0 is busy at ${connectionsOf(p0)} connections, so pool-1 takes the rest.` : `pool-0 to pool-${saturated - 1} are busy, so pool-${Math.min(pool.length - 1, saturated)} takes the rest.`,
+      full: refused >= 1 ? `The queue is full at ${nf.format(q)} calls. The extra ${nf.format(Math.round(refused))} a second get 429 with Retry-After, so no call waits forever.`
+        : connCap / QUERY_S < OBJ_RPS && conns >= plan.budget * 0.95 ? `The ${TIER_NAME[plan.tier]} plan is full at ${nf.format(conns)} of ${nf.format(plan.budget)} connections. ${nf.format(q)} calls wait in the queue.`
+        : pool.some(growing) ? `Every object is awake and adding connections. ${nf.format(q)} calls wait in the queue.`
+        : `All ${plan.size} objects serve about ${nf.format(Math.round(rpsCap))} req/s each. ${nf.format(q)} calls wait in the queue.`,
     }[regime];
+    if (regime !== 'full' && q >= 1) text += ` ${nf.format(q)} call${q === 1 ? '' : 's'} wait in the queue.`;
     if (status.dataset.regime !== regime || status.lastChild.textContent !== text) {
       status.dataset.regime = regime;
       status.lastChild.textContent = text;
@@ -411,7 +466,7 @@
   // ── controls ──
   const rateInput = $('rate');
   function setRate(v) {
-    rate = v; rateInput.value = String(v); $('rate-out').textContent = nf.format(v); rateInput.style.setProperty('--p', `${(v / MAX_RATE) * 100}%`);
+    rate = v; rateInput.value = String(v); $('rate-out').textContent = nf.format(v); rateInput.style.setProperty('--p', `${(v / plan.max) * 100}%`);
     document.querySelectorAll('[data-rate]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === v)));
   }
   rateInput.addEventListener('input', () => setRate(Number(rateInput.value)));
@@ -419,15 +474,24 @@
   // Links can open a load: ?rate=560
   const params = new URLSearchParams(location.search);
   const linkedRate = Number(params.get('rate'));
-  if (Number.isFinite(linkedRate) && linkedRate >= 0 && linkedRate <= MAX_RATE && params.has('rate')) setRate(Math.round(linkedRate / 10) * 10);
+  if (Number.isFinite(linkedRate) && linkedRate >= 0 && params.has('rate')) rate = Math.round(linkedRate / 10) * 10; // applied once the plan is set
   // The plan pill: the tier's per-node limit; the pool may use 80% of it.
   const planButtons = [...document.querySelectorAll('[data-tier]')];
   const planGroup = planButtons[0]?.parentElement;
   function choosePlan(button) {
     setPlan(Number(button.dataset.tier));
+    sizePool(plan.size);
+    // The slider and the presets follow what this plan can serve.
+    rateInput.max = String(plan.max);
+    rateInput.step = String(plan.step);
+    $('rate-max').textContent = nf.format(plan.max);
+    const preset = (k) => Math.round((plan.ceiling * k) / plan.step) * plan.step;
+    document.querySelectorAll('[data-rate]').forEach((b) => { if (b.dataset.k) b.dataset.rate = String(preset(Number(b.dataset.k))); });
+    poolSub.textContent = `pool-0 to pool-${plan.size - 1}, admin object`;
+    setRate(Math.min(rate, plan.max));
     planButtons.forEach((b) => { const on = b === button; b.setAttribute('aria-checked', String(on)); b.tabIndex = on ? 0 : -1; });
     planGroup?.style.setProperty('--i', String(planButtons.indexOf(button)));
-    $('plan-note').textContent = `POOL_MAX_CONNECTIONS ${nf.format(plan.budget)}: 80% of ${nf.format(plan.tier)} per node. Each object grows up to ${plan.maxPool}, inside its share.`;
+    $('plan-note').textContent = `${nf.format(plan.tier)} connections per node. POOL_MAX_CONNECTIONS ${nf.format(plan.budget)} (80%) and POOL_SIZE ${plan.size} serve up to ${nf.format(Math.round(plan.ceiling / 100) * 100)} req/s. Past that, calls queue.`;
     readouts();
   }
   planButtons.forEach((b, k) => {
@@ -442,8 +506,9 @@
   });
 
   // Settle into a running state, then animate.
-  if (!params.has('rate')) setRate(150);
-  if (planButtons[0]) choosePlan(planButtons[0]);
+  // Links can open a plan too: ?plan=M30
+  const linkedPlan = planButtons.find((b) => b.textContent.trim().startsWith(params.get('plan') || '\u0000'));
+  if (planButtons[0]) choosePlan(linkedPlan || planButtons[0]);
   for (let i = 0; i < 40; i++) frame(0.05);
   parts.splice(0).forEach((p) => p.node.remove());
   readouts();

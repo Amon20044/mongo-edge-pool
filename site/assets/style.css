@@ -870,17 +870,19 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 .sim { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-areas: "rate stats" "plan status"; gap: 6px; padding-top: 6px; }
 .sim > * { background: var(--panel); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
 .sim-rate { grid-area: rate; padding: 18px 20px 16px; display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 10px 12px; }
-.sim-label { font-size: 13px; font-weight: 500; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.06em; align-self: center; }
+.sim-label { font-size: 14px; font-weight: 500; color: var(--fg-muted); align-self: center; }
 .sim-value { display: flex; align-items: baseline; gap: 6px; }
 .sim-value output { font-size: 32px; font-weight: 500; letter-spacing: -0.03em; line-height: 1; font-variant-numeric: tabular-nums; }
 .sim-value span { font-size: 13px; color: var(--fg-subtle); }
-.sim-rate input, .sim-rate .presets { grid-column: 1 / -1; }
-.sim-stats { grid-area: stats; margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 6px; gap: 0; }
-.sim-stats > div { padding: 12px 14px; display: grid; gap: 4px; }
+.sim-rate input, .sim-rate .presets, .sim-rate .rate-scale { grid-column: 1 / -1; }
+.sim-stats { grid-area: stats; margin: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 6px; gap: 0; }
+.sim-stats > div { padding: 12px 14px; display: grid; gap: 4px; align-content: start; }
 .sim-stats > div + div { box-shadow: -1px 0 0 var(--hairline); }
 .sim-stats dt { font-size: 12.5px; color: var(--fg-muted); }
 .sim-stats dd { margin: 0; font-size: 28px; font-weight: 500; letter-spacing: -0.03em; line-height: 1; font-variant-numeric: tabular-nums; }
 .sim-stats dd small { font-size: 15px; color: var(--fg-subtle); letter-spacing: 0; margin-left: 2px; }
+#m-wait-s { display: block; min-height: 1.2em; font-size: 12px; margin: 5px 0 0; white-space: nowrap; letter-spacing: 0; }
+.rate-scale { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--fg-subtle); font-variant-numeric: tabular-nums; margin-top: -2px; }
 .sim-status { grid-area: status; margin: 0; padding: 14px 18px; display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--fg); --c: var(--blue); }
 .sim-status i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 4px color-mix(in srgb, var(--c) 18%, transparent); transition: background 0.3s, box-shadow 0.3s; }
 .sim-status[data-regime="idle"] { --c: var(--sleep); }
@@ -904,8 +906,13 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
   .sim-rate { padding: 16px; }
   .presets button { font-size: 12.5px; gap: 4px; }
   .presets button .ic { display: none; }
-  .sim-stats > div { padding: 10px; }
-  .sim-stats dd { font-size: 24px; }
+  .sim-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sim-stats > div { padding: 10px 12px; }
+  .sim-stats > div:nth-child(3) { box-shadow: 0 -1px 0 var(--hairline); }
+  .sim-stats > div:nth-child(4) { box-shadow: -1px 0 0 var(--hairline), 0 -1px 0 var(--hairline); }
+  .sim-stats dd { font-size: 22px; }
+  .sim-stats dd small { font-size: 12.5px; }
+  #m-wait-s { font-size: 11px; margin-top: 4px; }
   .sim-plan { padding: 12px 14px; }
   .plan button { font-size: 12px; }
   .plan button span { font-size: 10.5px; }
@@ -922,20 +929,24 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 .field input { grid-column: 1 / -1; }
 .calc-note { display: flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--fg-subtle); margin: 0 0 4px; white-space: nowrap; }
 .calc-note .tip .ic { width: 15px; height: 15px; }
+.calc-side { display: grid; gap: 6px; justify-items: start; }
+.calc-shared { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--fg-muted); cursor: pointer; white-space: nowrap; }
+.calc-shared input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
 
 .bills { display: grid; grid-template-columns: minmax(0, 1.35fr) repeat(2, minmax(0, 1fr)); gap: 6px; }
 .bill { background: var(--panel); border-radius: var(--radius-card); box-shadow: var(--shadow-card); padding: 14px 18px; display: grid; gap: 3px; align-content: start; }
-.bill-k { font-size: 12px; font-weight: 500; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.bill-k { font-size: 13px; font-weight: 500; color: var(--fg-muted); }
 .bill > b { font-size: 26px; font-weight: 500; letter-spacing: -0.03em; line-height: 1.1; font-variant-numeric: tabular-nums; color: var(--fg-muted); }
 .bill small { font-size: 12.5px; color: var(--fg-subtle); }
 .bill .win { margin-top: 4px; }
 .bill.is-mep { background: color-mix(in srgb, var(--accent) 7%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent), var(--shadow-card); grid-template-columns: auto minmax(0, 1fr); column-gap: 20px; }
 .bill.is-mep .bill-k { color: var(--accent-text); grid-column: 1 / -1; }
-.bill.is-mep > b { font-size: 34px; color: var(--fg); grid-column: 1; }
+.bill.is-mep > b { font-size: 34px; color: var(--accent-text); grid-column: 1; }
 .bill.is-mep small { grid-column: 1; }
 .bill.is-mep .meter { grid-column: 2; grid-row: 2 / span 2; align-self: center; }
 .meter { display: grid; gap: 6px; }
-.meter-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) 34px; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.meter-k { font-size: 12px; color: var(--fg-subtle); }
+.meter-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) 48px; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
 .meter-row > span:last-child { text-align: right; }
 .meter-row i { height: 7px; border-radius: 999px; background: color-mix(in srgb, var(--fg) 8%, transparent); overflow: hidden; }
 .meter-row b { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--sleep); transition: width 0.35s var(--ease); }
@@ -951,9 +962,9 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 .iso-pic { width: 46px; height: 46px; overflow: visible; }
 .iso-plate { fill: color-mix(in srgb, var(--fg) 6%, transparent); stroke: color-mix(in srgb, var(--fg) 10%, transparent); stroke-width: 1; }
 .mcard-b { display: grid; gap: 3px; min-width: 0; }
-.mcard h3 { margin: 0; font-size: 11.5px; font-weight: 500; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.mcard h3 { margin: 0; font-size: 13px; font-weight: 500; color: var(--fg-muted); line-height: 1.3; }
 .mcard-v { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.mcard-v b { font-size: 22px; font-weight: 500; letter-spacing: -0.03em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.mcard-v b { font-size: 22px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.1; font-variant-numeric: tabular-nums; color: var(--accent-text); }
 .mcard-v small { font-size: 12px; color: var(--fg-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mcard-vs { margin: 0; display: grid; gap: 1px; }
 .mcard-vs > div { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 6px; font-size: 12px; }
@@ -962,7 +973,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 
 @media (max-width: 1000px) {
   .calc-in { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .calc-note { grid-column: 1 / -1; }
+  .calc-side { grid-column: 1 / -1; grid-template-columns: auto auto; justify-content: space-between; align-items: center; width: 100%; }
 }
 @media (max-width: 760px) {
   .bills { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -976,21 +987,24 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
   .field label { font-size: 12px; }
   .field-v output { font-size: 18px; }
   .calc-note { font-size: 11.5px; margin: 0; }
+  .calc-side { grid-template-columns: 1fr; gap: 4px; }
+  .calc-shared { font-size: 11.5px; white-space: normal; }
   .bills { gap: 5px; }
   .bill { padding: 10px 12px; gap: 1px; }
-  .bill-k { font-size: 10.5px; }
+  .bill-k { font-size: 11.5px; }
   .bill > b { font-size: 20px; }
   .bill small { font-size: 11px; }
   .bill .win { font-size: 11px; margin-top: 2px; }
   .bill.is-mep { column-gap: 14px; }
   .bill.is-mep > b { font-size: 26px; }
-  .meter-row { grid-template-columns: 30px minmax(0, 1fr) 30px; font-size: 11px; gap: 6px; }
+  .meter-row { grid-template-columns: 30px minmax(0, 1fr) 42px; font-size: 11px; gap: 6px; }
+  .meter-k { font-size: 11px; }
   .calc-cards { gap: 5px; }
-  .mcard { grid-template-columns: 34px minmax(0, 1fr); gap: 8px; padding: 9px 10px; align-items: start; }
+  .mcard { grid-template-columns: 34px minmax(0, 1fr); gap: 9px; padding: 10px; align-items: center; }
   .mcard-pic { width: 34px; height: 34px; border-radius: 9px; }
   .iso-pic { width: 28px; height: 28px; }
   .mcard-b { gap: 1px; }
-  .mcard h3 { font-size: 9.5px; letter-spacing: 0.04em; }
+  .mcard h3 { font-size: 11.5px; }
   .mcard-v b { font-size: 17px; }
   .mcard-v small { font-size: 10.5px; }
   .mcard-vs > div { grid-template-columns: minmax(0, 1fr); font-size: 10.5px; }

@@ -101,17 +101,20 @@
     const plural = (n, w) => `${fmt(n)} ${w}${n === 1 ? '' : 's'}`;
     const MAX_QPS = 5000;
     const qpsFrom = (v) => Math.max(1, Math.round(Math.pow(MAX_QPS, v / 100))); // 1 .. 5,000, log scale
-    const inputs = { qps: $('#c-qps'), hours: $('#c-hours') };
+    const inputs = { qps: $('#c-qps'), hours: $('#c-hours'), shared: $('#c-shared') };
     const out = (k, v) => { const o = $(`[data-out="${k}"]`, calc); if (o) o.textContent = v; };
     const res = (k, v) => { const o = $(`[data-r="${k}"]`, calc); if (o) o.textContent = v; };
     const bar = (k, frac) => { const o = $(`[data-bar="${k}"]`, calc); if (o) o.style.width = `${Math.min(100, frac * 100).toFixed(1)}%`; };
     const MONTH_S = 30 * 86400, DAYS = 30, QUERY_S = 0.03, CONNECT_S = 0.3, GB = 0.125, IDLE_TAIL_S = 60;
     const PLAN = 5, REQ_FREE = 1e6, GBS_FREE = 400000, WORKER_FREE = 10e6, PER_OBJECT = 1000, POOL_MAX = 100;
-    const usage = (requests, gbs) => (Math.max(0, requests - REQ_FREE) * 0.15) / 1e6 + (Math.max(0, gbs - GBS_FREE) * 12.5) / 1e6;
-    const workerUsage = (requests) => (Math.max(0, requests - WORKER_FREE) * 0.3) / 1e6;
+    // The included usage is per account: when other Workers already use it up, every unit is billed.
+    let free = 1;
+    const usage = (requests, gbs) => (Math.max(0, requests - REQ_FREE * free) * 0.15) / 1e6 + (Math.max(0, gbs - GBS_FREE * free) * 12.5) / 1e6;
+    const workerUsage = (requests) => (Math.max(0, requests - WORKER_FREE * free) * 0.3) / 1e6;
     const update = () => {
       const qps = qpsFrom(Number(inputs.qps.value));
       const hours = Number(inputs.hours.value);
+      free = inputs.shared?.checked ? 0 : 1;
       out('qps', fmt(qps)); out('hours', String(hours));
 
       const busyS = (hours / 24) * MONTH_S;
@@ -131,18 +134,21 @@
 
       res('bill', money(PLAN + mepUse));
       res('bill-s', `$5 plan + ${money(mepUse)} usage`);
-      bar('mep', mepGbs / GBS_FREE); bar('one', oneGbs / GBS_FREE);
-      res('mep-pct', `${Math.round((mepGbs / GBS_FREE) * 100)}%`); res('one-pct', `${Math.round((oneGbs / GBS_FREE) * 100)}%`);
+      // Awake time at list price, nothing included: the part of the bill MEP changes.
+      const mepTime = (mepGbs * 12.5) / 1e6, oneTime = (oneGbs * 12.5) / 1e6;
+      const top = Math.max(mepTime, oneTime);
+      bar('mep', mepTime / top); bar('one', oneTime / top);
+      res('mep-pct', money(mepTime)); res('one-pct', money(oneTime));
 
       const saved = oneUse - mepUse;
       res('one', money(PLAN + oneUse));
       res('one-s', oneFits ? 'Awake all month' : `Tops out near ${fmt(PER_OBJECT)}/s`);
       res('one-w', !oneFits ? `MEP serves all ${fmt(qps)}/s`
-        : saved >= 0.005 ? `MEP: ${money(saved)} less`
-        : `MEP: ${Math.max(1, Math.round(oneGbs / mepGbs))}× less DO time`);
+        : saved >= 0.005 ? `With MEP, ${money(saved)} less`
+        : `With MEP, ${Math.max(1, Math.round(oneGbs / mepGbs))}× less DO time`);
       res('direct', money(PLAN + workers));
       res('direct-s', 'Connects every query');
-      res('direct-w', `MEP: ${Math.round((CONNECT_S - 0.035) * 1000)} ms faster`);
+      res('direct-w', `With MEP, ${Math.round((CONNECT_S - 0.035) * 1000)} ms faster`);
 
       // Cards: MEP first, then the others.
       res('req', fmt(mepReq)); res('req-u', 'a month');
@@ -150,7 +156,7 @@
       res('req-w', beats > 0 ? `+ ${fmt(beats)} heartbeats` : 'One per query');
 
       res('time', fmt(mepGbs)); res('time-u', 'GB-s');
-      res('time-one', `${fmt(oneGbs)}, never sleeps`);
+      res('time-one', `${fmt(oneGbs)}, 24/7`);
       res('time-w', hours < 24 ? `${Math.max(1, Math.round(oneGbs / mepGbs))}× less, asleep ${24 - hours} h/day` : 'Same, busy all day');
 
       const mepConn = Math.min(objects * POOL_MAX, inFlight) + objects * 2;

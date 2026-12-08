@@ -40,12 +40,13 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
         <div class="sim-rate">
           <label for="rate" class="sim-label">Traffic</label>
           <div class="sim-value"><output id="rate-out" for="rate">150</output><span>req/s</span></div>
-          <input id="rate" type="range" min="0" max="5000" step="10" value="150">
+          <input id="rate" type="range" min="0" max="6000" step="10" value="150">
+          <div class="rate-scale" aria-hidden="true"><span>0</span><span id="rate-max">6,000</span></div>
           <div class="presets" role="group" aria-label="Traffic presets">
-            <button type="button" data-rate="0">{{ICON:moon}}<span>Night</span></button>
-            <button type="button" data-rate="150" aria-pressed="true">{{ICON:sun}}<span>Day</span></button>
-            <button type="button" data-rate="1500">{{ICON:rocket}}<span>Launch</span></button>
-            <button type="button" data-rate="4500">{{ICON:flame}}<span>Peak</span></button>
+            <button type="button" data-rate="0" data-k="0">{{ICON:moon}}<span>Night</span></button>
+            <button type="button" data-rate="150" data-k="0.035" aria-pressed="true">{{ICON:sun}}<span>Day</span></button>
+            <button type="button" data-rate="1510" data-k="0.35">{{ICON:rocket}}<span>Launch</span></button>
+            <button type="button" data-rate="4670" data-k="1.08">{{ICON:flame}}<span>Peak</span></button>
           </div>
         </div>
         <div class="sim-plan">
@@ -61,9 +62,10 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
           <p class="plan-note" id="plan-note"></p>
         </div>
         <dl class="sim-stats">
-          <div><dt>Awake</dt><dd><span id="m-awake">0</span><small>/5</small></dd></div>
+          <div><dt>Awake</dt><dd><span id="m-awake">0</span><small id="m-size">/5</small></dd></div>
           <div><dt>Connections</dt><dd><span id="m-conn">0</span><small id="m-budget">/400</small></dd></div>
-          <div><dt>Waiting</dt><dd id="m-wait">0</dd></div>
+          <div><dt>In flight</dt><dd id="m-flight">0</dd></div>
+          <div><dt>Queued</dt><dd><span id="m-wait">0</span><small id="m-wait-s"></small></dd></div>
         </dl>
         <p class="sim-status" id="timing" aria-live="polite" data-regime="fill"><i></i><span></span></p>
       </div>
@@ -185,8 +187,8 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
     <div class="shell calc" id="calculator" data-calc>
       <div class="panel calc-in">
         <div class="field">
-          <label for="c-qps">Queries per second at peak</label>
-          <div class="field-v"><output data-out="qps">40</output></div>
+          <label for="c-qps">Peak traffic</label>
+          <div class="field-v"><output data-out="qps">40</output><span>req/s</span></div>
           <input id="c-qps" type="range" min="0" max="100" step="1" value="43">
         </div>
         <div class="field">
@@ -194,14 +196,18 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
           <div class="field-v"><output data-out="hours">8</output><span>h</span></div>
           <input id="c-hours" type="range" min="1" max="24" step="1" value="8">
         </div>
-        <p class="calc-note">Idle the rest of the day · Cloudflare's prices<span class="tip" tabindex="0" role="note" data-tip="Cloudflare's published prices. Workers Paid is $5 a month and includes 10 million Worker requests ($0.30 per million after), 1 million Durable Object requests ($0.15 per million after) and 400,000 GB-s of Durable Object time ($12.50 per million GB-s after, at 128 MB per object). One query is one Worker request. CPU time (30 million ms included, then $0.02 per million ms) depends on your code and is left out, as are storage rows. 30 ms per query in MongoDB. MEP: one object takes up to about 1,000 requests a second (Cloudflare's guidance), grows its connections while calls wait, and hibernates 60 s after the last call. One Durable Object: Cloudflare's example keeps one MongoClient open, so the object never hibernates. Worker alone: a new MongoClient per request, about 300 ms to connect (Cloudflare's MongoDB guide).">{{ICON:info}}</span></p>
+        <div class="calc-side">
+        <label class="calc-shared"><input id="c-shared" type="checkbox"><span>Other Workers use up the included usage</span></label>
+        <p class="calc-note">Idle the rest of the day · Cloudflare's prices<span class="tip" tabindex="0" role="note" data-tip="Cloudflare's published prices. Workers Paid is $5 a month and includes 10 million Worker requests ($0.30 per million after), 1 million Durable Object requests ($0.15 per million after) and 400,000 GB-s of Durable Object time ($12.50 per million GB-s after, at 128 MB per object). One query is one Worker request. Every Worker on the account shares the included usage. Tick the box when other Workers already use it up: then every unit is billed. The bars show each option's awake time at list price, before anything included. CPU time (30 million ms included, then $0.02 per million ms) depends on your code and is left out, as are storage rows. 30 ms per query in MongoDB. MEP: one object takes up to about 1,000 requests a second (Cloudflare's guidance), grows its connections while calls wait, and hibernates 60 s after the last call. One Durable Object: Cloudflare's example keeps one MongoClient open, so the object never hibernates. Worker alone: a new MongoClient per request, about 300 ms to connect (Cloudflare's MongoDB guide).">{{ICON:info}}</span></p>
+        </div>
       </div>
       <div class="bills" aria-live="polite">
         <div class="bill is-mep">
           <span class="bill-k">With MEP, a month</span>
           <b data-r="bill">$5.00</b>
           <small data-r="bill-s"></small>
-          <div class="meter" role="group" aria-label="Durable Object time used, of the 400,000 GB-s Workers Paid includes">
+          <div class="meter" role="group" aria-label="Durable Object awake time a month, at list price">
+            <span class="meter-k">Awake time at list price</span>
             <div class="meter-row is-mep"><span>MEP</span><i><b data-bar="mep"></b></i><span data-r="mep-pct"></span></div>
             <div class="meter-row"><span>1 DO</span><i><b data-bar="one"></b></i><span data-r="one-pct"></span></div>
           </div>
