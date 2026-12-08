@@ -35,7 +35,7 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
     </div>
     <div class="shell scene-card">
       <div class="scene-scroll">
-        <svg id="scene" role="img" aria-label="Isometric model: clients send requests to Worker isolates, which route them into a pool of Durable Objects connected to MongoDB. A coordinator object receives heartbeats from the awake pool objects. Objects rise when awake and sink when asleep."></svg>
+        <svg id="scene" role="img" aria-label="Isometric model: clients send requests to Worker isolates, which route them into a pool of Durable Objects connected to MongoDB. In the existing-app view an admin object serves dashboard traffic beside the pool; in the Worker client view the busy objects send heartbeats to pool-0, which coordinates the pool. Objects rise when awake and sink when asleep."></svg>
       </div>
       <div class="console">
         <div class="panel controls">
@@ -58,7 +58,7 @@ Start with what MEP does in three sentences, then ask me what I'm building.</scr
             <div class="meter"><div class="k">{{ICON:boxes}}Awake</div><div class="v" id="m-awake">0</div><div class="s" id="m-awake-s">of 5 objects</div></div>
             <div class="meter"><div class="k">{{ICON:cable}}Connections</div><div class="v" id="m-conn">0</div><div class="s">8 per object at most</div></div>
             <div class="meter"><div class="k">{{ICON:hourglass}}Waiting</div><div class="v" id="m-wait">0</div><div class="s">calls/s in a queue</div></div>
-            <div class="meter"><div class="k">{{ICON:network}}<span id="m-side-k">Coordinator</span></div><div class="v" id="m-coord">asleep</div><div class="s" id="m-coord-s">no heartbeats</div></div>
+            <div class="meter"><div class="k">{{ICON:network}}<span id="m-side-k">Admin object</span></div><div class="v" id="m-coord">asleep</div><div class="s" id="m-coord-s">sleeps without admins</div></div>
           </div>
           <div class="timing" id="timing" aria-live="polite"></div>
         </div>
@@ -141,15 +141,15 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
         <p>All or nothing, retried on conflicts. A keyed write runs once.</p>
         <span class="b-more">Read more{{ICON:arrow-right}}</span>
       </a>
-      <a class="panel b-card s2" href="{{BASE}}docs/architecture/#the-coordinator">
+      <a class="panel b-card s2" href="{{BASE}}docs/architecture/#pool-coordination">
         <figure class="b-art"><svg class="dg" viewBox="0 0 200 110" aria-hidden="true">
-          <rect class="dg-node k-violet" x="70" y="30" width="60" height="30" rx="8"/><text class="dg-t" x="100" y="49" text-anchor="middle">coord</text>
-          <rect class="dg-node k-blue" x="10" y="8" width="44" height="22" rx="7"/><rect class="dg-node k-blue" x="10" y="60" width="44" height="22" rx="7"/><rect class="dg-node k-blue" x="146" y="34" width="44" height="22" rx="7"/>
-          <path class="dg-line b-beat" d="M54 19C66 19 66 38 70 41M54 71C66 71 66 52 70 49M146 45h-16"/>
+          <rect class="dg-node k-blue" x="66" y="28" width="68" height="34" rx="8"/><text class="dg-t" x="100" y="44" text-anchor="middle">pool-0</text><text class="dg-s" x="100" y="56" text-anchor="middle">+ SQLite</text>
+          <rect class="dg-node k-amber" x="10" y="8" width="44" height="22" rx="7"/><rect class="dg-node k-amber" x="10" y="60" width="44" height="22" rx="7"/><rect class="dg-node k-amber" x="146" y="34" width="44" height="22" rx="7"/>
+          <path class="dg-line b-beat" d="M54 19C62 19 62 36 66 40M54 71C62 71 62 54 66 50M146 45h-12"/>
           <text class="dg-s" x="100" y="102" text-anchor="middle">1 heartbeat/s, off the query path</text>
         </svg></figure>
-        <div class="b-head"><span class="adv-ic">{{ICON:network}}</span><h3>A coordinator that sleeps</h3></div>
-        <p>Shares every object's load and a global budget. Never on a query's path.</p>
+        <div class="b-head"><span class="adv-ic">{{ICON:network}}</span><h3>The pool coordinates itself</h3></div>
+        <p>pool-0 shares every object's load and a global budget, in its own SQLite. No extra object.</p>
         <span class="b-more">Read more{{ICON:arrow-right}}</span>
       </a>
       <a class="panel b-card s2" href="{{BASE}}docs/sizing-and-cost/#count-connections">
@@ -211,9 +211,9 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
     <div class="start">
       <ol class="steps-list" data-steps>
         <li aria-current="step" data-step="0"><div><h3>Install</h3><p>MEP and the official MongoDB driver.</p></div></li>
-        <li data-step="1"><div><h3>Export two objects</h3><p>The pool, and its coordinator.</p></div></li>
+        <li data-step="1"><div><h3>Export the pool</h3><p>One class. pool-0 coordinates the rest.</p></div></li>
         <li data-step="2"><div><h3>Create one db</h3><p>Then use the driver's calls.</p></div></li>
-        <li data-step="3"><div><h3>Bind and deploy</h3><p>Two bindings, one secret.</p></div></li>
+        <li data-step="3"><div><h3>Bind and deploy</h3><p>One binding, one secret.</p></div></li>
       </ol>
       <div class="codebox">
         <div class="bar"><span data-step-file>terminal</span><button type="button" class="copy" data-copy-step>{{ICON:copy}}<span>Copy</span></button></div>
@@ -221,14 +221,11 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
 npm i mongo-edge-pool mongodb</pre>
 <pre data-step-code="1" class="step-code" hidden><span class="tk">import</span> { DurableObject } <span class="tk">from</span> <span class="ts">'cloudflare:workers'</span>;
 <span class="tk">import</span> { MongoClient, BSON } <span class="tk">from</span> <span class="ts">'mongodb'</span>;
-<span class="tk">import</span> { defineMongoObject, defineMongoCoordinator } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
+<span class="tk">import</span> { defineMongoObject } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
 
+<span class="tc">// One class. Its first object, pool-0, also keeps the pool table in its SQLite.</span>
 <span class="tk">export class</span> <span class="tn">MongoPool</span> <span class="tk">extends</span> <span class="tf">defineMongoObject</span>({
   base: DurableObject, MongoClient, bson: BSON,
-}) {}
-
-<span class="tk">export class</span> <span class="tn">MongoCoordinator</span> <span class="tk">extends</span> <span class="tf">defineMongoCoordinator</span>({
-  base: DurableObject,
 }) {}</pre>
 <pre data-step-code="2" class="step-code" hidden><span class="tk">import</span> { mongoEdge } <span class="tk">from</span> <span class="ts">'mongo-edge-pool/db'</span>;
 <span class="tk">import</span> { readPoolConfig } <span class="tk">from</span> <span class="ts">'mongo-edge-pool'</span>;
@@ -248,10 +245,9 @@ npm i mongo-edge-pool mongodb</pre>
 {
   <span class="ts">"compatibility_flags"</span>: [<span class="ts">"nodejs_compat"</span>],
   <span class="ts">"durable_objects"</span>: { <span class="ts">"bindings"</span>: [
-    { <span class="ts">"name"</span>: <span class="ts">"MONGO_POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoPool"</span> },
-    { <span class="ts">"name"</span>: <span class="ts">"MONGO_COORDINATOR"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoCoordinator"</span> }
+    { <span class="ts">"name"</span>: <span class="ts">"MONGO_POOL"</span>, <span class="ts">"class_name"</span>: <span class="ts">"MongoPool"</span> }
   ] },
-  <span class="ts">"migrations"</span>: [{ <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"MongoPool"</span>, <span class="ts">"MongoCoordinator"</span>] }],
+  <span class="ts">"migrations"</span>: [{ <span class="ts">"tag"</span>: <span class="ts">"v1"</span>, <span class="ts">"new_sqlite_classes"</span>: [<span class="ts">"MongoPool"</span>] }],
   <span class="ts">"vars"</span>: { <span class="ts">"POOL_SIZE"</span>: <span class="ts">"4"</span>, <span class="ts">"POOL_LOCATION"</span>: <span class="ts">"auto"</span> }
 }
 
@@ -265,7 +261,7 @@ npx wrangler deploy</pre>
     <div class="needs">
       <div class="panel need-card"><span class="adv-ic">{{ICON:cloud}}</span><b>Workers Free or Paid</b><span>SQLite Durable Objects run on both.</span></div>
       <div class="panel need-card"><span class="adv-ic">{{ICON:package}}</span><b>nodejs_compat</b><span>The driver uses Node.js APIs.</span></div>
-      <div class="panel need-card"><span class="adv-ic">{{ICON:boxes}}</span><b>Two bindings</b><span>MONGO_POOL and MONGO_COORDINATOR, one migration.</span></div>
+      <div class="panel need-card"><span class="adv-ic">{{ICON:boxes}}</span><b>One binding</b><span>MONGO_POOL, with a SQLite migration.</span></div>
       <div class="panel need-card"><span class="adv-ic">{{ICON:shield-check}}</span><b>MONGODB_URI secret</b><span>Atlas: allow Cloudflare in Network Access.</span></div>
       <div class="panel need-card"><span class="adv-ic">{{ICON:globe}}</span><b>POOL_LOCATION</b><span>Your cluster's region, or <code>auto</code>.</span></div>
     </div>
@@ -284,22 +280,21 @@ Read these first and follow them exactly:
 
 Do this:
 1. Install: npm i mongo-edge-pool mongodb
-2. In the Worker entry file, export both Durable Object classes (both are required):
+2. In the Worker entry file, export the pool's Durable Object class. It is the only class: the pool's first object, pool-0, also coordinates the pool in its own SQLite, so do not add a coordinator class.
    import { DurableObject } from 'cloudflare:workers';
    import { MongoClient, BSON } from 'mongodb';
-   import { defineMongoObject, defineMongoCoordinator } from 'mongo-edge-pool/db';
+   import { defineMongoObject } from 'mongo-edge-pool/db';
    export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON }) {}
-   export class MongoCoordinator extends defineMongoCoordinator({ base: DurableObject }) {}
 3. Replace every `new MongoClient(uri).db(name)` (or any per-request connect) with:
    const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, waitUntil: (p) => ctx.waitUntil(p), ...readPoolConfig(env) }).db(name);
    Keep the collection calls: every driver method works. Cursors can be awaited, .toArray()'d or streamed with for await. Turn read-then-write sequences into db.transaction(async (tx) => ...). Add { idempotencyKey } to writes a client may retry.
 4. Cloudflare config in wrangler.jsonc:
    - "compatibility_flags": ["nodejs_compat"]
-   - Durable Object bindings: MONGO_POOL → MongoPool and MONGO_COORDINATOR → MongoCoordinator
-   - A migration with "new_sqlite_classes": ["MongoPool", "MongoCoordinator"]. If MongoPool already has a migration, keep it and add a new tag with only MongoCoordinator. Never edit a deployed migration.
+   - Durable Object binding: MONGO_POOL → MongoPool (pool objects reach pool-0 through it; under another name, pass binding: 'NAME' to defineMongoObject)
+   - A migration with "new_sqlite_classes": ["MongoPool"]. If MongoPool already has a migration, keep it. Never edit a deployed migration.
    - "vars": { "POOL_SIZE": "4", "POOL_LOCATION": "<location hint nearest my cluster, or auto>" }
    Works on Workers Free and Paid (SQLite-backed Durable Objects).
-5. Type the bindings as DurableObjectNamespace<MongoPool> and DurableObjectNamespace<MongoCoordinator> (or run npx wrangler types).
+5. Type the binding as DurableObjectNamespace<MongoPool> (or run npx wrangler types).
 6. Handle MongoEdgeBusyError with a 503 and Retry-After: Math.ceil(error.retryAfterMs / 1000).
 7. Don't hard-code the connection string. Tell me to run: npx wrangler secret put MONGODB_URI, and to allow Cloudflare in MongoDB Atlas → Network Access.
 8. Run the type check and tests, and show me the diff.

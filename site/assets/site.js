@@ -80,8 +80,8 @@
   // Durable Objects pricing, Workers Paid (developers.cloudflare.com/durable-objects/platform/pricing):
   // requests $0.15/M after 1M a month (every RPC call is one), duration $12.50/M GB-s after
   // 400,000 GB-s, 128 MB per object, billed while awake and unable to hibernate. A pool object holds
-  // a MongoDB connection, so it is billed while awake; the coordinator holds none, so it is billed for
-  // its heartbeat requests, not for idle time.
+  // a MongoDB connection, so it is billed while awake. Coordination adds heartbeat requests from the
+  // awake objects other than pool-0, and no duration: pool-0 keeps the table and is awake anyway.
   const calc = $('[data-calc]');
   if (calc) {
     const fmt = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Math.round(n).toLocaleString('en-US'));
@@ -111,7 +111,7 @@
       const busyS = (hours / 24) * MONTH_S;
       const quietS = MONTH_S - busyS;
       const queries = qps * busyS + quietQps * quietS;
-      const beats = peakObjects * busyS + quietObjects * quietS; // ≤ 1 per awake object per second
+      const beats = Math.max(0, peakObjects - 1) * busyS + Math.max(0, quietObjects - 1) * quietS; // ≤ 1 per awake object but pool-0 per second
       const gbs = 0.125 * (peakObjects * busyS + quietObjects * quietS);
       const requestsCost = (Math.max(0, queries + beats - 1e6) * 0.15) / 1e6;
       const durationCost = (Math.max(0, gbs - 400000) * 12.5) / 1e6;
