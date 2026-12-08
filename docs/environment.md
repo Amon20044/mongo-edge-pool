@@ -151,7 +151,8 @@ All are read by `readPoolConfig(env)`. An invalid value falls back to its defaul
 
 | Variable | Default | Allowed | What it controls |
 |---|---|---|---|
-| `POOL_SIZE` | `4` | 1–64 | The most pool objects that may wake. A ceiling, not always-on servers. |
+| `POOL_SIZE` | `4` | 1–64 | The most pool objects that may wake in each cell. A ceiling, not always-on servers. |
+| `POOL_CELLS` | `1` | 1–64 | Cells of `POOL_SIZE` objects. Each cell has its own coordinator and an equal share of `POOL_MAX_CONNECTIONS`. Traffic fills cell 0 first, so a quiet app still wakes one object. |
 | `POOL_IDLE_MS` | `60000` | 1000–900000 | Quiet time before an object closes its connection and can hibernate. |
 | `POOL_MAX_INFLIGHT` | `64` | 1–4096 | Requests one object runs at once before refusing (the Worker then overflows). |
 | `POOL_OVERFLOW_ATTEMPTS` | `2` | 1–64 | Objects one query may try. Capped at `POOL_SIZE`. |
@@ -169,6 +170,7 @@ the default of up to 8 connections.
 | `POOL_MAX_CONNECTIONS` | `0` (unset: up to 8 per object) | Connections **per node** this app may use. Start from your tier's limit (below), leave headroom for other apps, scripts, the Atlas UI and deploys, and set about 80% of what is left. |
 | `POOL_OBJECT_CONNECTIONS` | automatic: half of `POOL_MAX_CONNECTIONS` minus 2, between 8 and 100 | The most one object may ever open (the driver's `maxPoolSize`). Lower it to keep one object from taking a large share. |
 | `POOL_SIZE` | `4` | Must match the pool size your Worker uses: `pool-0` keeps room for every object that may wake. |
+| `POOL_CELLS` | `1` | Must match the Worker (pass `...readPoolConfig(env)` to `mongoEdge`); pool objects refuse a Worker with another cell count. Each cell gets `POOL_MAX_CONNECTIONS ÷ POOL_CELLS`, so make that at least what one cell's busy objects need. A change converges within one lease TTL (30 s), like any budget change. |
 | `POOL_REPLICA_MEMBERS` | `3` | Members of your replica set. Used for the share an object may use before `pool-0` answers. |
 
 Atlas limits connections per node, by tier ([Atlas limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/#connection-limits-and-cluster-tier)):

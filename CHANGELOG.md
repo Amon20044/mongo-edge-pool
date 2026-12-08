@@ -6,6 +6,17 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Cells** (`POOL_CELLS`, 1 to 64): more than 64 objects, so a pool is no longer capped near
+  64,000 requests a second. Each cell is a pool of `POOL_SIZE` objects that coordinates itself
+  (its object 0) and leases `POOL_MAX_CONNECTIONS ÷ POOL_CELLS` connections per node, so the cells
+  together stay inside the budget. The Worker fills cell 0 first and spills into the next cell only
+  when every object before it is busy. Cell 0's objects keep their names, so one cell behaves
+  exactly as before. Pool objects refuse a Worker whose cell count differs from `POOL_CELLS`.
+  This is the first step of the scale-out plan: a coordination tree that shares the budget
+  between cells as load moves, an autoscaler, and durable queues for deferrable work.
+
 ## 2.2.0 - 2026-12-08
 
 > **Upgrading from 2.1:** nothing to change unless you set `POOL_MAX_CONNECTIONS`. It now means

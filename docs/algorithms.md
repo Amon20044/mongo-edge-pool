@@ -79,6 +79,14 @@ limit) and by the call's deadline.
 | Connection accounting | Each other awake object costs max(lease, sockets it reported open, starting share); each object of `POOL_SIZE` that is asleep costs its starting share, because it may wake and open that much before its first lease. A grant comes only from what is left and is at least a starting share when that fits, so by induction the connections open on a node never exceed the budget. | O(P) | O(P) |
 | Fail safe | A pool object that cannot reach `pool-0` keeps serving on its last lease and peers, and backs off; queries never wait for it. In connections, when its lease would have expired it drops to its starting share, which `pool-0` keeps free for objects it no longer hears from. A restarted `pool-0` counts every stored lease for one more TTL. | O(1) | O(1) |
 
+## Cells (POOL_CELLS)
+
+| Algorithm | What it decides | Time | Memory |
+|---|---|---|---|
+| Cell numbering | Object `index` lives in cell `⌊index ÷ POOL_SIZE⌋` at slot `index mod POOL_SIZE`. Cell 0 keeps the names objects had before cells, so an upgrade keeps their state. | O(1) | O(1) |
+| Fill first across cells | The Worker routes over every object of every cell with the same overflow router, so cell 1 gets traffic only when the objects of cell 0 are busy; a quiet app wakes one object. | O(cells × POOL_SIZE) per request, at most 4,096 | O(cells × POOL_SIZE) |
+| Budget split | Each cell's object 0 runs the pool table for its cell with `⌊POOL_MAX_CONNECTIONS ÷ POOL_CELLS⌋`; inside a cell the connection accounting above applies, so the cells together never exceed the budget. Pool objects refuse a Worker whose cell count differs from theirs. | O(1) | O(1) |
+
 ## Global budget and lower-level coordination
 
 | Algorithm | What it decides | Time | Memory |
