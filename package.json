@@ -1,6 +1,6 @@
 {
   "name": "mongo-edge-pool",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Hyperdrive-style connection pooling for MongoDB on Cloudflare Workers: warm connections in a pool of Durable Objects that scales to zero.",
   "type": "module",
   "main": "./dist/index.js",
