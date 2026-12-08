@@ -82,59 +82,91 @@
   document.addEventListener('input', (e) => { if (e.target.matches?.('input[type=range]')) fill(e.target); });
 
   // ── calculator ──
-  // MEP against the two ways to reach MongoDB from Workers without it, at published prices:
-  // Durable Objects (developers.cloudflare.com/durable-objects/platform/pricing): $0.15/M requests
-  //   after 1M a month (every query is one), $12.50/M GB-s after 400,000 GB-s, 128 MB per object,
-  //   billed while awake. MEP objects close their connection and hibernate when idle.
+  // MEP against the two ways to reach MongoDB from Workers without it, at published prices.
+  // Workers Paid ($5 a month) includes 1M Durable Object requests and 400,000 GB-s; above that,
+  // $0.15 per million requests and $12.50 per million GB-s, at 128 MB per object, billed while awake
+  // (developers.cloudflare.com/durable-objects/platform/pricing). Worker requests are the same for
+  // every option and left out.
+  // MEP (2.2): one object takes up to ~1,000 requests/s (Cloudflare's guidance) and grows its
+  //   connections to what its calls need; it hibernates 60 s after its last call. Objects beyond
+  //   the first send pool-0 a heartbeat at most once a second.
+  // One Durable Object: Cloudflare's example keeps a MongoClient open, so it never hibernates.
   // Worker alone: a new MongoClient per request, ~300 ms to connect (Cloudflare's MongoDB guide).
-  // One Durable Object: Cloudflare's suggested pattern; its open client keeps it awake all month,
-  //   and one object handles about 1,000 requests a second.
   const calc = $('[data-calc]');
   if (calc) {
     const fmt = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Math.round(n).toLocaleString('en-US'));
-    const money = (n) => (n < 0.005 ? '$0' : n < 100 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`);
+    const money = (n) => (n < 0.005 ? '$0.00' : n < 1000 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`);
     const plural = (n, w) => `${fmt(n)} ${w}${n === 1 ? '' : 's'}`;
     const MAX_QPS = 5000;
     const qpsFrom = (v) => Math.max(1, Math.round(Math.pow(MAX_QPS, v / 100))); // 1 .. 5,000, log scale
     const inputs = { qps: $('#c-qps'), hours: $('#c-hours') };
     const out = (k, v) => { const o = $(`[data-out="${k}"]`, calc); if (o) o.textContent = v; };
     const res = (k, v) => { const o = $(`[data-r="${k}"]`, calc); if (o) o.textContent = v; };
-    const MONTH_S = 30 * 86400, QUIET = 0.1, QUERY_S = 0.03, CONNECT_S = 0.3;
+    const bar = (k, frac) => { const o = $(`[data-bar="${k}"]`, calc); if (o) o.style.width = `${Math.min(100, frac * 100).toFixed(1)}%`; };
+    const MONTH_S = 30 * 86400, DAYS = 30, QUERY_S = 0.03, CONNECT_S = 0.3, GB = 0.125, IDLE_TAIL_S = 60;
+    const PLAN = 5, REQ_FREE = 1e6, GBS_FREE = 400000, PER_OBJECT = 1000, POOL_MAX = 64;
+    const usage = (requests, gbs) => (Math.max(0, requests - REQ_FREE) * 0.15) / 1e6 + (Math.max(0, gbs - GBS_FREE) * 12.5) / 1e6;
     const update = () => {
       const qps = qpsFrom(Number(inputs.qps.value));
       const hours = Number(inputs.hours.value);
       out('qps', fmt(qps)); out('hours', String(hours));
 
-      const busyS = (hours / 24) * MONTH_S, quietS = MONTH_S - busyS, quietQps = qps * QUIET;
-      const queries = qps * busyS + quietQps * quietS;
-      // One object runs at most maxPoolSize (8) queries at once, its gate's ceiling, and an object
-      // takes about 1,000 requests/s at most; past that the next object wakes.
-      const perObject = Math.min(1000, 8 / QUERY_S);
-      const need = (q) => (q > 0 ? Math.ceil(q / perObject) : 0);
-      const peak = Math.max(1, need(qps)), quiet = need(quietQps);
-      const awakeS = peak * busyS + quiet * quietS; // object-seconds awake
-      const beats = Math.max(0, peak - 1) * busyS + Math.max(0, quiet - 1) * quietS; // to pool-0, ≤ 1/s each
-      const doReq = (Math.max(0, queries + beats - 1e6) * 0.15) / 1e6;
-      const doDur = (Math.max(0, 0.125 * awakeS - 400000) * 12.5) / 1e6;
-      const mep = doReq + doDur;
-      const mepConns = peak * (8 + 2 * 3);
+      const busyS = (hours / 24) * MONTH_S;
+      const queries = qps * busyS; // the rest of the day is idle
+      const objects = Math.max(1, Math.ceil(qps / PER_OBJECT));
+      const inFlight = Math.max(1, Math.ceil(qps * QUERY_S)); // Little's law: connections the calls need
+      // MEP: awake only through the busy hours (plus the idle close each day); beats only past pool-0.
+      const mepGbs = GB * objects * (busyS + (hours < 24 ? IDLE_TAIL_S * DAYS : 0));
+      const beats = (objects - 1) * busyS;
+      const mepReq = queries + beats;
+      const mepUse = usage(mepReq, mepGbs);
+      // One Durable Object: awake all month; past ~1,000/s it cannot keep up.
+      const oneGbs = GB * MONTH_S;
+      const oneUse = usage(queries, oneGbs);
+      const oneFits = qps <= PER_OBJECT;
 
-      // New connection per request: no extra bill, ~300 ms of setup, one client per request in flight.
-      const directConns = Math.ceil(qps * (CONNECT_S + QUERY_S)) * 2;
-      // One Durable Object: the same requests, awake all month, one object's throughput at most.
-      const one = (Math.max(0, queries - 1e6) * 0.15) / 1e6 + (Math.max(0, 0.125 * MONTH_S - 400000) * 12.5) / 1e6;
-      const ONE_MAX = 1000;
-      res('cost', money(mep));
-      res('detail', `${plural(peak, 'object')} at peak · up to ${mepConns} MongoDB connections · asleep when idle`);
-      res('direct', '$0');
-      res('direct-s', `New connection every request · +265 ms a query · ${fmt(directConns)} connections at peak`);
-      const fewer = Math.round(directConns / mepConns);
-      res('direct-w', fewer >= 3 ? `265 ms faster, ${fewer}× fewer connections` : '265 ms faster per query');
-      res('one', money(one));
-      res('one-s', qps > ONE_MAX ? `Cloudflare's guide · tops out near ${fmt(ONE_MAX)} queries/s` : "Cloudflare's guide · awake all month · up to 106 connections");
-      res('one-w', qps > ONE_MAX ? `Serves all ${fmt(qps)}/s on ${plural(peak, 'object')}`
-        : one - mep >= 0.005 ? `${money(one - mep)} less, and asleep when idle`
-        : 'Asleep when idle, queues bursts, retries safely');
+      res('bill', money(PLAN + mepUse));
+      res('bill-s', `Workers Paid $5 + ${money(mepUse)} usage${mepUse < 0.005 ? ', inside what the plan includes' : ''}`);
+      bar('mep', mepGbs / GBS_FREE); bar('one', oneGbs / GBS_FREE);
+      res('mep-pct', `${Math.round((mepGbs / GBS_FREE) * 100)}%`); res('one-pct', `${Math.round((oneGbs / GBS_FREE) * 100)}%`);
+
+      const saved = oneUse - mepUse;
+      res('one', money(PLAN + oneUse));
+      res('one-s', oneFits ? "Cloudflare's example · awake all month" : `Cloudflare's example · one object tops out near ${fmt(PER_OBJECT)}/s`);
+      res('one-w', !oneFits ? `MEP serves all ${fmt(qps)}/s on ${plural(objects, 'object')}`
+        : saved >= 0.005 ? `MEP is ${money(saved)} less a month`
+        : `Same bill, MEP uses ${Math.max(1, Math.round(oneGbs / mepGbs))}× less of the plan`);
+      res('direct', money(PLAN));
+      res('direct-s', 'No Durable Objects · a new connection every request');
+      res('direct-w', `MEP is ${Math.round((CONNECT_S - 0.035) * 1000)} ms faster per query`);
+
+      // Cards: MEP first, then the others.
+      res('req', fmt(mepReq)); res('req-u', 'a month');
+      res('req-one', `${fmt(queries)}${oneFits ? '' : ', cannot keep up'}`);
+      res('req-w', beats > 0 ? `One per query, plus ${fmt(beats)} heartbeats` : 'One per query, no extra');
+
+      res('time', fmt(mepGbs)); res('time-u', 'GB-s');
+      res('time-one', `${fmt(oneGbs)} GB-s, never sleeps`);
+      res('time-w', hours < 24 ? `${Math.max(1, Math.round(oneGbs / mepGbs))}× less, asleep ${24 - hours} h a day` : 'Same, busy all day');
+
+      const mepConn = Math.min(objects * POOL_MAX, inFlight) + objects * 2;
+      res('conn', fmt(mepConn)); res('conn-u', 'at peak, 0 when idle');
+      res('conn-one', `${fmt(Math.min(100, inFlight) + 2)} at peak, held open`);
+      res('conn-direct', `${fmt(Math.ceil(qps * (CONNECT_S + QUERY_S)) * 3)} at peak, ${fmt(qps)} new a second`);
+      res('conn-w', 'Grows with load, inside your Atlas limit');
+
+      res('lat', '0 ms'); res('lat-u', 'warm connection');
+      res('lat-one', '0 ms, warm connection');
+      res('lat-direct', `~${Math.round(CONNECT_S * 1000)} ms, connects every time`);
+      res('lat-w', `${Math.round((CONNECT_S - 0.035) * 1000)} ms faster than Worker alone`);
+
+      res('cap', fmt(64 * PER_OBJECT)); res('cap-u', 'per second, up to 64 objects');
+      res('cap-one', `~${fmt(PER_OBJECT)}/s on one thread`);
+      res('cap-w', `${plural(objects, 'object')} awake at your peak`);
+
+      res('burst', 'Waits'); res('burst-u', 'bounded queue, no lost calls');
+      res('burst-one', 'No admission control');
+      res('burst-w', '800 at once: all served, 0 errors');
     };
     Object.values(inputs).forEach((i) => i.addEventListener('input', update));
     update();

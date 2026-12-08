@@ -867,7 +867,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 
 /* ── simulator console ── */
 #simulator .section-head { margin-bottom: 24px; }
-.sim { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-areas: "rate stats" "rate status"; gap: 6px; padding-top: 6px; }
+.sim { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-areas: "rate stats" "plan status"; gap: 6px; padding-top: 6px; }
 .sim > * { background: var(--panel); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
 .sim-rate { grid-area: rate; padding: 18px 20px 16px; display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 10px 12px; }
 .sim-label { font-size: 13px; font-weight: 500; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.06em; align-self: center; }
@@ -886,8 +886,19 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 .sim-status[data-regime="idle"] { --c: var(--sleep); }
 .sim-status[data-regime="ramp"], .sim-status[data-regime="round robin"] { --c: var(--orange-2); }
 .sim-status[data-regime="full"] { --c: var(--rose); }
+/* The MongoDB plan: a segmented pill whose thumb slides to the chosen tier (--i set by script). */
+.sim-plan { grid-area: plan; padding: 14px 20px 14px; display: grid; gap: 10px; }
+.plan { --i: 0; position: relative; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); padding: 3px; border-radius: 999px; background: var(--well); isolation: isolate; }
+.plan::before { content: ""; position: absolute; z-index: -1; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 6); border-radius: 999px; background: var(--panel); box-shadow: var(--shadow-button); transform: translateX(calc(var(--i) * 100%)); transition: transform 0.35s var(--ease); }
+.plan button { display: grid; justify-items: center; gap: 1px; padding: 6px 2px; border: 0; border-radius: 999px; background: transparent; color: var(--fg-muted); font: 500 13px/1.1 var(--font); cursor: pointer; }
+.plan button span { font-size: 11px; font-weight: 400; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+.plan button[aria-checked="true"] { color: var(--fg); }
+.plan button[aria-checked="true"] span { color: var(--accent-text); }
+.plan button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.plan-note { margin: 0; font-size: 12.5px; color: var(--fg-subtle); }
+@media (prefers-reduced-motion: reduce) { .plan::before { transition: none; } }
 @media (max-width: 900px) {
-  .sim { grid-template-columns: minmax(0, 1fr); grid-template-areas: "rate" "stats" "status"; }
+  .sim { grid-template-columns: minmax(0, 1fr); grid-template-areas: "rate" "plan" "stats" "status"; }
 }
 @media (max-width: 480px) {
   .sim-rate { padding: 16px; }
@@ -895,6 +906,9 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
   .presets button .ic { display: none; }
   .sim-stats > div { padding: 10px; }
   .sim-stats dd { font-size: 24px; }
+  .sim-plan { padding: 12px 14px; }
+  .plan button { font-size: 12px; }
+  .plan button span { font-size: 10.5px; }
 }
 
 /* ── calculator ── */
@@ -922,7 +936,42 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px co
 .vs-c { font-size: 18px; font-weight: 500; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--fg-muted); text-align: right; }
 .win { grid-column: 1 / -1; justify-self: start; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 500; color: var(--green); }
 .win::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+/* Durable Object time used, MEP against one object */
+.meter { display: grid; gap: 7px; margin-top: 10px; }
+.meter-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 10px; font-size: 12.5px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.meter-row > span:last-child { text-align: right; }
+.meter-row i { height: 8px; border-radius: 999px; background: color-mix(in srgb, var(--fg) 7%, transparent); overflow: hidden; }
+.meter-row b { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--sleep); transition: width 0.35s var(--ease); }
+.meter-row.is-mep { color: var(--fg); font-weight: 500; }
+.meter-row.is-mep b { background: var(--accent); }
+.meter small { font-size: 12px; color: var(--fg-subtle); }
+
+/* metric cards, each with an isometric pictogram in the scene's style */
+.calc-cards { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.mcard { background: var(--panel); border-radius: var(--radius-card); box-shadow: var(--shadow-card); padding: 18px 18px 16px; display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 16px; align-items: start; }
+.mcard-pic { margin: 0; width: 76px; height: 76px; display: grid; place-items: center; border-radius: 16px; background: radial-gradient(120% 90% at 50% 100%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%), var(--well); }
+.iso-pic { width: 64px; height: 64px; overflow: visible; }
+.iso-plate { fill: color-mix(in srgb, var(--fg) 6%, transparent); stroke: color-mix(in srgb, var(--fg) 10%, transparent); stroke-width: 1; }
+.mcard-b { display: grid; gap: 6px; min-width: 0; }
+.mcard h3 { margin: 0; font-size: 12.5px; font-weight: 500; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.mcard-v { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.mcard-v b { font-size: 26px; font-weight: 500; letter-spacing: -0.03em; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.mcard-v small { font-size: 12.5px; color: var(--fg-subtle); }
+.mcard-vs { margin: 0; display: grid; gap: 3px; }
+.mcard-vs > div { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 8px; font-size: 12.5px; }
+.mcard-vs dt { color: var(--fg-subtle); }
+.mcard-vs dd { margin: 0; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.mcard .win { margin-top: 2px; }
+
+@media (max-width: 1000px) { .calc-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 900px) { .calc { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 620px) {
+  .calc-cards { grid-template-columns: minmax(0, 1fr); }
+  .mcard { grid-template-columns: 56px minmax(0, 1fr); gap: 12px; padding: 14px; }
+  .mcard-pic { width: 56px; height: 56px; border-radius: 12px; }
+  .iso-pic { width: 46px; height: 46px; }
+  .mcard-v b { font-size: 22px; }
+}
 @media (max-width: 480px) { .calc-in { padding: 18px; } .calc-hero { padding: 16px; } .vs li { padding: 12px 8px; } }
 
 /* landing faq */
