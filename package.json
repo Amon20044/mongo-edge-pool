@@ -55,7 +55,7 @@
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
-    "@cloudflare/workers-types": "^4.20260702.1",
+    "@cloudflare/workers-types": "^5.20261203.1",
     "marked": "^18.2.0",
     "mongodb": "^7.10.0",
     "mongodb-memory-server": "^11.4.0",
