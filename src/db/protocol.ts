@@ -148,6 +148,8 @@ export interface WireLoad {
    * any reply, without extra requests. Absent when coordination is off or no heartbeat ran yet.
    */
   peers?: Array<[number, number, number]> | undefined;
+  /** With `instrument`: ms from the object method's entry to its reply (I/O-separated wall time). */
+  svc?: number | undefined;
 }
 
 /** A database error, flattened so it crosses RPC. */

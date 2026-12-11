@@ -22,6 +22,7 @@
  * string. MEP itself imports neither `cloudflare:workers` nor `mongodb`. Every client, cursor and
  * session belongs to one object instance: Cloudflare ties sockets to the object that opened them.
  */
+import { TraceHistogram, bump } from '../core/trace.js';
 import { createPoolHost, type PoolHost } from '../pool/host.js';
 import { readPoolConfig } from '../pool/config.js';
 import { MONITOR_SOCKETS, planConnections, planElastic } from '../pool/budget.js';
@@ -111,6 +112,13 @@ export interface MicroBatchOptions {
 export type PoolBoardOptions = Record<string, unknown>;
 
 export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableObjectBaseClass> {
+  /**
+   * Experiment instrumentation: service time on every execute reply (`load.svc`), per-object
+   * counters and an event-loop lag sample in stats(). Off by default; O(1) per call when on.
+   */
+  instrument?: boolean | undefined;
+  /** Experiment only: overrides for the adaptive operation limit (window, tolerance, cooldown …). */
+  adaptiveOverrides?: Record<string, number> | undefined;
   /** `DurableObject` from `cloudflare:workers`. Cloudflare allows RPC only on classes that extend it. */
   base: B;
   /** `MongoClient` from `mongodb` (or a compatible client). */
@@ -255,6 +263,9 @@ export interface MongoObject extends MongoObjectRpc {
   fetch(request: Request): Promise<Response>;
 }
 
+/** Experiment instrumentation: one id per isolate, set by the first instrumented object constructed in it. */
+let isolateTag: string | null = null;
+
 /** Where the options argument sits in each well-known method; others take options last. */
 const OPTIONS_INDEX: Readonly<Record<string, number>> = {
   findOne: 1, find: 1, aggregate: 1, countDocuments: 1, estimatedDocumentCount: 0, distinct: 2,
@@ -383,6 +394,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     maxReplyBytes = 30 * 1024 * 1024,
     pageBytes = 4 * 1024 * 1024,
     bson,
+    instrument = false,
+    adaptiveOverrides,
   } = options;
   const coordOpts: PoolCoordinatorOptions | null = coordinator === false ? null : typeof coordinator === 'object' && coordinator ? coordinator : {};
   const peersFreshMs = coordOpts?.freshMs ?? 5000;
@@ -450,7 +463,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     });
     // Elastic: start at 8, grow ×1.5 per healthy second while calls wait for a slot, shrink ×0.75
     // per second it uses under half, back off ×0.7 when MongoDB slows down or refuses.
-    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: start, min: 1, max: maxPoolSize, ...(elastic ? { burst: 0.5, shrink: 0.75, floor: start } : {}) }, targetDelayMs });
+    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: start, min: 1, max: maxPoolSize, ...(elastic ? { burst: 0.5, shrink: 0.75, floor: start } : {}), ...(adaptiveOverrides ?? {}) }, targetDelayMs });
     // Fail safe: until object 0 grants a lease, the object runs inside the wake reserve object 0 keeps for it.
     if (leased) gate.capAt(wake);
     const rt: Runtime = { host, gate, leased, elastic, start, wake, sockets: new Map(), socketsKnown: false, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, leaseUntil: 0, failures: 0, retryAt: 0, lastError: null } };
@@ -756,6 +769,24 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private table: CoordinatorTable | null = null;
     /** POOL_CELLS as this object reads it: the budget split it plans and leases with. */
     private readonly cells: number;
+    /** Experiment counters (instrument: true), per incarnation of this object. */
+    private readonly inst = instrument ? { isolate: (isolateTag ??= crypto.randomUUID().slice(0, 8)), incarnation: crypto.randomUUID().slice(0, 8), bornAt: Date.now(), calls: 0, ok: 0, refused: {} as Record<string, number>, failed: 0, beatsIn: 0, svc: new TraceHistogram(), svcOk: new TraceHistogram(), lag: new TraceHistogram(), lastCallAt: 0, maxActive: 0 } : null;
+    /** Event-loop lag sampler (instrument only): a 10 ms timer chain while calls arrive, stopped 2 s after the last. */
+    private lagTimer: ReturnType<typeof setTimeout> | null = null;
+
+    private sampleLag(): void {
+      const inst = this.inst;
+      if (!inst || this.lagTimer) return;
+      const tick = (): void => {
+        const due = Date.now() + 10;
+        this.lagTimer = setTimeout(() => {
+          inst.lag.record(Date.now() - due);
+          if (Date.now() - inst.lastCallAt < 2000) tick();
+          else this.lagTimer = null;
+        }, 10);
+      };
+      tick();
+    }
 
     constructor(ctx: unknown, env: Env) {
       super(ctx, env);
@@ -875,6 +906,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
 
     /** A heartbeat from another object of this pool. O(P) for P objects. */
     async coordBeat(input: Beat): Promise<BeatReply> {
+      if (this.inst) this.inst.beatsIn += 1;
       return this.hosted().beat(input);
     }
 
@@ -932,6 +964,27 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     }
 
     async execute(request: OpRequest): Promise<OpReply> {
+      const inst = this.inst;
+      if (!inst) return this.executeInner(request);
+      const t0 = Date.now();
+      inst.calls += 1;
+      inst.lastCallAt = t0;
+      this.sampleLag();
+      const reply = await this.executeInner(request);
+      const svc = Date.now() - t0;
+      inst.svc.record(svc);
+      if (reply.ok) {
+        inst.ok += 1;
+        inst.svcOk.record(svc);
+      } else if (reply.busy) bump(inst.refused, reply.reason);
+      else inst.failed += 1;
+      const rt = this.runtimes.values().next().value as Runtime | undefined;
+      if (rt && rt.host.active > inst.maxActive) inst.maxActive = rt.host.active;
+      reply.load = { ...reply.load, svc };
+      return reply;
+    }
+
+    private async executeInner(request: OpRequest): Promise<OpReply> {
       const entered = this.enter(request);
       if ('reply' in entered) return entered.reply;
       const { rt } = entered;
@@ -1271,6 +1324,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           coordinator: coordOpts ? { granted: rt.coord.granted, degraded: rt.coord.failures > 0, error: rt.coord.lastError } : null,
         })),
         ...(this.table ? { pool: await this.table.stats() } : {}),
+        ...(this.inst ? { instrument: { ...this.inst, svc: this.inst.svc.toJSON(), svcOk: this.inst.svcOk.toJSON(), lag: this.inst.lag.toJSON(), opens: [...this.runtimes.values()].reduce((n, rt) => n + rt.host.stats().connection.opens, 0) } } : {}),
       };
     }
 

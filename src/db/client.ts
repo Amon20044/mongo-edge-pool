@@ -23,6 +23,7 @@
  * Routing state lives per Worker isolate and per binding. Nothing on the request path waits for a
  * central service.
  */
+import { TraceHistogram, bump } from '../core/trace.js';
 import { createOverflowRouter, type OverflowRouter, type Load } from '../pool/router.js';
 import type { NamespaceLike } from '../pool/pool.js';
 import { LOCATION_HINTS } from '../pool/config.js';
@@ -143,6 +144,11 @@ export interface MongoEdgeOptions {
   waitWhenFull?: boolean | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
+  /**
+   * Experiment instrumentation: per-attempt round trip, the object's service time and their residual,
+   * attempts per call, which object served, and Cloudflare overload errors per object, in stats().trace.
+   */
+  instrument?: boolean | undefined;
 }
 
 export interface MongoEdgeCounters {
@@ -177,6 +183,8 @@ export interface MongoEdgeStats {
   p95Ms: number;
   samples: number;
   counters: MongoEdgeCounters;
+  /** With `instrument`: per-attempt timing and routing counters (experiment use). */
+  trace?: Record<string, unknown>;
 }
 
 /** A cursor: chain methods, then `await` it (an array), call `toArray()`, or iterate with `for await`. */
@@ -383,7 +391,7 @@ function replyError(reply: Busy | Failed, decode: (p: Payload) => unknown): Mong
  * requests in the same isolate.
  */
 export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
-  const { pool, uri, size = 4, cells = 1, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now() } = options;
+  const { pool, uri, size = 4, cells = 1, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now(), instrument = false } = options;
   const waitQueue = waitWhenFull ? true : false;
   if (!pool || typeof pool.idFromName !== 'function') throw new TypeError('mongoEdge needs the pool object binding (for example env.MONGO_POOL)');
   if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
@@ -412,6 +420,11 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     byKey.set(stateKey, state);
   }
   const st = state;
+  /**
+   * residual = client round trip − object service time: transit both ways, RPC serialization,
+   * Cloudflare's own retries, the object's input queue and isolate scheduling. Not pure queueing.
+   */
+  const trace = instrument ? { calls: 0, rtt: new TraceHistogram(), rttOk: new TraceHistogram(), svc: new TraceHistogram(), residual: new TraceHistogram(), attempts: {} as Record<string, number>, served: {} as Record<string, number>, sentTo: {} as Record<string, number>, refusedBy: {} as Record<string, number>, overloadedAt: {} as Record<string, number>, waitAttempts: 0, spillAttempts: 0 } : null;
   const hedgeOpts = hedge === false ? null : { quantile: hedge.quantile ?? 0.95, minMs: hedge.minMs ?? 20, ratio: hedge.ratio ?? 0.05, warmupSamples: hedge.warmupSamples ?? 50 };
   const attempts = Math.max(1, Math.min(maxAttempts, total));
 
@@ -537,13 +550,35 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
         waited += 1;
       }
       let reply: R | Busy | Failed;
+      const sentAt = now();
+      if (trace) {
+        bump(trace.sentTo, index);
+        if (wait) trace.waitAttempts += 1;
+        else if (sent > 0) trace.spillAttempts += 1;
+      }
       try {
         reply = await withDeadline(sendTo(stubAt(index), deadline - now(), addressOf(index), wait), deadline);
       } catch (error) {
-        // Cloudflare refuses a call to an overloaded object before delivering it (error.overloaded):
-        // nothing ran, so it is a busy refusal like the object's own, and the call can spill.
+        // EXPERIMENTAL (v3 E2): Cloudflare's overloaded error is treated as a busy refusal and spilled.
+        // The platform does not document that an overloaded call never ran.
         if (!isOverloaded(error)) throw error;
+        if (trace) bump(trace.overloadedAt, index);
         reply = { ok: false, busy: true, reason: 'object overloaded', retryAfterMs: 100, load: { active: 1, limit: 1, queueMs: 0 } };
+      }
+      if (trace) {
+        const rtt = now() - sentAt;
+        trace.rtt.record(rtt);
+        const svc = reply.load?.svc;
+        if (typeof svc === 'number') {
+          trace.svc.record(svc);
+          trace.residual.record(rtt - svc);
+        }
+        if (reply.ok) {
+          trace.rttOk.record(rtt);
+          bump(trace.served, index);
+          bump(trace.attempts, sent + 1);
+          trace.calls += 1;
+        } else if (reply.busy) bump(trace.refusedBy, `${index}:${reply.reason}`);
       }
       const busy = !reply.ok && reply.busy;
       learn(index, reply.load, busy);
@@ -1095,6 +1130,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
         p95Ms: st.latency.quantile(0.95),
         samples: st.latency.count,
         counters: { ...st.counters },
+        ...(trace ? { trace: { ...trace, rtt: trace.rtt.toJSON(), rttOk: trace.rttOk.toJSON(), svc: trace.svc.toJSON(), residual: trace.residual.toJSON() } } : {}),
       };
     },
   };
