@@ -335,6 +335,12 @@ interface ClientState {
 const states = new WeakMap<object, Map<string, ClientState>>();
 
 /** Drops trailing undefined arguments, so `find(f)` and `find(f, undefined)` encode alike. */
+/** Cloudflare refused the call because the object's input queue is full: it was never delivered. */
+function isOverloaded(error: unknown): boolean {
+  const e = error as { overloaded?: unknown; message?: unknown } | null;
+  return !!e && (e.overloaded === true || /Durable Object is overloaded/.test(String(e.message ?? '')));
+}
+
 function trim(args: unknown[]): unknown[] {
   let n = args.length;
   while (n > 0 && args[n - 1] === undefined) n -= 1;
@@ -530,7 +536,15 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
         st.counters.waits += 1;
         waited += 1;
       }
-      const reply = await withDeadline(sendTo(stubAt(index), deadline - now(), addressOf(index), wait), deadline);
+      let reply: R | Busy | Failed;
+      try {
+        reply = await withDeadline(sendTo(stubAt(index), deadline - now(), addressOf(index), wait), deadline);
+      } catch (error) {
+        // Cloudflare refuses a call to an overloaded object before delivering it (error.overloaded):
+        // nothing ran, so it is a busy refusal like the object's own, and the call can spill.
+        if (!isOverloaded(error)) throw error;
+        reply = { ok: false, busy: true, reason: 'object overloaded', retryAfterMs: 100, load: { active: 1, limit: 1, queueMs: 0 } };
+      }
       const busy = !reply.ok && reply.busy;
       learn(index, reply.load, busy);
       if (reply.ok) return { reply, index };
