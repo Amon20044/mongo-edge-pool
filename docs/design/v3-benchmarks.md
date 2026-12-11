@@ -12,6 +12,20 @@ Claims follow the v3 taxonomy:
 
 "Ok/s" is measured over wall time, including the drain after the step ends.
 
+## 0. Corrections (read these first; added after the source audit and two external reviews)
+
+| Claim made earlier in this file | What the record supports |
+|---|---|
+| Fix 1 reached "97% of the raw driver ceiling" | Fix 1 runs: 2,001–2,009 ok/s at 3,000/s = **92%** of 2,179. Only the later coordinator-on run (2,103) is 96.5%. All of these are **ok completions, not goodput within the SLO** (goodput at 3,000/s offered was 118–137/s before fix 2, and 1,265–1,430/s with `queueMs` 200). |
+| Fix 1 = reserve + refusal hold | The reserve never reached coordinated mode: `CoordinatorTable` used `connectionBudget(env)`, not `config.cellConnections` (B1). **The measured gain is the refusal hold's** (the hold-only run: 1,633 / 1,989 ok/s). |
+| "7.5–14 attempts per call" (O2, §2.3) | The metric divided all attempts by **accepted** calls (B4). Per **offered** call it was 2.03× at 800/s. The real retry defect is the wait branch bypassing the retry budget. |
+| The coordinator gives "2.7×" | Confounded: the coordinator-off path used the defective static planner (B5: two copies assumed, 6 monitors per node). The A/B compares coordination plus a correct budget against no coordination plus a wrong budget. It shows the static planner is broken, not the coordinator's own value. Re-measure after `planStaticShare`. |
+| Raw driver vs MEP are the same work | Close, not identical. `raw.mjs` is 100% `findOne`, closed loop, one client. The MEP runs are open loop, 95% `findOne` + 5% `insertOne`, end to end through RPC. The proxy adds `op-ms` to both. Compare the ceilings as "same order", not to the percent. |
+| "The playground matches Cloudflare" | It matched the **error rates** (S8 fitted, S32 predicted). It does **not** reproduce Cloudflare's multi-second tail at 4,800/s, nor shared-isolate memory pressure (one thread per object), eviction or deploy semantics. Tail-latency fixes must be proven on Cloudflare. |
+| `rpc-cpu-us 250` "predicted S32" | One fitted parameter, one held-out configuration. That is evidence of direction and magnitude, not a validated model. |
+
+The plan of record is [v3.md](v3.md) **Revision 4**. Where §5 and §7 below differ from it, Revision 4 wins.
+
 ## 1. Where each number comes from
 
 | Setup | What it is | Cost |
@@ -150,7 +164,7 @@ Each fix changes MEP itself (`src/`) and has unit tests. The suite is 148/148.
 | Fix 1, r2 | 1,680 | 2,009 |
 | Hold only, reserve 0 | 1,633 | 1,989 |
 
-There were no timeouts and no collapse. At 3,000/s this is **97% of the raw driver ceiling.**
+There were no timeouts and no collapse. At 3,000/s this is **92% of the raw driver ceiling** in ok completions (see §0).
 
 ### Blocker 2: overload turns into multi-second queueing. FIXED (with a knob)
 
@@ -289,3 +303,38 @@ then fall back to the even static share (O3). No request ever waits for coordina
 | 10 | Operating modes | Partly measured: cold vs warm (blocker 3), idle scale-down (sockets drain 30–40 s after load stops). |
 | 11 | Mongoose via `setDriver` | Open (O7). |
 | 12 | Targeted experiments before the full factorial | Followed throughout: single-factor tests, 2–3 runs each, interleaved A/B. |
+
+## 7. Post-session code audit & finalized Revision 3 plan (2026-12-11)
+
+A full source-level audit of `mep-3` (`src/`, `bench/playground/`, raw `results/*.json`), `EGL/Backend`, and
+`mongoose@9.12.3` unified the architecture in [v3.md](v3.md) (Revision 3 at the time; superseded by **Revision 4**) and pinpointed
+the exact mechanisms behind `O1`–`O5` and `O8`:
+
+1. **Why `fix3` still hit 500 primary connections (`O5` / `B1`):** `readPoolConfig` subtracted
+   `POOL_RESERVE_CONNECTIONS` (`500 → 475`) into `config.cellConnections`, **but `CoordinatorTable`
+   (`src/db/coordinator.ts:165`) still called `connectionBudget(env)` (`500`)**, leaving `pool.budget = 500`
+   in `fix3-q200-r1`. Revision 3 wires `config.cellConnections` **and** tightens dynamically from `pool-0`'s
+   off-path `serverStatus.connections` sampling.
+2. **Causal root cause of Cloudflare E1 (`O4` / `B2`):** `object.ts:864,948` reported `active: rt.host.active,
+   limit: rt.host.limit` (`64`), hiding both `gate.admission.limit` and per-object RPS. On 5 ms ops at
+   1,600 req/s, `inFlight = 8` (`8/64 = 12.5% < rampRatio 0.60`), so fill-first never shifted traffic off
+   `pool-0` until `pool-0` exceeded 1,800 req/s and stalled its event loop. Revision 3 reports true gate
+   saturation plus smoothed `rps` (`max(concRatio, rps / POOL_OBJECT_MAX_RPS)`).
+3. **Why `O1` jumped to 465 sockets on Window 1 (`B3`):** `AdaptiveLimit` evaluated after `minSamples = 20`
+   (~50 ms at 800/s) and leaped `8 → 55` (`fairShare`) on a 4 ms arrival burst *before* a throughput gradient
+   had a prior step to compare. Revision 3 pairs **Drain-Horizon Little's Law** (`ceil((inFlight + waiting) *
+   p50 / max(p50, 80ms))`) with a **250 ms Probe-before-Jump Throughput Gradient**.
+4. **Why `O2` printed `14.36` attempts/call (`B4`):** `trace.calls` (`client.ts:590`) incremented only on
+   `reply.ok`, so `run.mjs:188` divided all `32,411` attempts (`16,000` offered calls) by `2,257` accepted
+   calls (`14.36` RPCs/accepted op; true `attempts / offered` was **`2.03×`**). The remaining `2.03×` came
+   from the `wait` branch bypassing `st.router.allowRetry()` and making 2 sequential `queueMs` waits when all
+   objects were busy. Revision 3 caps total attempts at `≤ 2` (`1` when all busy, `≤ 1.05×` amplification)
+   and reports both `attemptsPerOffered` and `attemptsPerAccepted`.
+5. **Why static fallback capped at 175 / 500 (`O3` / `B5`):** `planConnections` assumed `deployOverlap: true`
+   (`2×` pool copies, impossible for single-instance DOs) and subtracted `2 × replicaSetMembers = 6`
+   monitoring sockets from a per-node budget (where `poll` monitoring uses `1` socket/node). Revision 3 adds
+   `planStaticShare` (`99%+` fallback utilization).
+
+See **[v3.md](v3.md)** for the complete subtraction list (~900 LOC removed), `D1`–`D10` specifications, the
+18-scenario failure caveats matrix (`F1`–`F18`), Mongoose `9.12.3` `setDriver` traps (`T1`–`T3`), scoped
+HTTP+BSON gateway design, and the 6-phase implementation & A/B verification plan.
