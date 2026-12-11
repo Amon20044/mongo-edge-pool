@@ -381,7 +381,7 @@ export interface RouteOptions {
 }
 
 /**
- * Sends a request through the pool: up to `maxAttempts` objects, moving on only when an object
+ * Sends a request through the pool: up to `maxAttempts` objects (at most 2), moving on only when an object
  * refused it before running it. The body is read once, so a refused write is sent again unchanged.
  * Adds `Server-Timing: edge;dur=…;desc="pool-<i>"` (and `overflow;desc="<attempts>"`).
  *

@@ -6,16 +6,52 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
-## 3.0.0-beta.0
+## 3.0.0 - 2026-12-12
 
-This prerelease targets the Durable Object handler path. Live load, failure and
-soak testing in the v3 design remains open. The npm package contains no server binary.
+> **Upgrading from 2.1:** 2.2.0 was never published to npm, so this release also carries its
+> changes (the 2.2.0 section below). Read "Changed" first: the default connection reserve, opt-in
+> read consolidation and the two-attempt handler path can need action. The npm package contains no
+> server binary (`server/` is built from source).
 
-- `createPool(namespace, { objectMaxRps })` and `createPoolHost({ reportRps: true, ... })` support rate-aware routing.
-- Two total handler attempts, including any final wait. Streamed bodies use one attempt.
-  Only a pre-handler refusal permits replay. Named lanes can set `queueHere: true`.
-- Queues bound declared body bytes, wait time and count. Aborts release reservations.
-- `planConnections` accepts `reserveConnections` for static deployments.
+### Validation for this release
+
+Measured on Cloudflare (Singapore) against a MongoDB Atlas shared-tier cluster in AWS
+ap-southeast-1, with the stress harness in `bench/cloudflare` (read mix of `findOne`, paged `find`
+and a top-20 read; 40 s steps):
+
+| Offered | Delivered | Errors | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| 25 req/s | 25 req/s | 0 | 9 ms | 51 ms | 128 ms |
+| 50 req/s | 50 req/s | 0 | 7 ms | 51 ms | 94 ms |
+| 100 req/s | 99.1 req/s | 0.80%, all `MongoEdgeBusyError` (nothing ran) | 472 ms | 1,497 ms | 2,200 ms |
+| 50 req/s, pool Worker redeployed mid-step | 50 req/s | 0 | 9 ms | 47 ms | 161 ms |
+
+The 100 req/s step is the cluster's throttle (that tier serves about 110 operations a second at any
+concurrency), not the pool: the refusals are clean, fast and never replayed. The handler path is
+exercised by the unit and workerd suites (`npm run check`, `npm run test:workers`) and by the EGL
+API on its staging deployment.
+
+Not established by this release, so not claimed: multi-hour soak, throughput with more than one
+cell, the adaptive limit under a database throttle (it can open sockets that add no throughput,
+v3 O1), and redeploys that Cloudflare defers past the test window (code updates can wait up to
+300 s). The remaining gates are in docs/design/v3.md.
+
+### Handler path (createPool, createPoolHost, routeWithOverflow)
+
+- **At most two attempts per request, including any wait.** Only a refusal from admission (`503`
+  with the busy marker: the handler never ran) lets the router try a second object. A thrown call,
+  a reset, an ordinary `503` or any answer from the handler is never sent again. A body of unknown
+  length, or larger than `maxBufferBytes`, makes one attempt. `maxAttempts` above 2 is capped at 2.
+- **Bounded queues.** A waiting request is bounded by count (`waitQueue × maxInFlight`), time
+  (`maxWaitMs`) and declared body bytes (`maxQueueBytes`, default 8 MiB; a body of unknown length
+  cannot wait). An aborted request frees its place and its byte reservation at once.
+- **Named lanes:** `serve(request, handler, { queueHere: true })` gives an object outside the pool
+  the same bounded queue on its only attempt. `admit: false` still bypasses admission.
+- **Rate-aware routing (opt-in):** `createPool(namespace, { objectMaxRps })` with
+  `createPoolHost({ reportRps: true })` picks the less loaded of two candidates in the active prefix,
+  counting both requests in flight and recent requests per second.
+- `planConnections({ reserveConnections })` for static deployments.
+- The host reports `waiting`, `queuedBytes` and `refused` in `stats()`.
 
 ### Changed (behaviour; may need action)
 

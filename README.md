@@ -22,15 +22,15 @@ Warm connections in Durable Objects, a pool that scales to zero, and backpressur
 
 ---
 
-## 3.0 beta
+## Upgrading to 3.0
 
-Install with `npm install mongo-edge-pool@next`. This prerelease targets native MongoDB
-and Mongoose inside Durable Object handlers. It requires no separate server process.
-Load, failover and soak validation for stable v3 is pending.
+`npm install mongo-edge-pool@3`. Coming from 2.x, check three things (details in the changelog):
 
-For 2.x migrations, check the smaller connection budget after the default reserve,
-opt into read consolidation only if sharing across callers is acceptable, and count
-queueing within the two-attempt handler limit. See the changelog for details.
+- the connection budget is smaller by the default reserve (`POOL_RESERVE_CONNECTIONS`);
+- read consolidation is off unless you pass `consolidate: true` (sharing a read across callers is
+  not read-your-writes);
+- the handler path makes at most two attempts, the last of which may queue, and only a refusal
+  that proves nothing ran is ever sent again.
 
 ## Why
 
