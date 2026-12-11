@@ -26,6 +26,26 @@ class FakeClient {
 }
 export class MongoPoolFake extends defineMongoObject({ base: DurableObject, MongoClient: FakeClient, bson: BSON, binding: 'MONGO_POOL_FAKE' }) {}
 
+// Experiment variants (v3 E0/E1): config fixed per class, so no redeploy (and no deferred code
+// update, up to 300 s) sits between runs. Budget 1000 per node, the M6 setting.
+const variant = (size, binding, { coord = true, instrument = true, adaptiveOverrides } = {}) => {
+  const Base = defineMongoObject({ base: DurableObject, MongoClient: FakeClient, bson: BSON, binding, instrument, adaptiveOverrides, coordinator: coord ? {} : false });
+  return class extends Base {
+    constructor(ctx, env) {
+      super(ctx, { ...env, POOL_SIZE: String(size), POOL_MAX_CONNECTIONS: '1000', POOL_MAX_INFLIGHT: '64' });
+    }
+  };
+};
+export class FakeS8 extends variant(8, 'FAKE_S8') {}
+export class FakeS8Plain extends variant(8, 'FAKE_S8PLAIN', { instrument: false }) {}
+export class FakeS16 extends variant(16, 'FAKE_S16') {}
+export class FakeS32 extends variant(32, 'FAKE_S32') {}
+export class FakeS8NoCoord extends variant(8, 'FAKE_S8NOCOORD', { coord: false }) {}
+export class FakeS32NoCoord extends variant(32, 'FAKE_S32NOCOORD', { coord: false }) {}
+// E1 single-factor toggles of the adaptive limiter (8 objects, everything else as FakeS8):
+export class FakeS8NoLat extends variant(8, 'FAKE_S8NOLAT', { adaptiveOverrides: { tolerance: 1e9 } }) {} // latency signal off
+export class FakeS8Win1s extends variant(8, 'FAKE_S8WIN1S', { adaptiveOverrides: { minSamples: 1e9 } }) {} // windows close by time (1 s) only
+
 export default {
   async fetch(request, env) {
     if (request.headers.get('x-bench-key') !== env.BENCH_KEY) return new Response('no', { status: 403 });

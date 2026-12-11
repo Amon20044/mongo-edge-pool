@@ -6,6 +6,10 @@ import { DurableObject } from 'cloudflare:workers';
 import { BSON } from 'bson';
 import { mongoEdge } from '../../../dist/db/index.js';
 import { readPoolConfig } from '../../../dist/index.js';
+import { fnv1a } from '../../../dist/admission/router.js';
+
+let ISOLATE = null; // random per isolate, set lazily (no randomness at global scope in Workers)
+const isolateId = () => (ISOLATE ??= crypto.randomUUID().slice(0, 8));
 
 const NB = 160; // log buckets, ×1.08 each from 1 ms (1.08^159 ≈ 2e5 ms)
 const bucket = (ms) => (ms < 1 ? 0 : Math.min(NB - 1, Math.floor(Math.log(ms) / Math.log(1.08)) + 1));
@@ -24,6 +28,12 @@ function parseTiming(h) {
 const clients = {}; // per isolate, per pool
 let client = null;
 function edge(env, ctx, opts) {
+  if (opts.variant) {
+    // E0/E1: one client per (variant, prefix, instrument), so a run's trace is only that run's.
+    const key = `${opts.variant}|${opts.prefix}|${opts.instrument ? 1 : 0}`;
+    client = clients[key] ??= mongoEdge({ pool: env[`FAKE_${opts.variant}`], uri: 'fake://db', ...readPoolConfig(env), size: opts.size, cells: 1, prefix: opts.prefix, instrument: !!opts.instrument, bson: BSON, location: 'apac', timeoutMs: opts.timeoutMs ?? 10_000, waitUntil: ctx.waitUntil.bind(ctx) });
+    return client;
+  }
   const fake = !!opts.fake;
   client = clients[fake] ??= mongoEdge({ pool: fake ? env.MONGO_POOL_FAKE : env.MONGO_POOL, uri: fake ? 'fake://db' : undefined, ...readPoolConfig(env), bson: BSON, location: 'apac', timeoutMs: opts.timeoutMs ?? 10_000, waitUntil: ctx.waitUntil.bind(ctx) });
   return client;
@@ -33,7 +43,7 @@ export class Gen extends DurableObject {
   async run(spec) {
     const { mode, rps, durationSec, timeoutMs = 15_000 } = spec;
     const hist = new Array(NB).fill(0);
-    const out = { mode, rps, durationSec, sent: 0, done: 0, ok: 0, status: {}, errors: {}, routes: {}, maxInflight: 0, st: {}, colo: null, startLagMs: 0 };
+    const out = { mode, rps, durationSec, sent: 0, done: 0, ok: 0, status: {}, errors: {}, routes: {}, maxInflight: 0, st: {}, colo: null, startLagMs: 0, drift: new Array(64).fill(0) };
     try { out.colo = (await (await fetch('https://cloudflare.com/cdn-cgi/trace')).text()).match(/colo=(\w+)/)?.[1] ?? null; } catch {}
     let inflight = 0;
     const pending = new Set();
@@ -54,8 +64,8 @@ export class Gen extends DurableObject {
       };
     } else {
       const db = edge(this.env, this.ctx, spec).db(spec.mep.db);
-      const ids = (spec.fake ? (this.fids ??= Array.from({ length: 5000 }, (_, i) => i)) : null) ?? (this.ids ??= (await db.collection('users').find({}, { projection: { _id: 1 } }).limit(1000).toArray()).map((d) => d._id));
-      const teamIds = (spec.fake ? this.fids : null) ?? (this.teamIds ??= (await db.collection('teams').find({}, { projection: { _id: 1 } }).limit(700).toArray()).map((d) => d._id));
+      const ids = (spec.fake || spec.variant ? (this.fids ??= Array.from({ length: 5000 }, (_, i) => i)) : null) ?? (this.ids ??= (await db.collection('users').find({}, { projection: { _id: 1 } }).limit(1000).toArray()).map((d) => d._id));
+      const teamIds = (spec.fake || spec.variant ? this.fids : null) ?? (this.teamIds ??= (await db.collection('teams').find({}, { projection: { _id: 1 } }).limit(700).toArray()).map((d) => d._id));
       const ops = [
         ['users.byId', spec.mep.mix.byId ?? 6, () => db.collection('users').findOne({ _id: ids[Math.floor(Math.random() * ids.length)] }, { projection: { password: 0 } })],
         ['teams.byId', spec.mep.mix.teamById ?? 3, () => db.collection('teams').findOne({ _id: teamIds[Math.floor(Math.random() * teamIds.length)] })],
@@ -102,10 +112,14 @@ export class Gen extends DurableObject {
       const due = Math.floor(((now - t0) * rps) / 1000);
       if (due - out.sent > out.startLagMs) out.startLagMs = due - out.sent; // backlog in requests (generator lag)
       while (out.sent < due) fire(out.sent++);
+      const before = Date.now();
       await sleep(10);
+      const drift = Date.now() - before - 10;
+      out.drift[drift < 1 ? 0 : Math.min(63, Math.floor(Math.log(drift) / Math.log(1.25)) + 1)] += 1; // generator event-loop lag
     }
     await Promise.allSettled([...pending]);
     out.hist = hist;
+    out.isolate = isolateId();
     if (mode === 'mep' && client) out.client = client.stats?.() ?? null;
     return out;
   }
@@ -120,6 +134,16 @@ export default {
       const spec = await request.json();
       const stub = env.GEN.get(env.GEN.idFromName(`gen-${spec.mode}-${i}`), { locationHint: spec.hint ?? 'apac' });
       return Response.json(await stub.run(spec));
+    }
+    if (url.pathname === '/objstats') {
+      // Every object's stats for one run: names are `${prefix}-${fnv1a(uri)}-${i}` (one cell).
+      const { variant, prefix, size } = await request.json();
+      const ns = env[`FAKE_${variant}`];
+      const cluster = fnv1a('fake://db').toString(36);
+      const out = await Promise.all(Array.from({ length: size }, async (_, i) => {
+        try { return { i, ...(await ns.get(ns.idFromName(`${prefix}-${cluster}-${i}`)).stats()) }; } catch (e) { return { i, error: String(e?.message ?? e) }; }
+      }));
+      return Response.json(out);
     }
     return new Response('not found', { status: 404 });
   },

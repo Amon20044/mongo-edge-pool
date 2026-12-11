@@ -9,7 +9,13 @@
     "bindings": [
       { "name": "GEN", "class_name": "Gen" },
       { "name": "MONGO_POOL", "class_name": "MongoPool", "script_name": "mep-stress-pool" },
-      { "name": "MONGO_POOL_FAKE", "class_name": "MongoPoolFake", "script_name": "mep-stress-pool" }
+      { "name": "MONGO_POOL_FAKE", "class_name": "MongoPoolFake", "script_name": "mep-stress-pool" },
+      { "name": "FAKE_S8", "class_name": "FakeS8", "script_name": "mep-stress-pool" },
+      { "name": "FAKE_S8PLAIN", "class_name": "FakeS8Plain", "script_name": "mep-stress-pool" },
+      { "name": "FAKE_S16", "class_name": "FakeS16", "script_name": "mep-stress-pool" },
+      { "name": "FAKE_S32", "class_name": "FakeS32", "script_name": "mep-stress-pool" },
+      { "name": "FAKE_S8NOCOORD", "class_name": "FakeS8NoCoord", "script_name": "mep-stress-pool" },
+      { "name": "FAKE_S32NOCOORD", "class_name": "FakeS32NoCoord", "script_name": "mep-stress-pool" }, { "name": "FAKE_S8WIN1S", "class_name": "FakeS8Win1s", "script_name": "mep-stress-pool" }, { "name": "FAKE_S8NOLAT", "class_name": "FakeS8NoLat", "script_name": "mep-stress-pool" }
     ]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Gen"] }],
