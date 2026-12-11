@@ -173,11 +173,17 @@ test('find resolves to an array, honours limit, and refuses more than maxDocumen
   await assert.rejects(items.find({}).toArray(), (e) => e instanceof MongoEdgeError && e.name === 'MongoEdgeResultTooLarge');
 });
 
-test('consolidation: 50 identical concurrent reads reach the database once', async () => {
+test('consolidation is opt-in: off by default every read runs; with consolidate: true, 50 identical concurrent reads reach the database once', async () => {
+  const c0 = cluster();
+  c0.coll('shop', 'items').push({ _id: 1, sku: 'A' });
+  const plain = mongoEdge({ pool: rpcNamespace({ c: c0, perObject: () => ({ delayMs: 10 }) }), uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  await Promise.all(Array.from({ length: 10 }, () => plain.findOne({ sku: 'A' })));
+  assert.equal(c0.stats.findOne, 10, 'default: no cross-caller sharing (D10)');
+
   const c = cluster();
   c.coll('shop', 'items').push({ _id: 1, sku: 'A' });
   const pool = rpcNamespace({ c, perObject: () => ({ delayMs: 10 }) });
-  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, consolidate: true }).db('shop').collection('items');
   const results = await Promise.all(Array.from({ length: 50 }, () => items.findOne({ sku: 'A' })));
   assert.ok(results.every((r) => r.sku === 'A'));
   assert.equal(c.stats.findOne, 1);
@@ -418,4 +424,47 @@ test('cursor next(), hasNext() and close() follow the driver: one document at a 
   assert.equal((await cur.next())._id, 1);
   await cur.close();
   assert.equal(await cur.next(), null, 'closed');
+});
+
+test('cells: traffic fills cell 0, spills into cell 1 only when cell 0 is full, and each write runs once', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1', POOL_CELLS: '2' };
+  const pool = rpcNamespace({ c, env, perObject: () => ({ delayMs: 30 }) });
+  const edge = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, cells: 2, maxAttempts: 4, waitWhenFull: false, retryBudget: { ratio: 1, minPerSecond: 100, maxTokens: 100 } });
+  const items = edge.db('shop').collection('items');
+  await items.updateOne({ _id: 1 }, { $set: { first: true } });
+  assert.match(pool.log.gets[0], /^mongo-[a-z0-9]+-0$/, 'a quiet app uses cell 0 object 0, under its pre-cells name');
+  const settled = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
+  assert.deepEqual(settled.filter((s) => s.status === 'rejected').map((s) => s.reason?.message), []);
+  assert.equal(c.stats.updateOne, 5, 'each write ran once');
+  const used = new Set(pool.log.gets);
+  assert.ok([...used].some((n) => /-c1-[01]$/.test(n)), `cell 1 took the overflow (${[...used].join(', ')})`);
+  assert.equal(edge.stats().objects, 4);
+  assert.equal(edge.stats().cells, 2);
+});
+
+test('cells: a Worker whose cell count differs from POOL_CELLS is refused before anything runs', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const pool = rpcNamespace({ c, env: { MONGODB_URI: 'mongodb://env' } });
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 2, cells: 2 }).db('shop').collection('items');
+  await assert.rejects(items.updateOne({ _id: 1 }, { $set: { x: 1 } }), (e) => e instanceof MongoEdgeError && /POOL_CELLS=1/.test(e.message));
+  assert.equal(c.stats.updateOne, 0, 'nothing ran');
+});
+
+test('queueMs bounds how long a call queues in an object, apart from its deadline; refused calls never ran', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
+  const pool = rpcNamespace({ c, env, objectOptions: { clientOptions: { maxPoolSize: 1 } }, perObject: () => ({ delayMs: 60 }) });
+  const edge = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 1, queueMs: 20, timeoutMs: 5000, retryBudget: { ratio: 0, minPerSecond: 0, maxTokens: 1 } });
+  const items = edge.db('shop').collection('items');
+  const t0 = Date.now();
+  const settled = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
+  const refused = settled.filter((s) => s.status === 'rejected');
+  assert.ok(refused.length >= 3, `${refused.length} refused`);
+  assert.ok(refused.every((s) => s.reason instanceof MongoEdgeBusyError), refused.map((s) => s.reason?.message).join());
+  assert.equal(c.stats.updateOne, settled.length - refused.length, 'refused writes never ran');
+  assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms: nobody queued toward the 5 s deadline`);
 });

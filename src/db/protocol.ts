@@ -116,10 +116,17 @@ export interface OpRequest {
    */
   wait?: boolean | undefined;
   /**
+   * The longest this call may wait for admission in the object (its queue), in ms, apart from
+   * `budgetMs`: past it the object refuses (busy, nothing ran) so the caller can go elsewhere or give
+   * up, instead of spending its whole deadline in a queue. Default: `budgetMs`.
+   */
+  maxQueueMs?: number | undefined;
+  /**
    * Which pool and slot the caller addressed, and `base`, the object-name prefix (`<prefix>-<cluster>`):
    * object `slot` is named `<base>-<slot>`, and object 0 (`<base>-0`) coordinates the pool.
    */
-  from?: { pool: string; slot: number; base?: string | undefined } | undefined;
+  /** Where the Worker addressed this request: pool name, slot in the cell, the cell's name base, and the cell count. */
+  from?: { pool: string; slot: number; base?: string | undefined; cells?: number | undefined } | undefined;
 }
 
 /** Opens a server-side cursor and returns its first batch. */
@@ -147,6 +154,8 @@ export interface WireLoad {
    * any reply, without extra requests. Absent when coordination is off or no heartbeat ran yet.
    */
   peers?: Array<[number, number, number]> | undefined;
+  /** With `instrument`: ms from the object method's entry to its reply (I/O-separated wall time). */
+  svc?: number | undefined;
 }
 
 /** A database error, flattened so it crosses RPC. */

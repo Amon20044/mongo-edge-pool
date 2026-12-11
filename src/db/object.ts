@@ -22,9 +22,10 @@
  * string. MEP itself imports neither `cloudflare:workers` nor `mongodb`. Every client, cursor and
  * session belongs to one object instance: Cloudflare ties sockets to the object that opened them.
  */
+import { TraceHistogram, bump } from '../core/trace.js';
 import { createPoolHost, type PoolHost } from '../pool/host.js';
 import { readPoolConfig } from '../pool/config.js';
-import { planConnections } from '../pool/budget.js';
+import { MONITOR_SOCKETS, planConnections, planElastic } from '../pool/budget.js';
 import { edgeClientOptions } from '../mongo.js';
 import { Gate } from '../admission/gate.js';
 import { OverloadError, DEFAULT_LANES, type Lane, type AcquireOptions } from '../admission/admission.js';
@@ -77,6 +78,8 @@ export interface SessionLike {
 /** The parts of a MongoClient the object uses. The official driver's `MongoClient` fits. */
 export interface MongoClientLike {
   connect(): Promise<unknown>;
+  /** The driver's events; the object counts open sockets per node from `connectionCreated` and `connectionClosed`. */
+  on?(event: string, listener: (event: { address?: string; reason?: string }) => void): unknown;
   close(): Promise<void>;
   db(name: string): DbLike;
   startSession?(): SessionLike;
@@ -109,6 +112,13 @@ export interface MicroBatchOptions {
 export type PoolBoardOptions = Record<string, unknown>;
 
 export interface MongoObjectOptions<B extends DurableObjectBaseClass = DurableObjectBaseClass> {
+  /**
+   * Experiment instrumentation: service time on every execute reply (`load.svc`), per-object
+   * counters and an event-loop lag sample in stats(). Off by default; O(1) per call when on.
+   */
+  instrument?: boolean | undefined;
+  /** Experiment only: overrides for the adaptive operation limit (window, tolerance, cooldown …). */
+  adaptiveOverrides?: Record<string, number> | undefined;
   /** `DurableObject` from `cloudflare:workers`. Cloudflare allows RPC only on classes that extend it. */
   base: B;
   /** `MongoClient` from `mongodb` (or a compatible client). */
@@ -193,6 +203,12 @@ export interface MongoObjectStats {
     limit: number;
     maxPoolSize: number;
     connection: { open: boolean; opens: number; closes: number };
+    /**
+     * MongoDB connections: operation sockets open on the busiest node (null until the driver reports
+     * pool events), the gate's limit now, what it would take if its lease allowed, and whether the
+     * limit is elastic (grows and shrinks between 1 and maxPoolSize).
+     */
+    connections: { open: number | null; limit: number; wanted: number; elastic: boolean; refusals: number; held: number | null; connectionErrors: number };
     gate: ReturnType<Gate['stats']>;
     consolidated: number;
     batched: { batches: number; items: number };
@@ -247,6 +263,25 @@ export interface MongoObject extends MongoObjectRpc {
   fetch(request: Request): Promise<Response>;
 }
 
+/**
+ * B2: the load an object reports is its gate's, not the host's. The host admits up to maxInFlight (64)
+ * calls, but only the gate limit (8 to fair share) run; reporting host.active / 64 made a full gate look
+ * 12 % busy, so routers kept sending to it and calls queued or were refused while peers sat idle.
+ * `experimentHostLoad` keeps the 2.x report for A/B runs only.
+ */
+let experimentHostLoad = false;
+function loadOf(rt: { host: { active: number; limit: number }; gate: { admission: { inFlight: number; waiting: number; limit: number; queueDelayMs: number } } }): WireLoad {
+  const g = rt.gate.admission;
+  if (experimentHostLoad) return { active: rt.host.active, limit: rt.host.limit, queueMs: g.queueDelayMs };
+  return { active: g.inFlight + g.waiting, limit: Math.max(1, Math.min(rt.host.limit, g.limit)), queueMs: g.queueDelayMs };
+}
+
+/** How long a connection refusal holds an object's ceiling at the sockets it had, in ms. */
+const REFUSAL_HOLD_MS = 15_000;
+
+/** Experiment instrumentation: one id per isolate, set by the first instrumented object constructed in it. */
+let isolateTag: string | null = null;
+
 /** Where the options argument sits in each well-known method; others take options last. */
 const OPTIONS_INDEX: Readonly<Record<string, number>> = {
   findOne: 1, find: 1, aggregate: 1, countDocuments: 1, estimatedDocumentCount: 0, distinct: 2,
@@ -262,9 +297,34 @@ const TIMED_OPS: ReadonlySet<string> = new Set(['findOne', 'find', 'aggregate', 
 /** Never callable: change streams hold a connection open for the stream, which a hibernating pool cannot. */
 const ALWAYS_DENIED = new Set(['watch', 'constructor']);
 
+/** Operation sockets on the node that has the most: Atlas limits connections per node. O(nodes). */
+function busiestNode(sockets: ReadonlyMap<string, number>): number {
+  let most = 0;
+  for (const n of sockets.values()) if (n > most) most = n;
+  return most;
+}
+
 interface Runtime {
   host: PoolHost<MongoClientLike>;
   gate: Gate;
+  /** pool-0 enforces POOL_MAX_CONNECTIONS with leases counted in connections per node. */
+  leased: boolean;
+  /** The gate's limit grows and shrinks between 1 and maxPoolSize with load. */
+  elastic: boolean;
+  /** The limit an elastic gate starts at, and the least it shrinks to when healthy. */
+  start: number;
+  /**
+   * With leases: the ceiling until object 0 grants a lease, and again whenever the lease runs out
+   * unrenewed or the client closes. Object 0 keeps this much free for every sleeping object, so
+   * waking never pushes the pool over the budget. Without leases: maxPoolSize.
+   */
+  wake: number;
+  /** Operation sockets open per node, from the driver's pool events; empty until the driver reports any. */
+  sockets: Map<string, number>;
+  /** The driver reported pool events at least once, so `sockets` is real. */
+  socketsKnown: boolean;
+  /** New sockets the node refused (checkout failed with a connection error). */
+  refusals: number;
   flights: SingleFlight<Payload>;
   finder: Batcher<{ id: unknown }, Payload> | null;
   inserter: Batcher<{ doc: Record<string, unknown> }, Payload> | null;
@@ -284,6 +344,8 @@ interface CoordState {
   epoch: number | undefined;
   /** Permits granted, or null without a budget. */
   granted: number | null;
+  /** Local time after which the lease may have run out on object 0 (measured from when the heartbeat was sent). */
+  leaseUntil: number;
   failures: number;
   retryAt: number;
   lastError: string | null;
@@ -350,9 +412,13 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     maxReplyBytes = 30 * 1024 * 1024,
     pageBytes = 4 * 1024 * 1024,
     bson,
+    instrument = false,
+    adaptiveOverrides,
   } = options;
+  if ((options as { experimentHostLoad?: boolean }).experimentHostLoad) experimentHostLoad = true;
   const coordOpts: PoolCoordinatorOptions | null = coordinator === false ? null : typeof coordinator === 'object' && coordinator ? coordinator : {};
   const peersFreshMs = coordOpts?.freshMs ?? 5000;
+  const leaseTtlMs = coordOpts?.leaseTtlMs ?? 30_000;
   if (typeof MongoClient !== 'function') throw new TypeError('defineMongoObject needs the MongoClient class');
   const codec = options.codec ?? (bson ? bsonCodec(bson) : ejsonCodec);
   const denied = new Set([...ALWAYS_DENIED, ...deny]);
@@ -368,10 +434,51 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     if (existing) return existing;
     const config = readPoolConfig(env);
     const requested = clientOptions['maxPoolSize'];
-    const maxPoolSize = typeof requested === 'number' ? requested : config.maxConnections > 0 ? planConnections({ maxConnections: config.maxConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize : 8;
+    // With POOL_MAX_CONNECTIONS and coordination, pool-0 shares the budget live: each object may grow
+    // to a generous ceiling, and its lease keeps the pool inside the budget. Without coordination the
+    // budget can only be split statically (planConnections). Without a budget: 8, as before.
+    // With cells (POOL_CELLS), an object plans inside its cell's part of the budget.
+    const leased = config.cellConnections > 0 && coordOpts !== null;
+    const plan = leased ? planElastic({ maxConnections: config.cellConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers, objectConnections: typeof requested === 'number' ? requested : config.objectConnections }) : null;
+    const maxPoolSize =
+      typeof requested === 'number' ? requested
+      : plan ? plan.maxPoolSize
+      : config.objectConnections > 0 ? config.objectConnections
+      : config.cellConnections > 0 ? planConnections({ maxConnections: config.cellConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize
+      : 8;
+    const start = Math.min(8, maxPoolSize);
+    // One jump to demand may take this object to its even share of the leasable budget, no further:
+    // past it, growth is gradual, so the first busy objects cannot take a node's last sockets at once.
+    const fairShare = config.cellConnections > 0 ? Math.max(start, Math.floor(config.cellConnections / config.size) - MONITOR_SOCKETS) : maxPoolSize;
+    const elastic = maxPoolSize > start;
+    const wake = plan ? plan.wake : maxPoolSize;
     const host = createPoolHost<MongoClientLike>({
       open: async () => {
+        // Sockets open on demand up to maxPoolSize, and the driver closes them after maxIdleTimeMS,
+        // so the gate's limit (and the lease) decides how many exist. Its pool events give the
+        // real count per node, which the heartbeat reports so pool-0 counts draining sockets too.
         const client = new MongoClient(uri, edgeClientOptions({ ...clientOptions, maxPoolSize }));
+        rt.sockets.clear();
+        if (typeof client.on === 'function') {
+          client.on('connectionCreated', (e) => {
+            const at = String(e?.address ?? '');
+            rt.socketsKnown = true;
+            rt.sockets.set(at, (rt.sockets.get(at) ?? 0) + 1);
+          });
+          // The node refused a new socket (its connection limit, shared with other clients): hold this
+          // object at the sockets it has for a while instead of reading the failures as slowness.
+          client.on('connectionCheckOutFailed', (e) => {
+            if (e?.reason !== 'connectionError') return;
+            rt.refusals += 1;
+            rt.gate.holdAt(Math.max(1, rt.socketsKnown ? busiestNode(rt.sockets) : rt.gate.admission.inFlight - 1), REFUSAL_HOLD_MS);
+          });
+          client.on('connectionClosed', (e) => {
+            const at = String(e?.address ?? '');
+            const n = (rt.sockets.get(at) ?? 1) - 1;
+            if (n > 0) rt.sockets.set(at, n);
+            else rt.sockets.delete(at);
+          });
+        }
         await client.connect();
         return client;
       },
@@ -383,8 +490,12 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
         if (event.type === 'closed') onClosed?.(rt);
       },
     });
-    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: maxPoolSize, min: 1, max: maxPoolSize }, targetDelayMs });
-    const rt: Runtime = { host, gate, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, failures: 0, retryAt: 0, lastError: null } };
+    // Elastic: start at 8, grow ×1.5 per healthy second while calls wait for a slot, shrink ×0.75
+    // per second it uses under half, back off ×0.7 when MongoDB slows down or refuses.
+    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: start, min: 1, max: maxPoolSize, ...(elastic ? { burst: 0.5, shrink: 0.75, floor: start, demandCeiling: fairShare } : {}), ...(adaptiveOverrides ?? {}) }, targetDelayMs });
+    // Fail safe: until object 0 grants a lease, the object runs inside the wake reserve object 0 keeps for it.
+    if (leased) gate.capAt(wake);
+    const rt: Runtime = { host, gate, leased, elastic, start, wake, sockets: new Map(), socketsKnown: false, refusals: 0, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, leaseUntil: 0, failures: 0, retryAt: 0, lastError: null } };
     if (batch) {
       const windowMs = batch.windowMs ?? 2;
       const maxSize = batch.maxSize ?? 100;
@@ -402,7 +513,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     const ids = items.map((i) => i.id);
     const docs = await rt.host.run((client) =>
       rt.gate.run(lane, async () => {
-        const collection = client.db(db).collection(coll);
+        const collection = collectionOf(client, db, coll);
         const find = collection['find'] as (f: unknown, o?: unknown) => { toArray(): Promise<Array<Record<string, unknown>>> };
         return find.call(collection, { _id: { $in: ids } }, projection ? { projection } : undefined).toArray();
       })
@@ -419,7 +530,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     const failed = new Map<number, Error>();
     await rt.host.run((client) =>
       rt.gate.run(lane, async () => {
-        const collection = client.db(db).collection(coll);
+        const collection = collectionOf(client, db, coll);
         try {
           await (collection['insertMany'] as (d: unknown[], o: unknown) => Promise<unknown>).call(collection, docs, { ordered: false });
         } catch (error) {
@@ -458,10 +569,40 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   }
 
   /** Calls any method; applies a cursor chain; returns a cursor (raw) or the awaited result. */
+  /**
+   * Driver handles, cached per client: MongoClient.db() and Db.collection() build a new handle and
+   * re-resolve options on every call, which measured 10 % of an object's CPU per operation
+   * (bench/percall.mjs --mode driver, profile). Handles are immutable; sessions and options are still
+   * passed per operation, so semantics are unchanged. Bounded: 256 databases and 1,024 collections per
+   * client (cleared when exceeded); a closed client's entry goes with it (WeakMap). O(1).
+   */
+  const handles = new WeakMap<object, Map<string, { db: DbLike; colls: Map<string, CollectionLike> }>>();
+  function dbOf(client: MongoClientLike, name: string): { db: DbLike; colls: Map<string, CollectionLike> } {
+    let byDb = handles.get(client);
+    if (!byDb) handles.set(client, (byDb = new Map()));
+    let entry = byDb.get(name);
+    if (!entry) {
+      if (byDb.size >= 256) byDb.clear();
+      entry = { db: client.db(name), colls: new Map() };
+      byDb.set(name, entry);
+    }
+    return entry;
+  }
+  function collectionOf(client: MongoClientLike, db: string, coll: string): CollectionLike {
+    const entry = dbOf(client, db);
+    let c = entry.colls.get(coll);
+    if (!c) {
+      if (entry.colls.size >= 1024) entry.colls.clear();
+      c = entry.db.collection(coll);
+      entry.colls.set(coll, c);
+    }
+    return c;
+  }
+
   async function invoke(client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike | null): Promise<{ cursor: AsyncCursor } | { value: unknown }> {
     const op = String(call.op);
     if (!op || op.startsWith('_') || denied.has(op)) throw invalid(op === 'watch' ? 'watch (change streams) is not supported: it needs a connection that stays open; use a server or a container' : `${op} is not allowed`);
-    const target = call.target === 'db' ? (client.db(db) as unknown as CollectionLike) : client.db(db).collection(call.coll);
+    const target = call.target === 'db' ? (dbOf(client, db).db as unknown as CollectionLike) : collectionOf(client, db, call.coll);
     const method = target[op];
     if (typeof method !== 'function') throw invalid(`${call.target === 'db' ? 'db' : 'collection'}.${op} is not a method of this driver`);
     let result: unknown = method.apply(target, session ? withSession(op, args, session) : args);
@@ -527,7 +668,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   /** Runs a call inside a session's transaction; an idempotency key is checked and stored in it. */
   async function performKeyed(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike, deadline: number | null): Promise<unknown> {
     if (!call.idempotencyKey) return perform(client, db, call, args, session, deadline);
-    const store = client.db(db).collection(idempotencyCollection);
+    const store = collectionOf(client, db, idempotencyCollection);
     ensureTtl(rt, client, db);
     const prev = (await (store['findOne'] as (f: unknown, o: unknown) => Promise<unknown>).call(store, { _id: call.idempotencyKey }, { session })) as { result?: unknown } | null;
     if (prev) return codec.decode(storedPayload(prev.result));
@@ -540,7 +681,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   function ensureTtl(rt: Runtime, client: MongoClientLike, db: string): void {
     if (rt.ttlIndexed.has(db)) return;
     rt.ttlIndexed.add(db);
-    const store = client.db(db).collection(idempotencyCollection);
+    const store = collectionOf(client, db, idempotencyCollection);
     void (store['createIndex'] as (k: unknown, o: unknown) => Promise<unknown>).call(store, { at: 1 }, { expireAfterSeconds: idempotencyTtlSec }).catch(() => rt.ttlIndexed.delete(db));
   }
 
@@ -582,7 +723,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   /** A write that runs at most once per key: the key and the encoded result are stored in the same transaction. */
   async function idempotent(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[]): Promise<Payload> {
     if (typeof client.startSession !== 'function') throw invalid('idempotency keys need sessions (a replica set)');
-    const store = client.db(db).collection(idempotencyCollection);
+    const store = collectionOf(client, db, idempotencyCollection);
     ensureTtl(rt, client, db);
     const key = call.idempotencyKey as string;
     const session = client.startSession();
@@ -628,11 +769,17 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     return { id, projection: projection ?? null };
   }
 
-  function argsOf(call: OpCall): unknown[] {
+  /** Checks a call's shape (op, chain, collection) without decoding its payload. O(chain length). */
+  function checkCall(call: OpCall): void {
     if (!call || typeof call.op !== 'string' || !call.op) throw invalid('operation name required');
     if (call.op.startsWith('_') || denied.has(call.op)) throw invalid(call.op === 'watch' ? 'watch (change streams) is not supported: it needs a connection that stays open; use a server or a container' : `${call.op} is not allowed`);
     for (const [m] of call.chain ?? []) if (!CURSOR_METHODS.has(m)) throw invalid(`cursor.${m} is not allowed`);
     if (call.target !== 'db' && (typeof call.coll !== 'string' || !call.coll)) throw invalid('collection name required');
+  }
+
+  /** Checks the call, then decodes its arguments. O(payload). */
+  function argsOf(call: OpCall): unknown[] {
+    checkCall(call);
     const args = codec.decode(call.args);
     if (!Array.isArray(args)) throw invalid('arguments must be an array');
     return args;
@@ -658,7 +805,10 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     if (strictLanes.has(lane)) extra += Math.max(0, adminReserve);
     return { extra, cap };
   };
-  const gateOptions = (request: { wait?: boolean | undefined; budgetMs?: number | undefined }): AcquireOptions => ({ timeoutMs: request.budgetMs ?? 30_000, patient: request.wait === true });
+  const gateOptions = (request: { wait?: boolean | undefined; budgetMs?: number | undefined; maxQueueMs?: number | undefined }): AcquireOptions => ({
+    timeoutMs: Math.min(request.budgetMs ?? 30_000, typeof request.maxQueueMs === 'number' && request.maxQueueMs >= 0 ? request.maxQueueMs : Infinity),
+    patient: request.wait === true,
+  });
 
   const abortTx = async (h: Held<TxValue>): Promise<void> => {
     await h.value.session.abortTransaction?.();
@@ -685,10 +835,32 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private poolNs: NamespaceLike<unknown> | null | undefined = undefined;
     /** The pool table, hosted when this object is object 0 (or is sent heartbeats). */
     private table: CoordinatorTable | null = null;
+    /** POOL_CELLS as this object reads it: the budget split it plans and leases with. */
+    private readonly cells: number;
+    /** Experiment counters (instrument: true), per incarnation of this object. */
+    private readonly inst = instrument ? { isolate: (isolateTag ??= crypto.randomUUID().slice(0, 8)), incarnation: crypto.randomUUID().slice(0, 8), bornAt: Date.now(), calls: 0, ok: 0, refused: {} as Record<string, number>, failed: 0, beatsIn: 0, svc: new TraceHistogram(), svcOk: new TraceHistogram(), lag: new TraceHistogram(), lastCallAt: 0, maxActive: 0 } : null;
+    /** Event-loop lag sampler (instrument only): a 10 ms timer chain while calls arrive, stopped 2 s after the last. */
+    private lagTimer: ReturnType<typeof setTimeout> | null = null;
+
+    private sampleLag(): void {
+      const inst = this.inst;
+      if (!inst || this.lagTimer) return;
+      const tick = (): void => {
+        const due = Date.now() + 10;
+        this.lagTimer = setTimeout(() => {
+          inst.lag.record(Date.now() - due);
+          if (Date.now() - inst.lastCallAt < 2000) tick();
+          else this.lagTimer = null;
+        }, 10);
+        (this.lagTimer as { unref?: () => void } | null)?.unref?.(); // B7
+      };
+      tick();
+    }
 
     constructor(ctx: unknown, env: Env) {
       super(ctx, env);
       this.vars = env ?? {};
+      this.cells = readPoolConfig(this.vars).cells;
       this.storage = ((ctx as { storage?: StorageLike } | null)?.storage ?? null) as StorageLike | null;
       const wu = (ctx as { waitUntil?: (p: Promise<unknown>) => void } | null)?.waitUntil;
       this.keepAlive = typeof wu === 'function' ? wu.bind(ctx) : null;
@@ -730,14 +902,26 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     private beat(rt: Runtime, me: { pool: string; slot: number; base: string | null }): void {
       const c = rt.coord;
       const t = Date.now();
+      // Fail safe: a lease that was not renewed in time may already be granted to another object.
+      // Drop to the wake reserve (object 0 keeps it for objects it no longer hears from) until it answers again.
+      if (c.granted !== null && rt.leased && t >= c.leaseUntil) {
+        c.epoch = undefined;
+        c.granted = null;
+        rt.gate.capAt(rt.wake);
+      }
       if (c.running || t < c.retryAt || t - c.lastAt < beatMs) return;
       c.running = true;
       c.lastAt = t;
-      const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      const load = loadOf(rt);
       const key = me.base ?? me.pool;
+      // In connections (POOL_MAX_CONNECTIONS), an object costs its operation sockets plus the
+      // driver's 2 monitoring sockets on each node; Atlas limits connections per node.
+      const extra = rt.leased ? MONITOR_SOCKETS : 0;
+      const want = (rt.elastic ? rt.gate.adaptive.wanted() : rt.maxPoolSize) + extra;
+      const held = rt.leased && rt.socketsKnown ? busiestNode(rt.sockets) + extra : undefined;
       const work = whereAmI()
         .catch(() => null)
-        .then((colo) => this.coordTarget(me).coordBeat({ pool: key, slot: me.slot, load, want: rt.maxPoolSize, colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
+        .then((colo) => this.coordTarget(me).coordBeat({ pool: key, slot: me.slot, load, want, ...(held !== undefined ? { held } : {}), colo, ...(c.epoch !== undefined ? { epoch: c.epoch } : {}) }))
         .then(
           (reply) => {
             rt.peers.peers = Array.isArray(reply.peers) ? reply.peers : [];
@@ -745,7 +929,8 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
             if (reply.lease) {
               c.epoch = reply.lease.epoch;
               c.granted = reply.lease.granted;
-              rt.gate.capAt(Math.max(1, reply.lease.granted));
+              c.leaseUntil = t + leaseTtlMs;
+              rt.gate.capAt(Math.max(1, reply.lease.granted - extra));
             } else if (c.granted !== null) {
               c.epoch = undefined;
               c.granted = null;
@@ -775,6 +960,10 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       rt.coord.granted = null;
       rt.coord.lastAt = -Infinity;
       rt.peers.peers = [];
+      // The lease is returned: start over inside the wake reserve, so a reopened client never runs on
+      // a lease that object 0 may have given to someone else.
+      if (rt.leased) rt.gate.capAt(rt.wake);
+      if (rt.elastic) rt.gate.reset(rt.start);
       if (!coordOpts || !me) return;
       const work = Promise.resolve()
         .then(() => this.coordTarget(me).coordLeave(me.base ?? me.pool, me.slot, epoch))
@@ -786,6 +975,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
 
     /** A heartbeat from another object of this pool. O(P) for P objects. */
     async coordBeat(input: Beat): Promise<BeatReply> {
+      if (this.inst) this.inst.beatsIn += 1;
       return this.hosted().beat(input);
     }
 
@@ -806,7 +996,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     /** This object's load, plus object 0's view of the others while it is fresh. Sends a heartbeat when due. */
     private load(rt: Runtime | null): WireLoad {
       if (!rt) return { active: 0, limit: 1, queueMs: 0 };
-      const out: WireLoad = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      const out: WireLoad = loadOf(rt);
       if (this.me) {
         if (coordOpts) this.beat(rt, this.me);
         const age = Date.now() - rt.peers.readAt;
@@ -821,7 +1011,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     }
 
     /** Common entry: version, cluster, deadline. Returns the runtime, or a reply to send at once. */
-    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number; base?: string | undefined } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
+    private enter(request: { v: number; uri?: string | undefined; budgetMs?: number | undefined; db?: string | undefined; from?: { pool: string; slot: number; base?: string | undefined; cells?: number | undefined } | undefined }): { rt: Runtime } | { reply: ReturnType<MongoPoolObject['fail']> } {
       if (!request || typeof request.v !== 'number' || request.v < MIN_PROTOCOL_VERSION || request.v > PROTOCOL_VERSION) {
         return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeProtocolError', message: `protocol ${String(request?.v)} is not between ${MIN_PROTOCOL_VERSION} and ${PROTOCOL_VERSION}: deploy the Worker and the pool object together` }, load: this.load(null) } };
       }
@@ -832,12 +1022,38 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
         return { reply: this.fail(error, null) };
       }
       const from = request.from;
+      // The budget split comes from POOL_CELLS here; a Worker using another cell count would make the
+      // cells together pass POOL_MAX_CONNECTIONS, so it is refused, loudly, before anything runs.
+      if (from && from.cells !== undefined && from.cells !== this.cells) {
+        return { reply: { ok: false, busy: false, error: { name: 'MongoEdgeConfigError', message: `the Worker uses ${String(from.cells)} cells but the pool objects read POOL_CELLS=${this.cells}: pass ...readPoolConfig(env) to mongoEdge, or set POOL_CELLS for both` }, load: this.load(null) } };
+      }
       if (from && typeof from.pool === 'string' && Number.isInteger(from.slot) && from.slot >= 0) this.me ??= { pool: from.pool, slot: from.slot, base: typeof from.base === 'string' && from.base ? from.base : null };
       if (!((request.budgetMs ?? 30_000) > 0)) return { reply: { ok: false, busy: true, reason: 'deadline passed', retryAfterMs: 0, load: this.load(rt) } };
       return { rt };
     }
 
     async execute(request: OpRequest): Promise<OpReply> {
+      const inst = this.inst;
+      if (!inst) return this.executeInner(request);
+      const t0 = Date.now();
+      inst.calls += 1;
+      inst.lastCallAt = t0;
+      this.sampleLag();
+      const reply = await this.executeInner(request);
+      const svc = Date.now() - t0;
+      inst.svc.record(svc);
+      if (reply.ok) {
+        inst.ok += 1;
+        inst.svcOk.record(svc);
+      } else if (reply.busy) bump(inst.refused, reply.reason);
+      else inst.failed += 1;
+      const rt = this.runtimes.values().next().value as Runtime | undefined;
+      if (rt && rt.host.active > inst.maxActive) inst.maxActive = rt.host.active;
+      reply.load = { ...reply.load, svc };
+      return reply;
+    }
+
+    private async executeInner(request: OpRequest): Promise<OpReply> {
       const entered = this.enter(request);
       if ('reply' in entered) return entered.reply;
       const { rt } = entered;
@@ -847,10 +1063,14 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       try {
         const calls = request.calls;
         if (!Array.isArray(calls) || calls.length === 0) throw invalid('no operations');
-        const parsed = calls.map(argsOf);
-        // Admission and reservation in one synchronous step: refused here means nothing ran.
+        // Shape checks first (cheap, no payload decode), so an invalid request never opens a connection.
+        // Admission and reservation in one synchronous step: refused here means nothing ran. Arguments
+        // are decoded only once admitted: a refused call (49–63 % of delivered calls under overload in
+        // E1) costs O(1) on the object's single event loop instead of a full EJSON/BSON parse.
+        for (const call of calls) checkCall(call);
         const work = rt.host.tryRun(async (client) => {
-          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate !== false, deadline);
+          const parsed = calls.map(argsOf);
+          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate === true, deadline);
           return this.many(rt, client, request.db, calls, parsed, lane, wait, request.transaction === true, deadline);
         }, admitOptions(rt, request));
         if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: this.load(rt) };
@@ -1165,6 +1385,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           limit: rt.host.limit,
           maxPoolSize: rt.maxPoolSize,
           connection: rt.host.stats().connection,
+          connections: { open: rt.socketsKnown ? busiestNode(rt.sockets) : null, limit: rt.gate.admission.limit, wanted: rt.gate.adaptive.wanted(), elastic: rt.elastic, refusals: rt.refusals, held: rt.gate.held(), connectionErrors: rt.gate.connectionErrors },
           gate: rt.gate.stats(),
           consolidated: rt.flights.stats().shared,
           batched: {
@@ -1176,6 +1397,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           coordinator: coordOpts ? { granted: rt.coord.granted, degraded: rt.coord.failures > 0, error: rt.coord.lastError } : null,
         })),
         ...(this.table ? { pool: await this.table.stats() } : {}),
+        ...(this.inst ? { instrument: { ...this.inst, svc: this.inst.svc.toJSON(), svcOk: this.inst.svcOk.toJSON(), lag: this.inst.lag.toJSON(), opens: [...this.runtimes.values()].reduce((n, rt) => n + rt.host.stats().connection.opens, 0) } } : {}),
       };
     }
 

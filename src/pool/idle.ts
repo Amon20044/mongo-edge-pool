@@ -77,6 +77,7 @@ export function createIdleShutdown({
   function arm(): void {
     cancel();
     timer = setTimer(fire, Math.round(idleMs * (1 + jitterRatio * random())));
+    (timer as { unref?: () => void } | null)?.unref?.(); // B7: never keeps a Node process alive
   }
 
   async function fire(): Promise<void> {

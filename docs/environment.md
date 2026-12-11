@@ -26,7 +26,8 @@ items.
 | `POOL_OVERFLOW_ATTEMPTS`<br><small>Variable</small> | <span class="need opt">Optional</span> | `2` | Objects one query may try |
 | `POOL_BUSY_HINT_MS`<br><small>Variable</small> | <span class="need opt">Optional</span> | `2000` | How long a Worker skips a busy object |
 | `POOL_BUSY_RATIO`<br><small>Variable</small> | <span class="need opt">Optional</span> | `0.85` | Load at which an object counts as busy |
-| `POOL_MAX_CONNECTIONS`<br><small>Variable</small> | <span class="need opt">Optional</span> | unset (8 per object) | Your Atlas tier's limit, minus other apps. [Atlas limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/) |
+| `POOL_MAX_CONNECTIONS`<br><small>Variable</small> | <span class="need opt">Optional</span> | unset (8 per object) | Connections per node this app may use: your Atlas tier's limit minus headroom. [How](#optional-elastic-connections) |
+| `POOL_OBJECT_CONNECTIONS`<br><small>Variable</small> | <span class="need opt">Optional</span> | automatic | The most one object may open (its `maxPoolSize`). [How](#optional-elastic-connections) |
 | `POOL_REPLICA_MEMBERS`<br><small>Variable</small> | <span class="need opt">Optional</span> | `3` | Members in your replica set (Atlas: 3) |
 | `DB_GLOBAL_BUDGET`<br><small>Variable</small> | <span class="need opt">Optional</span> | `coordinator: { budget }` (none) | Operations all pool objects may run at once. [How](#optional-global-budget) |
 
@@ -150,32 +151,72 @@ All are read by `readPoolConfig(env)`. An invalid value falls back to its defaul
 
 | Variable | Default | Allowed | What it controls |
 |---|---|---|---|
-| `POOL_SIZE` | `4` | 1–64 | The most pool objects that may wake. A ceiling, not always-on servers. |
+| `POOL_SIZE` | `4` | 1–64 | The most pool objects that may wake in each cell. A ceiling, not always-on servers. |
+| `POOL_CELLS` | `1` | 1–64 | Cells of `POOL_SIZE` objects. Each cell has its own coordinator and an equal share of `POOL_MAX_CONNECTIONS`. Traffic fills cell 0 first, so a quiet app still wakes one object. |
 | `POOL_IDLE_MS` | `60000` | 1000–900000 | Quiet time before an object closes its connection and can hibernate. |
 | `POOL_MAX_INFLIGHT` | `64` | 1–4096 | Requests one object runs at once before refusing (the Worker then overflows). |
 | `POOL_OVERFLOW_ATTEMPTS` | `2` | 1–64 | Objects one query may try. Capped at `POOL_SIZE`. |
 | `POOL_BUSY_HINT_MS` | `2000` | 100–60000 | How long a Worker isolate skips an object that said it was busy. |
 | `POOL_BUSY_RATIO` | `0.85` | 0.1–1 | Load at which an object counts as busy. |
 
-## Optional: connection budget
+## Optional: elastic connections
 
-Set these to size each object's MongoDB connection pool from your cluster's limit instead of the
-default of 8 connections per object.
+Set `POOL_MAX_CONNECTIONS` and each object's MongoDB connections grow and shrink with its load,
+while the whole pool stays inside your cluster's connection limit. Without it, every object keeps
+the default of up to 8 connections.
 
 | Variable | Default | Where to find the value |
 |---|---|---|
-| `POOL_MAX_CONNECTIONS` | `0` (unset: `maxPoolSize` 8) | Your Atlas tier's connection limit ([Atlas limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/), for example 1,500 on M10), minus what other apps and scripts use. |
-| `POOL_REPLICA_MEMBERS` | `3` | Members of your replica set. Atlas clusters have 3 unless you added more. The driver opens 2 monitoring connections to each. |
+| `POOL_MAX_CONNECTIONS` | `0` (unset: up to 8 per object) | Connections **per node** this app may use. Start from your tier's limit (below), leave headroom for other apps, scripts, the Atlas UI and deploys, and set about 80% of what is left. |
+| `POOL_RESERVE_CONNECTIONS` | automatic: 5% of `POOL_MAX_CONNECTIONS`, at least 4 | Connections per node the pool never leases, kept for everything else that connects to the same nodes (other apps, shells, monitoring, replication, Atlas). `pool-0` leases only `(POOL_MAX_CONNECTIONS − reserve) ÷ POOL_CELLS`. Set it to what your other clients actually hold at peak; `0` leases the whole budget. If the node still refuses a connection, the object holds at the sockets it has for 15 s instead of backing off. |
+| `POOL_OBJECT_CONNECTIONS` | automatic: half of `POOL_MAX_CONNECTIONS` minus 2, between 8 and 100 | The most one object may ever open (the driver's `maxPoolSize`). Lower it to keep one object from taking a large share. |
+| `POOL_SIZE` | `4` | Must match the pool size your Worker uses: `pool-0` keeps room for every object that may wake. |
+| `POOL_CELLS` | `1` | Must match the Worker (pass `...readPoolConfig(env)` to `mongoEdge`); pool objects refuse a Worker with another cell count. Each cell gets `POOL_MAX_CONNECTIONS ÷ POOL_CELLS`, so make that at least what one cell's busy objects need. A change converges within one lease TTL (30 s), like any budget change. |
+| `POOL_REPLICA_MEMBERS` | `3` | Members of your replica set. Used for the share an object may use before `pool-0` answers. |
 
-MEP then sets `maxPoolSize = ⌊POOL_MAX_CONNECTIONS ÷ (2 × (POOL_SIZE + 1))⌋ − 2 × POOL_REPLICA_MEMBERS`,
-counting one named object and a second copy of the pool during a deploy. See
-[`planConnections`](algorithms.md#global-coordination-optional).
+Atlas limits connections per node, by tier ([Atlas limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/#connection-limits-and-cluster-tier)):
+
+| Tier | Connections per node | Example `POOL_MAX_CONNECTIONS` (one app) |
+|---|---|---|
+| Free, Flex | 500 | `400` |
+| M10 | 1,500 | `1200` |
+| M20, M30 | 3,000 | `2400` |
+| M40 | 6,000 | `4800` |
+| M50 | 16,000 | `12800` |
+| M60 | 32,000 | `25600` |
+
+How it works:
+
+- **Grow only when MongoDB is healthy.** An object starts at a small share (at most 8). Each second
+  in which calls waited for a connection and MongoDB's p90 latency stayed near its best, the limit
+  grows by half (8, 12, 18, 27, …). When latency rises or MongoDB refuses work, it drops by 30% at
+  once and does not grow again for 5 s. When it uses less than half for a second, it shrinks by a
+  quarter, never below its starting share.
+- **Leases from `pool-0`.** Every heartbeat (at most one per second) asks `pool-0` for the
+  connections the object wants. `pool-0` counts each awake object as the most of its lease, the
+  sockets the driver really has open (from its `connectionCreated` and `connectionClosed` events),
+  and its starting share, plus 2 monitoring sockets each. It keeps a starting share free for every
+  object that is asleep. It grants only from what is left, and shares the budget fairly when
+  objects want more than there is.
+- **Sockets follow the limit.** The driver opens sockets only when needed, at most 2 at a time,
+  and closes a socket after it has been idle for 20 s. Sockets above a smaller lease still count
+  until they close.
+- **Fails safe.** If an object cannot reach `pool-0`, it keeps its lease until the lease would have
+  expired (30 s), then drops back to its starting share, which `pool-0` keeps free for it. A
+  restarted `pool-0` counts every stored lease for one more lease period.
+
+Watch it in `stats()`: `clusters[0].connections` shows `{ open, limit, wanted, elastic }`, and on
+`pool-0`, `pool.unit` is `'connections'`.
+
+Without coordination (`coordinator: false`), MEP splits the budget statically instead:
+`maxPoolSize = ⌊POOL_MAX_CONNECTIONS ÷ (2 × (POOL_SIZE + 1))⌋ − 2 × POOL_REPLICA_MEMBERS`, as
+[`planConnections`](algorithms.md#global-budget-and-lower-level-coordination) computes.
 
 ## Optional: global budget
 
 | Variable | Default | What it controls |
 |---|---|---|
-| `DB_GLOBAL_BUDGET` | `defineMongoObject({ coordinator: { budget } })` (none) | Operations every pool object together may run at once. `pool-0` splits it as leases; each object's gate is capped at its lease. Set it to your cluster's comfortable concurrency, for example a third of its connection limit. Unset: no budget. |
+| `DB_GLOBAL_BUDGET` | `defineMongoObject({ coordinator: { budget } })` (none) | Operations every pool object together may run at once. `pool-0` splits it as leases; each object's gate is capped at its lease. Set it to your cluster's comfortable concurrency, for example a third of its connection limit. Unset: no budget. `POOL_MAX_CONNECTIONS` takes precedence and counts connections instead. |
 
 ## Using another prefix
 
@@ -201,7 +242,7 @@ mongoEdge({ pool: env.ORDERS_POOL, uri: env.ORDERS_URI, ...readPoolConfig(env, {
   "vars": {
     "POOL_LOCATION": "weur",
     "POOL_SIZE": "4",
-    "POOL_MAX_CONNECTIONS": "600"
+    "POOL_MAX_CONNECTIONS": "1200"
   }
   // Secret (not here): npx wrangler secret put MONGODB_URI
 }

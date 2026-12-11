@@ -64,7 +64,10 @@ limit) and by the call's deadline.
 | Micro-batching | `findOne({ _id })` calls in a short window become one `$in` query; `insertOne` calls become one unordered `insertMany`. | O(1) add, O(b) flush | O(b) |
 | Priority admission | Lanes with strict priority for admin, deficit round robin by weight for the rest, reserved slots (never the last one), and aging so no lane starves. | O(L) per operation | O(L + W) |
 | CoDel-style queue control | If even the shortest wait in a 100 ms interval exceeded the target, a standing queue exists: refuse new arrivals at once so the Worker overflows them. | O(1) | O(1) |
-| AIMD adaptive limit | Grow the concurrency limit by 1 while latency is healthy; multiply by 0.7 on overload. p90 by quickselect, not sorting. | amortized O(1); O(n) per window | O(n) |
+| AIMD adaptive limit | Grow the concurrency limit by 1 while latency is healthy; multiply by 0.7 on overload (p90 above 2 × the best recent latency + 5 ms, or an overload error), then hold for 5 s. p90 by quickselect, not sorting. Fullness is measured against what the lane may use, so the admin reserve does not hide a full limit. | amortized O(1); O(n) per window | O(n) |
+| Elastic connections | With `POOL_MAX_CONNECTIONS`: while calls wait and latency is healthy, grow straight to the measured demand (in flight + waiting), capped at the object's fair share of the leasable budget, then × 1.5 per window; under half used, shrink × 0.75, never below the starting share or 1.5 × what was used. The limit it would take is what the object asks `pool-0` for. A connection refusal (`isConnectionError`) is not a latency sample: it holds the object at its open sockets for 15 s (`Gate.holdAt`). | O(1) | O(1) |
+| Queue time | A call waits for admission at most `min(budgetMs, maxQueueMs)` (the client's `queueMs`); past it the object refuses and nothing ran. The host wait queue is a FIFO with lazy deletion: O(1) amortized per grant and per timeout. | O(1) | O(waiters) |
+| Socket count from driver events | `connectionCreated` and `connectionClosed` (CMAP) update a count per node; the heartbeat reports the busiest node, since Atlas limits connections per node. | O(1) per event, O(nodes) per heartbeat | O(nodes) |
 | Token buckets with borrowing | Operations-per-second budget shared by lanes; idle lanes' tokens go to a spare pool. | O(L) | O(L) |
 
 ## In `pool-0` (pool coordination)
@@ -72,8 +75,18 @@ limit) and by the call's deadline.
 | Algorithm | What it decides | Time | Memory |
 |---|---|---|---|
 | Pool table | One row per active object (load, location, lease), in memory; a heartbeat updates its row and reads the others still fresh (5 s). | O(P) per heartbeat | O(P) |
-| Lease grant on heartbeat | With a budget, a heartbeat renews the object's lease (same epoch) or grants a new one; leases are stored on grant and release, not on renewal. | O(log E) | O(E) |
-| Fail open | A pool object that cannot reach `pool-0` keeps its last lease and peers, and backs off; queries never wait for it. | O(1) | O(1) |
+| Lease grant on heartbeat | With a budget, a heartbeat renews the object's lease (same epoch) or grants a new one; leases are stored on grant and release, not on renewal. A drop of less than 20% is not a new lease while the pool is not contended, so a steady pool writes nothing. | O(log E) | O(E) |
+| Max-min fair share | When the objects want more than the budget, water-filling: the smallest wants are met in full, the rest split what is left equally. | O(P log P) | O(P) |
+| Connection accounting | Each other awake object costs max(lease, sockets it reported open, starting share); each object of `POOL_SIZE` that is asleep costs its starting share, because it may wake and open that much before its first lease. A grant comes only from what is left and is at least a starting share when that fits, so by induction the connections open on a node never exceed the budget. | O(P) | O(P) |
+| Fail safe | A pool object that cannot reach `pool-0` keeps serving on its last lease and peers, and backs off; queries never wait for it. In connections, when its lease would have expired it drops to its starting share, which `pool-0` keeps free for objects it no longer hears from. A restarted `pool-0` counts every stored lease for one more TTL. | O(1) | O(1) |
+
+## Cells (POOL_CELLS)
+
+| Algorithm | What it decides | Time | Memory |
+|---|---|---|---|
+| Cell numbering | Object `index` lives in cell `⌊index ÷ POOL_SIZE⌋` at slot `index mod POOL_SIZE`. Cell 0 keeps the names objects had before cells, so an upgrade keeps their state. | O(1) | O(1) |
+| Fill first across cells | The Worker routes over every object of every cell with the same overflow router, so cell 1 gets traffic only when the objects of cell 0 are busy; a quiet app wakes one object. | O(cells × POOL_SIZE) per request, at most 4,096 | O(cells × POOL_SIZE) |
+| Budget split | Each cell's object 0 runs the pool table for its cell with `⌊POOL_MAX_CONNECTIONS ÷ POOL_CELLS⌋`; inside a cell the connection accounting above applies, so the cells together never exceed the budget. Pool objects refuse a Worker whose cell count differs from theirs. | O(1) | O(1) |
 
 ## Global budget and lower-level coordination
 
@@ -108,6 +121,7 @@ problem setter would try.
 | Weighted round robin | Loads 0.6, 0.7, 0.8 give exactly 400 : 300 : 200 of 900 calls; the most loaded object never twice in a row. |
 | Router fuzz | 200 random pools × 100 random steps (loads, refusals, peers, merges, time): `order()` is always a permutation of every object. |
 | Pool budget in `pool-0` | 2,000 random heartbeats, renewals and leaves over 10 objects: granted ≤ budget after every step; a restart restores leases without double grants. |
+| Elastic connections | 8 seeds × 6,000 random wakes, heartbeats, demand changes, drains and sleeps over 6 objects, with sockets that open up to the lease and close only when idle: the connections open on a node stay ≤ `POOL_MAX_CONNECTIONS` after every step, and every object ends within 25% of its fair share. Removing the sleepers' reserve or the count of draining sockets makes it fail. Against a real server, the count the object reports from driver events is within 1 of the server's own (`$currentOp`), and the server never sees more than the budget. |
 | Waiting under load | Real MongoDB in workerd: 8 parallel invocations × 100 calls on 3 objects, repeated: every call served, none refused, every acknowledged write stored exactly once. |
 | Transactions | 20–30 concurrent read-modify-write transactions on one document against a real replica set: no lost update. |
 | Idempotency | 20 simultaneous sends with one key against a real replica set: one write, one result. |

@@ -27,7 +27,9 @@ export const WAIT_HEADER = 'x-edge-pool-wait';
 export interface Load {
   active: number;
   limit: number;
-  /** Smoothed time requests waited in the object's queue, in ms, when it reports one. */
+  /** Requests delivered to the object over the last second. */
+  rps?: number | undefined;
+  /** Time spent waiting in the object's queue, in ms, when it reports one. */
   queueMs?: number | undefined;
 }
 
@@ -36,21 +38,25 @@ export interface Load {
  * malformed. O(1).
  */
 export function parseLoad(value: string | null | undefined): Load | null {
-  const match = /^(\d+)\/(\d+)(?:;q=(\d+(?:\.\d+)?))?$/.exec(String(value ?? ''));
+  const match = /^(\d+)\/(\d+)(?:;q=(\d+(?:\.\d+)?))?(?:;r=(\d+))?$/.exec(String(value ?? ''));
   if (!match) return null;
   const limit = Number(match[2]);
   if (!(limit > 0)) return null;
   const load: Load = { active: Number(match[1]), limit };
   if (match[3] !== undefined) load.queueMs = Number(match[3]);
+  if (match[4] !== undefined) load.rps = Number(match[4]);
   return load;
 }
 
 /** Formats a load for {@link LOAD_HEADER}. O(1). */
-export function formatLoad({ active, limit, queueMs }: Load): string {
-  return queueMs !== undefined && queueMs > 0 ? `${active}/${limit};q=${Math.round(queueMs * 10) / 10}` : `${active}/${limit}`;
+export function formatLoad({ active, limit, queueMs, rps }: Load): string {
+  const value = queueMs !== undefined && queueMs > 0 ? `${active}/${limit};q=${Math.round(queueMs * 10) / 10}` : `${active}/${limit}`;
+  return rps === undefined ? value : `${value};r=${rps}`;
 }
 
 export interface OverflowRouterOptions {
+  /** Optional target for delivered requests/s per object, independent of concurrency. */
+  objectMaxRps?: number | undefined;
   /** Objects in the pool. */
   size: number;
   /** Load at which an object stops taking new requests from this isolate. Default 0.85. */
@@ -93,6 +99,8 @@ export interface OverflowRouter {
    * O(size + b log b) for b busy objects; size is at most 64.
    */
   order(): number[];
+  /** Handler path only. The first destination and at most one safe spill target. */
+  pickPair?(): number[];
   /**
    * Learns from an object's response. Returns true when the object refused the request before
    * running it, so the caller may try another object. O(1).
@@ -123,8 +131,9 @@ export interface OverflowRouter {
 /**
  * Remembers, per Worker isolate, which objects said they are busy. Memory O(size).
  */
-export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000, queueTargetMs = 25, warmRatio = 0.6, warmTtlMs = 10_000, retryBudget = {}, rampRatio = 0.6, freshMs = 5000, now = () => Date.now() }: OverflowRouterOptions): OverflowRouter {
+export function createOverflowRouter({ size, objectMaxRps, busyRatio = 0.85, hintTtlMs = 2000, queueTargetMs = 25, warmRatio = 0.6, warmTtlMs = 10_000, retryBudget = {}, rampRatio = 0.6, freshMs = 5000, now = () => Date.now() }: OverflowRouterOptions): OverflowRouter {
   if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
+  if (objectMaxRps !== undefined && !(Number.isFinite(objectMaxRps) && objectMaxRps > 0)) throw new RangeError('invalid objectMaxRps');
   const busyUntil = new Map<number, number>(); // object index → time its busy hint expires
   const warmedAt = new Map<number, number>(); // object index → when a warm-up was last suggested
   const budget = retryBudget === false ? null : new RetryBudget({ ...retryBudget, now });
@@ -136,14 +145,66 @@ export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000,
   let rotation = 0;
   const rampSpan = Math.max(1e-9, busyRatio - rampRatio);
 
+  // The handler router only considers a hot prefix. No timer or cross-object RPC.
+  let width = 1;
+  let lastPressure = -Infinity;
+  let lastRequest = -Infinity;
+  function pickPair(): number[] {
+    const t = now();
+    if (t - lastRequest > Math.max(freshMs, hintTtlMs)) width = 1;
+    else if (width > 1 && t - lastPressure >= hintTtlMs) {
+      width--;
+      lastPressure = t;
+    }
+    lastRequest = t;
+    const busy = (i: number): boolean => (busyUntil.get(i) ?? 0) > t;
+    const load = (i: number): number => t - seenAt[i]! > freshMs ? 0 : ratioOf[i]!;
+    // Keep the low-load ramp instead of waking every object on the first sample.
+    if (width === 1 && size > 1 && !busy(0) && !busy(1)) {
+      const r = load(0);
+      if (r >= rampRatio && r < busyRatio) {
+        credit[0] = credit[0]! + (r - rampRatio) / rampSpan;
+        if (credit[0]! >= 1) {
+          credit[0] = credit[0]! - 1;
+          return [1, 0];
+        }
+      }
+      return [0, 1];
+    }
+    // Two distinct samples. Probe forward past busy hints only when necessary.
+    const available = (start: number, except: number): number => {
+      for (let offset = 0; offset < width; offset++) {
+        const i = (start + offset) % width;
+        if (i !== except && !busy(i)) return i;
+      }
+      return -1;
+    };
+    const a = available(Math.floor(Math.random() * width), -1);
+    const b = available(Math.floor(Math.random() * width), a);
+    if (b >= 0) return load(a) <= load(b) ? [a, b] : [b, a];
+    // The next cold slot is only used on refusal or when the prefix is full.
+    for (let i = width; i < size; i++) {
+      if (busy(i)) continue;
+      if (a >= 0) return [a, i];
+      width = i + 1;
+      lastPressure = t;
+      return [i];
+    }
+    return [a >= 0 ? a : (rotation = (rotation + 1) % size)];
+  }
+
   function observeLoad(index: number, load: Load | null, refused: boolean): Observation {
     const t = now();
-    const ratio = load ? load.active / load.limit : 0;
+    const ratio = load ? Math.max(load.active / load.limit, objectMaxRps ? busyRatio * (load.rps ?? 0) / objectMaxRps : 0) : 0;
     if (index >= 0 && index < size) {
       ratioOf[index] = refused ? 1 : ratio;
       seenAt[index] = t;
     }
     const queued = load?.queueMs !== undefined && load.queueMs > queueTargetMs;
+    if (objectMaxRps && index >= width - 1 && index < size) {
+      if (refused || ratio >= busyRatio || queued) width = Math.min(size, index + 2);
+      if (refused || ratio >= 0.2 || queued) lastPressure = t;
+    }
     if (refused || ratio >= busyRatio || queued) busyUntil.set(index, t + hintTtlMs);
     else busyUntil.delete(index);
     let warm: number | null = null;
@@ -209,8 +270,9 @@ export function createOverflowRouter({ size, busyRatio = 0.85, hintTtlMs = 2000,
   return {
     size,
     order,
+    ...(objectMaxRps ? { pickPair } : {}),
     observe(index, response) {
-      return observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), response.headers.get(BUSY_HEADER) === '1').refused;
+      return observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), response.status === 503 && response.headers.get(BUSY_HEADER) === '1').refused;
     },
     observeLoad,
     onRequest() {
@@ -273,17 +335,21 @@ export function busyResponse({ active, limit, requestId = null, body }: BusyResp
 }
 
 /** A copy of `response` carrying the object's load, for the router. */
-export function withLoad(response: Response, active: number, limit: number): Response {
+export function withLoad(response: Response, active: number, limit: number, rps?: number, queueMs?: number): Response {
   const headers = new Headers(response.headers);
-  headers.set(LOAD_HEADER, `${active}/${limit}`);
+  // Only admission can declare that the handler never ran.
+  headers.delete(BUSY_HEADER);
+  headers.delete(WAIT_HEADER);
+  headers.set(LOAD_HEADER, formatLoad({ active, limit, rps, queueMs }));
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 /** Removes the pool's internal headers before a response leaves the Worker. */
 export function stripPoolHeaders(response: Response): Response {
-  if (!response.headers.has(LOAD_HEADER) && !response.headers.has(BUSY_HEADER)) return response;
+  if (!response.headers.has(LOAD_HEADER) && !response.headers.has(BUSY_HEADER) && !response.headers.has(WAIT_HEADER)) return response;
   const headers = new Headers(response.headers);
   headers.delete(LOAD_HEADER);
+  headers.delete(WAIT_HEADER);
   headers.delete(BUSY_HEADER);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
@@ -297,11 +363,11 @@ export interface RouteOptions {
   router: OverflowRouter;
   /** The object at a pool index. */
   stub: (index: number) => FetchTarget;
-  /** Objects one request may try. Default 2. */
+  /** One or two attempts including any wait. Default 2. */
   maxAttempts?: number | undefined;
   /** Called with an object index worth waking ahead of need (see `warmRatio`). */
   onWarm?: ((index: number) => void) | undefined;
-  /** When every object tried refused, send once more, marked to wait in that object's queue. Default true. */
+  /** Allow queueing on the final attempt, within maxAttempts. Default true. */
   waitWhenFull?: boolean | undefined;
   /** How long that request may wait in the object's queue, in ms. Default 10000. */
   waitMs?: number | undefined;
@@ -315,7 +381,7 @@ export interface RouteOptions {
 }
 
 /**
- * Sends a request through the pool: up to `maxAttempts` objects, moving on only when an object
+ * Sends a request through the pool: up to `maxAttempts` objects (at most 2), moving on only when an object
  * refused it before running it. The body is read once, so a refused write is sent again unchanged.
  * Adds `Server-Timing: edge;dur=…;desc="pool-<i>"` (and `overflow;desc="<attempts>"`).
  *
@@ -323,53 +389,34 @@ export interface RouteOptions {
  */
 export async function routeWithOverflow(request: Request, { router, stub, maxAttempts = 2, onWarm, waitWhenFull = true, waitMs = 10_000, maxBufferBytes = 1024 * 1024, label = (i) => `pool-${i}` }: RouteOptions): Promise<Response> {
   const started = startClock();
+  if (request.signal.aborted) throw request.signal.reason;
   router.onRequest();
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD' && request.body !== null;
-  const length = Number(request.headers.get('content-length'));
-  const replayable = !hasBody || (Number.isFinite(length) && length >= 0 && length <= maxBufferBytes);
-  const order = router.order().slice(0, Math.max(1, maxAttempts));
-  const make = (body: ArrayBuffer | null, wait: boolean): Request => {
-    if (!wait && !body) return request;
+  const length = Number(request.headers.get('content-length') ?? NaN);
+  const replayable = !hasBody || (Number.isSafeInteger(length) && length > 0 && length <= maxBufferBytes);
+  // All known busy, a streamed body or a single shard: make one queueable attempt.
+  const candidates = router.pickPair?.() ?? router.order().slice(0, router.snapshot().length >= router.size ? 1 : 2);
+  const order = candidates.slice(0, replayable && maxAttempts > 1 ? 2 : 1);
+  const body = hasBody && order.length > 1 ? await request.arrayBuffer() : null;
+  for (const [i, index] of order.entries()) {
+    if (request.signal.aborted) throw request.signal.reason;
+    const wait = waitWhenFull && i === order.length - 1;
     const headers = new Headers(request.headers);
+    headers.delete(WAIT_HEADER);
+    headers.delete(BUSY_HEADER);
+    headers.delete(LOAD_HEADER);
     if (wait) headers.set(WAIT_HEADER, String(waitMs));
-    return body ? new Request(request, { headers, body }) : new Request(request, { headers });
-  };
-  const send = async (index: number, attempt: Request): Promise<{ response: Response; refused: boolean }> => {
+    const attempt = new Request(request, body ? { headers, body } : { headers });
+    // A transport exception, reset, or ordinary 503 is never proof of non-execution.
     const response = await stub(index).fetch(attempt);
-    const seen = router.observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), response.headers.get(BUSY_HEADER) === '1');
+    const refused = response.status === 503 && response.headers.get(BUSY_HEADER) === '1';
+    const seen = router.observeLoad(index, parseLoad(response.headers.get(LOAD_HEADER)), refused);
     if (seen.warm !== null) onWarm?.(seen.warm);
-    return { response, refused: seen.refused };
-  };
-  const done = (response: Response, index: number, attempts: number, waited: boolean): Response =>
-    withServerTiming(stripPoolHeaders(response), [`edge;dur=${elapsed(started)};desc="${label(index)}"`, attempts > 1 ? `overflow;desc="${attempts}"` : null, waited ? 'wait' : null]);
-
-  // A large or streamed body cannot be sent twice: one object, allowed to wait for a slot.
-  if (!replayable) {
-    const index = order[0] ?? 0;
-    const { response } = await send(index, make(null, waitWhenFull));
-    return done(response, index, 1, waitWhenFull);
+    if (refused && i + 1 < order.length && router.allowRetry()) {
+      await response.body?.cancel();
+      continue;
+    }
+    return withServerTiming(stripPoolHeaders(response), [`edge;dur=${elapsed(started)};desc="${label(index)}"`, i ? 'overflow;desc="2"' : null, wait ? 'wait' : null]);
   }
-  const body = hasBody && (order.length > 1 || waitWhenFull) ? await request.arrayBuffer() : null;
-  let last: Response | null = null;
-  let lastIndex = order[0] ?? 0;
-  let attempts = 0;
-  for (const index of order) {
-    attempts += 1;
-    const { response, refused } = await send(index, make(body, false));
-    lastIndex = index;
-    last = response;
-    if (!refused) return done(response, index, attempts, false);
-    // A retry is safe (nothing ran) but not free: when every object is full, the budget stops
-    // retries from multiplying the load.
-    if (attempts >= order.length || !router.allowRetry()) break;
-    await response.body?.cancel();
-  }
-  if (waitWhenFull) {
-    // Every object tried was full: queue on the next object in rotation instead of failing.
-    await last?.body?.cancel();
-    const index = router.order()[0] ?? lastIndex;
-    const { response } = await send(index, make(body, true));
-    return done(response, index, attempts + 1, true);
-  }
-  return done(last as Response, lastIndex, attempts, false);
+  throw new Error('empty pool order');
 }

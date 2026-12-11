@@ -7,11 +7,18 @@
  * - Per window (`windowMs` or `minSamples`), the controller compares the window's latency (p90)
  *   with a slowly moving baseline (the best recent latency, decaying upward so it can follow a
  *   database that got slower for good):
- *     overload errors, or p90 > baseline * tolerance  → decrease: limit * backoff (multiplicative)
+ *     overload errors, or p90 > baseline × tolerance + slackMs → decrease: limit * backoff (multiplicative)
  *     healthy and the limit was actually used         → increase: limit + step (additive)
  *     otherwise                                        → hold
  * - After a decrease it waits `cooldownMs` before it may increase again (hysteresis), and the limit
  *   always stays within [min, max]. It never grows while traffic is too low to have tested it.
+ * - Elastic mode (`burst`, `shrink`): a healthy window in which work waited for a slot grows the limit
+ *   multiplicatively (× (1 + burst)), like slow start, so a busy executor reaches the connections it
+ *   needs in a few windows instead of one step a window. A healthy window that used less than half
+ *   the limit shrinks it (× shrink, never below 1.5 × what it used), so idle connections go back to
+ *   the shared budget. `wanted()` is the limit it would take if its ceiling allowed: what a lease asks
+ *   for. `capAt()` moves the ceiling (a lease) within [min, hardMax], and a larger lease is used at
+ *   once while work is waiting.
  *
  * Complexity: observe() is amortized O(1); each window costs expected O(n) for its n samples: the
  * p90 by quickselect, not a sort (which would be O(n log n)), and the minimum in one pass. Memory O(n).
@@ -22,6 +29,13 @@ import { quantile } from '../core/select.js';
 export interface AdaptiveLimitOptions {
   /** Starting limit. Default 8. */
   initial?: number | undefined;
+  /**
+   * Elastic growth goes straight to the measured demand (in flight + waiting) under pressure, up to
+   * `demandCeiling`; past it, ×(1 + burst) per window as before. Default true.
+   */
+  growToDemand?: boolean | undefined;
+  /** Highest limit one jump to demand may reach (an executor's fair share of a shared budget). Default: max. */
+  demandCeiling?: number | undefined;
   /** Lowest limit. Default 1. */
   min?: number | undefined;
   /** Highest limit. Default 64. */
@@ -30,8 +44,16 @@ export interface AdaptiveLimitOptions {
   step?: number | undefined;
   /** Multiplicative decrease factor. Default 0.7. */
   backoff?: number | undefined;
+  /** Elastic growth: a healthy window with work waiting multiplies the limit by 1 + burst. Default 0 (additive only). */
+  burst?: number | undefined;
+  /** Elastic release: a healthy window that used under half the limit multiplies it by this. Default 1 (never shrinks). */
+  shrink?: number | undefined;
+  /** Elastic release never shrinks the limit below this (backoff on overload still may, down to min). Default min. */
+  floor?: number | undefined;
   /** p90 may reach baseline × tolerance before it counts as overload. Default 2. */
   tolerance?: number | undefined;
+  /** And baseline × tolerance + slackMs: differences of a few ms are timer and network noise. Default 5. */
+  slackMs?: number | undefined;
   /** Window length, in ms. Default 1000. */
   windowMs?: number | undefined;
   /** A window also closes after this many samples. Default 20. */
@@ -52,17 +74,32 @@ export interface AdaptiveSample {
   overloaded?: boolean | undefined;
   /** Operations running when it started. */
   inFlight?: number | undefined;
+  /** Operations waiting for a slot when it finished. */
+  waiting?: number | undefined;
 }
 
 export class AdaptiveLimit {
   /** The current limit. */
   limit: number;
   min: number;
-  /** The highest limit; a lease may lower it at run time. */
+  /** The highest limit now; a lease moves it within [min, hardMax]. */
   max: number;
+  /** The highest limit any lease may allow (the executor's own ceiling, such as maxPoolSize). */
+  readonly hardMax: number;
   private readonly step: number;
   private readonly backoff: number;
+  private readonly burst: number;
+  private readonly shrink: number;
+  private readonly floor: number;
+  private readonly growToDemand: boolean;
+  private readonly demandCeiling: number;
+  /** The last window had work waiting while the limit was full and latency was healthy. */
+  private pressure = false;
+  private peakWaiting = 0;
+  /** In flight plus waiting at the last window's peak, when it was under pressure: the demand to grow to. */
+  private demand = 0;
   private readonly tolerance: number;
+  private readonly slackMs: number;
   private readonly windowMs: number;
   private readonly minSamples: number;
   private readonly cooldownMs: number;
@@ -76,13 +113,20 @@ export class AdaptiveLimit {
   private baseline: number | null = null;
   private lastDecrease = -Infinity;
 
-  constructor({ initial = 8, min = 1, max = 64, step = 1, backoff = 0.7, tolerance = 2, windowMs = 1000, minSamples = 20, cooldownMs = 5000, baselineDecay = 0.02, onChange = null, now = () => Date.now() }: AdaptiveLimitOptions = {}) {
+  constructor({ initial = 8, min = 1, max = 64, step = 1, backoff = 0.7, burst = 0, shrink = 1, floor, tolerance = 2, slackMs = 5, windowMs = 1000, minSamples = 20, cooldownMs = 5000, baselineDecay = 0.02, growToDemand = true, demandCeiling = Infinity, onChange = null, now = () => Date.now() }: AdaptiveLimitOptions = {}) {
+    this.growToDemand = growToDemand;
+    this.demandCeiling = Math.max(1, demandCeiling);
     if (!(min >= 1 && max >= min)) throw new Error('need 1 <= min <= max');
     this.min = min;
     this.max = max;
+    this.hardMax = max;
     this.step = step;
     this.backoff = backoff;
+    this.burst = Math.max(0, burst);
+    this.shrink = Math.min(1, Math.max(0.1, shrink));
+    this.floor = Math.min(max, Math.max(min, Math.floor(floor ?? min)));
     this.tolerance = tolerance;
+    this.slackMs = Math.max(0, slackMs);
     this.windowMs = windowMs;
     this.minSamples = minSamples;
     this.cooldownMs = cooldownMs;
@@ -93,17 +137,44 @@ export class AdaptiveLimit {
     this.windowStart = now();
   }
 
-  /** Lowers the ceiling, and the current limit with it (a smaller lease). O(1). */
+  /**
+   * Moves the ceiling to `max` within [min, hardMax] (a lease). A lower ceiling lowers the limit with
+   * it; a higher one is used at once if work was waiting, otherwise the limit grows into it. O(1).
+   */
   capAt(max: number): void {
-    this.max = Math.max(this.min, max);
+    const before = this.max;
+    this.max = Math.min(this.hardMax, Math.max(this.min, Math.floor(max)));
     if (this.limit > this.max) this.limit = this.max;
+    else if (this.max > before && this.pressure) this.limit = Math.min(this.max, this.wanted());
+  }
+
+  /**
+   * Starts over at `limit` (within [min, max]) with no pressure, for example after the executor's
+   * connection closed: the next burst grows from there again. Keeps the baseline. O(1).
+   */
+  reset(limit: number): void {
+    this.limit = Math.min(this.max, Math.max(this.min, Math.floor(limit)));
+    this.pressure = false;
+    this.demand = 0;
+    this.samples = [];
+    this.overloads = 0;
+    this.peakInFlight = 0;
+    this.peakWaiting = 0;
+    this.windowStart = this.now();
+  }
+
+  /** The limit this executor would use if its ceiling allowed: more than the limit while work waits. O(1). */
+  wanted(): number {
+    if (!this.pressure) return this.limit;
+    return Math.min(this.hardMax, Math.max(this.limit + this.step, Math.ceil(this.limit * (1 + Math.max(this.burst, 0.25))), this.demand));
   }
 
   /** Reports one finished operation and returns the current limit. Amortized O(1). */
-  observe({ latencyMs, overloaded = false, inFlight = 0 }: AdaptiveSample): number {
+  observe({ latencyMs, overloaded = false, inFlight = 0, waiting = 0 }: AdaptiveSample): number {
     if (Number.isFinite(latencyMs) && latencyMs >= 0) this.samples.push(latencyMs);
     if (overloaded) this.overloads += 1;
     if (inFlight > this.peakInFlight) this.peakInFlight = inFlight;
+    if (waiting > this.peakWaiting) this.peakWaiting = waiting;
     const t = this.now();
     if (this.samples.length >= this.minSamples || (t - this.windowStart >= this.windowMs && this.samples.length)) this.evaluate(t);
     return this.limit;
@@ -119,18 +190,42 @@ export class AdaptiveLimit {
     const baseline = this.baseline == null ? best : Math.min(best, this.baseline * (1 + this.baselineDecay));
     this.baseline = baseline;
     const before = this.limit;
-    if (this.overloads > 0 || p90 > baseline * this.tolerance) {
+    const healthy = !(this.overloads > 0 || p90 > baseline * this.tolerance + this.slackMs);
+    const full = this.peakInFlight >= this.limit * 0.8;
+    this.pressure = healthy && full && this.peakWaiting > 0;
+    // Little's law: what ran plus what waited is the concurrency the work needs now.
+    this.demand = this.pressure && this.growToDemand ? Math.min(this.demandCeiling, this.peakInFlight + this.peakWaiting) : 0;
+    if (!healthy) {
       this.limit = Math.max(this.min, Math.floor(this.limit * this.backoff));
       this.lastDecrease = t;
-    } else if (t - this.lastDecrease >= this.cooldownMs && this.peakInFlight >= this.limit * 0.8) {
-      this.limit = Math.min(this.max, this.limit + this.step);
+    } else if (t - this.lastDecrease >= this.cooldownMs && full) {
+      // Elastic: grow straight to the measured demand (never past the ceiling: lease, refusal hold),
+      // not ×(1 + burst) per window, which left a cold burst queueing for seconds (playground, v3 §0.4).
+      const grown = this.burst > 0 && this.peakWaiting > 0 ? Math.max(Math.ceil(this.limit * (1 + this.burst)), this.demand) : this.limit + this.step;
+      this.limit = Math.min(this.max, Math.max(this.limit + this.step, grown));
+    } else if (this.shrink < 1 && this.peakInFlight < this.limit * 0.5) {
+      this.limit = Math.min(this.limit, Math.max(this.floor, Math.ceil(this.peakInFlight * 1.5), Math.floor(this.limit * this.shrink)));
     }
     this.samples = [];
     this.overloads = 0;
     this.peakInFlight = 0;
+    this.peakWaiting = 0;
     this.windowStart = t;
     if (this.limit !== before && this.onChange) this.onChange(this.limit, { p90, baseline });
   }
+}
+
+/**
+ * Connection-level failures: the node refused or dropped a socket (its connection limit, a pool
+ * cleared after such a refusal). They say nothing about how fast MongoDB answers, so their latency
+ * must not feed the latency signal; the executor caps its sockets instead. O(message length).
+ */
+export function isConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { name?: unknown; message?: unknown };
+  const name = String(e.name ?? '');
+  if (name === 'MongoNetworkTimeoutError') return false; // a slow answer: that is latency
+  return name === 'MongoNetworkError' || name === 'MongoPoolClearedError' || /ECONNRESET|ECONNREFUSED|EPIPE|connection pool .*cleared/i.test(String(e.message ?? ''));
 }
 
 /** Errors that mean "the database (or the way to it) is saturated", as opposed to a bad request. O(message length). */

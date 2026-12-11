@@ -94,7 +94,7 @@ MongoDB deprecated and retired the Atlas Data API and HTTPS Endpoints. Apps that
 
 ## How many MongoDB connections will MEP open?
 
-At most `(POOL_SIZE + named objects) × (maxPoolSize + 2 × replica set members)`. With 4 pool objects, 1 admin object, `maxPoolSize` 8, and a three-member replica set, that is 70. The number does not grow when Workers scale out, and most of the time far fewer are open. See [Sizing and cost](/docs/sizing-and-cost).
+By default, at most `(POOL_SIZE + named objects) × (maxPoolSize + 2 × replica set members)`. With 4 pool objects, 1 admin object, `maxPoolSize` 8, and a three-member replica set, that is 70. The number does not grow when Workers scale out, and most of the time far fewer are open. Set `POOL_MAX_CONNECTIONS` (for example `400` on a Free or Flex cluster, which allows 500 per node) and each object's connections grow and shrink with its load, while `pool-0` keeps the whole pool inside that number. See [Sizing and cost](/docs/sizing-and-cost) and [elastic connections](/docs/environment#optional-elastic-connections).
 
 ## What are MEP's limits?
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PriorityAdmission, OverloadError, AdaptiveLimit, TokenBuckets, ExecutorRouter, CircuitBreaker, LeaseTable, Gate, isOverloadError } from '../dist/admission/index.js';
+import { PriorityAdmission, OverloadError, AdaptiveLimit, TokenBuckets, ExecutorRouter, CircuitBreaker, LeaseTable, Gate, isOverloadError, isConnectionError } from '../dist/admission/index.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const lanes = [
@@ -294,4 +294,31 @@ test('reserves never starve the lower lanes when the limit is small', async () =
   admin();
   a();
   b();
+});
+
+test('gate: connection refusals are not a latency signal; holdAt caps under the lease and lifts by itself', async () => {
+  let t = 0;
+  const gate = new Gate({ limit: { initial: 20, min: 1, max: 40, minSamples: 5, windowMs: 1000 }, now: () => t });
+  const refused = Object.assign(new Error('read ECONNRESET'), { name: 'MongoNetworkError' });
+  // Fast successes set the baseline, then a burst of refusals that took long: the limit must not back off.
+  for (let i = 0; i < 5; i++) await gate.run('user', async () => 'ok');
+  for (let i = 0; i < 10; i++) {
+    await assert.rejects(gate.run('user', async () => { t += 500; throw refused; }));
+  }
+  assert.equal(gate.adaptive.limit, 20, 'refusals did not collapse the limit');
+  assert.equal(gate.connectionErrors, 10);
+  assert.ok(isConnectionError(Object.assign(new Error('x'), { name: 'MongoPoolClearedError' })));
+  assert.ok(!isConnectionError(Object.assign(new Error('x'), { name: 'MongoNetworkTimeoutError' })), 'a timeout is latency, not a refusal');
+
+  gate.capAt(30);
+  gate.holdAt(12, 15_000);
+  assert.equal(gate.held(), 12);
+  assert.equal(gate.stats().limit, 12, 'the hold binds under the lease');
+  gate.capAt(8);
+  assert.equal(gate.stats().limit, 8, 'a smaller lease still binds during a hold');
+  gate.capAt(30);
+  t += 15_001;
+  await gate.run('user', async () => 'ok');
+  assert.equal(gate.held(), null, 'the hold lifted by itself');
+  assert.ok(gate.adaptive.max === 30, 'back under the lease alone');
 });

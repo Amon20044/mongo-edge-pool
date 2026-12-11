@@ -33,9 +33,14 @@ Add everything else that connects to the same cluster: other services, scripts, 
 a second copy of the pool while a deploy is in progress. Keep the total below about 80% of your
 tier's limit.
 
-MongoDB Atlas sets the connection limit by cluster tier. For example, M10 clusters allow 1,500
-connections. Check the current limits for your tier in
+MongoDB Atlas sets the connection limit per node, by cluster tier. For example, Free and Flex
+clusters allow 500 and M10 clusters 1,500. Check the current limits for your tier in
 [Atlas service limits](https://www.mongodb.com/docs/atlas/reference/atlas-limits/).
+
+Instead of sizing `maxPoolSize` by hand, you can set `POOL_MAX_CONNECTIONS` to that number minus
+headroom. Each object then starts small, grows while calls wait and MongoDB stays fast, and
+shrinks when idle, inside a lease from `pool-0` that keeps the whole pool under the number. See
+[elastic connections](environment.md#optional-elastic-connections).
 
 ## Choose the settings
 

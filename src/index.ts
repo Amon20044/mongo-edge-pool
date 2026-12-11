@@ -17,8 +17,8 @@ export type { CreatePoolOptions, Pool, WarmResult, NamespaceLike, StubOf } from 
 export { createPoolHost } from './pool/host.js';
 export type { CreatePoolHostOptions, PoolHost, PoolHostStats, PoolHostEvent, ServeOptions } from './pool/host.js';
 export { readPoolConfig, describePoolConfig, LOCATION_HINTS } from './pool/config.js';
-export { planConnections } from './pool/budget.js';
-export type { ConnectionPlan, ConnectionPlanInput } from './pool/budget.js';
+export { planConnections, planElastic, MONITOR_SOCKETS } from './pool/budget.js';
+export type { ConnectionPlan, ConnectionPlanInput, ElasticPlan, ElasticPlanInput } from './pool/budget.js';
 export type { PoolConfig, PoolConfigRow, ReadPoolConfigOptions } from './pool/config.js';
 
 // MongoDB

@@ -6,7 +6,7 @@
 
 export { PriorityAdmission, OverloadError, DEFAULT_LANES } from './admission.js';
 export type { Lane, AcquireOptions, Release, OverloadReason, PriorityAdmissionOptions, PriorityAdmissionStats } from './admission.js';
-export { AdaptiveLimit, isOverloadError } from './adaptive.js';
+export { AdaptiveLimit, isOverloadError, isConnectionError } from './adaptive.js';
 export type { AdaptiveLimitOptions, AdaptiveSample } from './adaptive.js';
 export { TokenBuckets } from './bucket.js';
 export type { TokenBucketsOptions, TokenBucketsStats, TakeResult } from './bucket.js';

@@ -18,5 +18,5 @@
     { "tag": "v2", "new_sqlite_classes": ["MongoPoolNoBoard", "MongoPoolMongoBoard", "MongoCoordinator", "MongoPoolCoord"] },
     { "tag": "v3", "deleted_classes": ["MongoPoolMongoBoard", "MongoCoordinator"] }
   ],
-  "vars": { "POOL_SIZE": "3", "POOL_IDLE_MS": "60000", "POOL_MAX_INFLIGHT": "64" }
+  "vars": { "POOL_SIZE": "3", "POOL_IDLE_MS": "60000", "POOL_MAX_INFLIGHT": "64", "POOL_MAX_CONNECTIONS": "200" }
 }

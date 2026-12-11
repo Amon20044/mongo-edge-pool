@@ -8,11 +8,11 @@
 //   no work for idleMs ─► close the connection ─► the object hibernates (not billed)
 //
 // Admission is a try-acquire counter: a semaphore that never waits. Every step is O(1) time and the
-// host is O(1) memory, so the cost per request does not grow with traffic.
+// host uses O(waiting requests) memory, so the cost per request does not grow with traffic.
 
 import { createConnection, type ConnectionStats } from '../mongo.js';
 import { createIdleShutdown } from './idle.js';
-import { busyResponse, withLoad, WAIT_HEADER } from './router.js';
+import { busyResponse, withLoad, stripPoolHeaders, WAIT_HEADER } from './router.js';
 import { startClock, elapsed, withServerTiming, objectLocation } from '../timing.js';
 
 /** Events the host reports through `onEvent`, for logs or metrics. */
@@ -35,6 +35,10 @@ export interface CreatePoolHostOptions<T> {
   waitQueue?: number | undefined;
   /** The longest a request waits for a slot, in ms (and never longer than the Worker asked). Default 10000. */
   maxWaitMs?: number | undefined;
+  /** Maximum declared request body bytes waiting for a slot. Unknown lengths cannot queue. */
+  maxQueueBytes?: number | undefined;
+  /** Report delivered request rate for routing. */
+  reportRps?: boolean | undefined;
   /** The JSON body of a refusal, in your API's error format. */
   busyBody?: ((info: { active: number; limit: number; request: Request }) => unknown) | undefined;
   /** Add Server-Timing entries (`object;dur`, `queue;dur`). Default true. */
@@ -44,6 +48,9 @@ export interface CreatePoolHostOptions<T> {
 }
 
 export interface PoolHostStats {
+  waiting: number;
+  queuedBytes: number;
+  refused: number;
   /** Requests and counted work running now. */
   active: number;
   /** The in-flight limit (maxInFlight). */
@@ -57,10 +64,11 @@ export interface PoolHostStats {
 
 export interface ServeOptions {
   /**
-   * Default true. `false` skips the in-flight limit: an object outside the pool (an admin lane, a
-   * single writer) then queues instead of refusing.
+   * Default true. Use queueHere for a bounded named lane. Setting false bypasses admission.
    */
   admit?: boolean | undefined;
+  /** Dedicated lane with no spill target: allow the same bounded queue on its only attempt. */
+  queueHere?: boolean | undefined;
 }
 
 export interface TryRunOptions {
@@ -121,8 +129,10 @@ export interface PoolHost<T> {
  * }
  * ```
  */
-export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 64, waitQueue = 8, maxWaitMs = 10_000, busyBody, timing = true, onEvent = () => {} }: CreatePoolHostOptions<T>): PoolHost<T> {
+export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 64, waitQueue = 8, maxWaitMs = 10_000, maxQueueBytes = 8 * 1024 * 1024, reportRps = false, busyBody, timing = true, onEvent = () => {} }: CreatePoolHostOptions<T>): PoolHost<T> {
   if (!Number.isInteger(maxInFlight) || maxInFlight < 1) throw new RangeError('maxInFlight must be a positive integer');
+  if (!Number.isSafeInteger(waitQueue) || waitQueue < 0) throw new RangeError('invalid waitQueue');
+  if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > 2_147_483_647) throw new RangeError('invalid maxWaitMs');
   const connection = createConnection({ open, close });
   const idle = createIdleShutdown({
     idleMs,
@@ -134,57 +144,77 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
     onError: (error) => onEvent({ type: 'close-failed', error }),
   });
 
-  // Requests waiting for a slot, oldest first. A slot is reserved (begin) before the waiter resumes,
-  // so a request that arrives meanwhile cannot take it.
-  const waiters: Array<{ grant: () => void; timer: ReturnType<typeof setTimeout> | null }> = [];
-  const wake = (): void => {
-    while (waiters.length > 0 && idle.active < maxInFlight) {
-      const w = waiters.shift() as (typeof waiters)[number];
-      if (w.timer) clearTimeout(w.timer);
-      idle.begin();
-      w.grant();
-    }
-  };
+  if (!Number.isSafeInteger(maxQueueBytes) || maxQueueBytes < 0) throw new RangeError('invalid maxQueueBytes');
+  // Insertion order gives FIFO. A cancelled waiter frees its count and byte reservation immediately.
+  const waiters = new Set<() => void>();
+  let queuedBytes = 0;
+  let refused = 0;
   const end = (): void => {
     idle.end();
-    wake();
+    while (waiters.size && idle.active < maxInFlight) waiters.values().next().value?.();
   };
-  /** Waits for a slot; true once one is reserved, false after `ms`. O(1) amortized. */
-  const waitForSlot = (ms: number): Promise<boolean> =>
-    new Promise((resolve) => {
-      const w = { grant: () => resolve(true), timer: null as ReturnType<typeof setTimeout> | null };
-      w.timer = setTimeout(() => {
-        const at = waiters.indexOf(w);
-        if (at >= 0) waiters.splice(at, 1);
-        resolve(false);
-      }, ms);
-      waiters.push(w);
+  function waitForSlot(request: Request, ms: number): Promise<boolean> | false {
+    const bytes = request.body ? Number(request.headers.get('content-length') ?? NaN) : 0;
+    if ((request.body && !bytes) || !Number.isSafeInteger(bytes) || bytes < 0 || bytes + queuedBytes > maxQueueBytes ||
+        waiters.size >= maxInFlight * waitQueue || request.signal.aborted || !(ms > 0)) return false;
+    queuedBytes += bytes;
+    return new Promise((resolve) => {
+      const deadline = Date.now() + ms;
+      const finish = (ok: boolean): void => {
+        if (!waiters.delete(grant)) return;
+        clearTimeout(timer);
+        request.signal.removeEventListener('abort', cancel);
+        queuedBytes -= bytes;
+        if (ok) idle.begin();
+        resolve(ok);
+      };
+      const grant = (): void => finish(Date.now() < deadline && !request.signal.aborted);
+      const cancel = (): void => finish(false);
+      const timer = setTimeout(cancel, ms);
+      waiters.add(grant);
+      request.signal.addEventListener('abort', cancel, { once: true });
     });
+  }
+  // Two weighted one-second buckets. No background timer keeps an idle object awake.
+  let second = 0, previous = 0, current = 0;
+  function delivered(): number {
+    const now = Date.now();
+    const t = Math.floor(now / 1000);
+    if (second !== t) {
+      previous = t === second + 1 ? current : 0;
+      current = 0;
+      second = t;
+    }
+    return ++current + Math.round(previous * (1 - now % 1000 / 1000));
+  }
 
   return {
     client: () => connection.get(),
 
-    async serve(request, handler, { admit = true } = {}) {
+    async serve(request, handler, { admit = true, queueHere = false } = {}) {
       const started = startClock();
-      await idle.ready();
-      const queued = elapsed(started);
+      const rps = reportRps ? delivered() : undefined;
+      // Reserve before waiting for an idle close, so arrivals during close are bounded too.
       let reserved = false;
       if (admit && idle.active >= maxInFlight) {
-        const asked = Number(request.headers.get(WAIT_HEADER));
-        const room = waitQueue > 0 && waiters.length < maxInFlight * waitQueue;
-        reserved = asked > 0 && room ? await waitForSlot(Math.min(asked, maxWaitMs)) : false;
+        const asked = queueHere ? maxWaitMs : Number(request.headers.get(WAIT_HEADER));
+        reserved = await waitForSlot(request, Math.min(asked, maxWaitMs) - elapsed(started));
         if (!reserved) {
+          refused += 1;
           const info = { active: idle.active, limit: maxInFlight, request };
           return busyResponse({ active: info.active, limit: maxInFlight, requestId: request.headers.get('x-request-id'), body: busyBody?.(info) });
         }
       }
       if (!reserved) idle.begin();
-      const waited = reserved ? elapsed(started) : queued; // time before the handler started
       try {
-        const response = await handler(await connection.get());
+        await idle.ready();
+        const waited = elapsed(started);
+        const client = await connection.get();
+        if (request.signal.aborted) throw request.signal.reason;
+        const response = await handler(client);
         const location = timing ? objectLocation() : null;
         const timed = timing ? withServerTiming(response, [`object;dur=${elapsed(started)}${location ? `;desc="${location}"` : ''}`, waited > 0 ? `queue;dur=${waited}` : null]) : response;
-        return admit ? withLoad(timed, idle.active, maxInFlight) : timed;
+        return admit ? withLoad(timed, idle.active + waiters.size, maxInFlight, rps, reserved ? waited : undefined) : stripPoolHeaders(timed);
       } finally {
         end();
       }
@@ -218,7 +248,7 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
 
     stats() {
       const { active, armed, closing } = idle.stats();
-      return { active, limit: maxInFlight, idleTimerArmed: armed, closing, connection: connection.stats() };
+      return { active, waiting: waiters.size, queuedBytes, refused, limit: maxInFlight, idleTimerArmed: armed, closing, connection: connection.stats() };
     },
 
     hold() {

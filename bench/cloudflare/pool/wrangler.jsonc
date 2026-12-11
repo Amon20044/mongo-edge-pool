@@ -1,0 +1,12 @@
+{
+  "name": "mep-stress-pool",
+  "main": "index.mjs",
+  "account_id": "e93b4072ac2ff83ad8f1df366a80fa99",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "durable_objects": { "bindings": [{ "name": "MONGO_POOL", "class_name": "MongoPool" }, { "name": "MONGO_POOL_FAKE", "class_name": "MongoPoolFake" }, { "name": "FAKE_S8", "class_name": "FakeS8" }, { "name": "FAKE_S8PLAIN", "class_name": "FakeS8Plain" }, { "name": "FAKE_S16", "class_name": "FakeS16" }, { "name": "FAKE_S32", "class_name": "FakeS32" }, { "name": "FAKE_S8NOCOORD", "class_name": "FakeS8NoCoord" }, { "name": "FAKE_S32NOCOORD", "class_name": "FakeS32NoCoord" }, { "name": "FAKE_S8WIN1S", "class_name": "FakeS8Win1s" }, { "name": "FAKE_S8NOLAT", "class_name": "FakeS8NoLat" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MongoPool"] }, { "tag": "v2", "new_sqlite_classes": ["MongoPoolFake"] }, { "tag": "v3", "new_sqlite_classes": ["FakeS8", "FakeS8Plain", "FakeS16", "FakeS32", "FakeS8NoCoord", "FakeS32NoCoord"] }, { "tag": "v4", "new_sqlite_classes": ["FakeS8NoLat", "FakeS8Win1s"] }],
+  "vars": { "POOL_SIZE": "8", "POOL_MAX_CONNECTIONS": "200", "POOL_MAX_INFLIGHT": "64", "POOL_IDLE_MS": "30000" },
+  "observability": { "enabled": true, "head_sampling_rate": 0.05 }
+}

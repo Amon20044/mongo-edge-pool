@@ -6,3 +6,7 @@ _site/
 coverage/
 dist/
 node_modules/
+bench/cloudflare/results/
+bench/playground/.data/
+bench/playground/results/
+server/target/

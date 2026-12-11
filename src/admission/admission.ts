@@ -195,6 +195,13 @@ export class PriorityAdmission {
     this.delay = new SojournMonitor({ targetMs: targetDelayMs ?? 10, intervalMs: delayIntervalMs, now });
   }
 
+  /** Requests waiting for a slot now, across lanes. O(L). */
+  get waiting(): number {
+    let n = 0;
+    for (const l of this.lanes) n += l.queue.length;
+    return n;
+  }
+
   /** Smoothed time requests waited before starting, in ms. O(1). */
   get queueDelayMs(): number {
     return this.delay.delayMs;
@@ -215,6 +222,11 @@ export class PriorityAdmission {
       reservedAbove += Math.max(0, l.reserve - l.inFlight);
     }
     return this.limit - Math.min(reservedAbove, this.limit - 1);
+  }
+
+  /** Slots held back from `lane` for more important lanes that are not using them now. O(L). */
+  reservedFrom(name: string): number {
+    return this.limit - this.usable(this.lane(name));
   }
 
   private canStart(lane: LaneState, cost: number): boolean {

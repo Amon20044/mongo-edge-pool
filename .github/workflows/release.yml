@@ -31,8 +31,14 @@ jobs:
       - run: npm run lint:package
       - run: npm run typecheck
       - run: npm run test:integration
-      - name: Publish to npm with provenance
-        run: npm publish --provenance --access public
+      - name: Publish to npm with provenance (skipped when this version is already on npm)
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "mongo-edge-pool@$version" version >/dev/null 2>&1; then
+            echo "mongo-edge-pool@$version is already published; nothing to publish."
+          else
+            npm publish --provenance --access public
+          fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Create the GitHub release

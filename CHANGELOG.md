@@ -6,6 +6,164 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+## 3.0.0 - 2026-12-12
+
+> **Upgrading from 2.1:** 2.2.0 was never published to npm, so this release also carries its
+> changes (the 2.2.0 section below). Read "Changed" first: the default connection reserve, opt-in
+> read consolidation and the two-attempt handler path can need action. The npm package contains no
+> server binary (`server/` is built from source).
+
+### Validation for this release
+
+Measured on Cloudflare (Singapore) against a MongoDB Atlas shared-tier cluster in AWS
+ap-southeast-1, with the stress harness in `bench/cloudflare` (read mix of `findOne`, paged `find`
+and a top-20 read; 40 s steps):
+
+| Offered | Delivered | Errors | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| 25 req/s | 25 req/s | 0 | 9 ms | 51 ms | 128 ms |
+| 50 req/s | 50 req/s | 0 | 7 ms | 51 ms | 94 ms |
+| 100 req/s | 99.1 req/s | 0.80%, all `MongoEdgeBusyError` (nothing ran) | 472 ms | 1,497 ms | 2,200 ms |
+| 50 req/s, pool Worker redeployed mid-step | 50 req/s | 0 | 9 ms | 47 ms | 161 ms |
+
+The 100 req/s step is the cluster's throttle (that tier serves about 110 operations a second at any
+concurrency), not the pool: the refusals are clean, fast and never replayed. The handler path is
+exercised by the unit and workerd suites (`npm run check`, `npm run test:workers`) and by the EGL
+API on its staging deployment.
+
+Not established by this release, so not claimed: multi-hour soak, throughput with more than one
+cell, the adaptive limit under a database throttle (it can open sockets that add no throughput,
+v3 O1), and redeploys that Cloudflare defers past the test window (code updates can wait up to
+300 s). The remaining gates are in docs/design/v3.md.
+
+### Handler path (createPool, createPoolHost, routeWithOverflow)
+
+- **At most two attempts per request, including any wait.** Only a refusal from admission (`503`
+  with the busy marker: the handler never ran) lets the router try a second object. A thrown call,
+  a reset, an ordinary `503` or any answer from the handler is never sent again. A body of unknown
+  length, or larger than `maxBufferBytes`, makes one attempt. `maxAttempts` above 2 is capped at 2.
+- **Bounded queues.** A waiting request is bounded by count (`waitQueue × maxInFlight`), time
+  (`maxWaitMs`) and declared body bytes (`maxQueueBytes`, default 8 MiB; a body of unknown length
+  cannot wait). An aborted request frees its place and its byte reservation at once.
+- **Named lanes:** `serve(request, handler, { queueHere: true })` gives an object outside the pool
+  the same bounded queue on its only attempt. `admit: false` still bypasses admission.
+- **Rate-aware routing (opt-in):** `createPool(namespace, { objectMaxRps })` with
+  `createPoolHost({ reportRps: true })` picks the less loaded of two candidates in the active prefix,
+  counting both requests in flight and recent requests per second.
+- `planConnections({ reserveConnections })` for static deployments.
+- The host reports `waiting`, `queuedBytes` and `refused` in `stats()`.
+
+### Changed (behaviour; may need action)
+
+- **Read consolidation is opt-in.** `mongoEdge({ consolidate })` now defaults to `false`, and pool
+  objects share a read only when the request asks for it. Sharing reads across callers is not
+  read-your-writes across objects or isolates. To keep the 2.x behaviour, pass `consolidate: true`.
+- **A connection reserve is kept by default.** `POOL_RESERVE_CONNECTIONS` (new; default 5% of
+  `POOL_MAX_CONNECTIONS`, at least 4) is never leased, and `pool-0` now leases
+  `(POOL_MAX_CONNECTIONS − reserve) ÷ POOL_CELLS` (it used the raw total). Set it to `0` for the 2.2
+  arithmetic.
+- **Connection refusals no longer collapse an object.** A refused or reset connection (`ECONNRESET`,
+  `MongoPoolClearedError`, …) no longer counts as slowness in the adaptive limit. The object holds
+  at the sockets it has for 15 s instead (playground: 945–1,099 → 1,633–1,989 ok/s at 2,000–3,000/s
+  offered on a budget equal to the node limit).
+- **Elastic growth jumps to measured demand.** Under pressure an object grows straight to in-flight +
+  waiting, capped at its fair share of the leasable budget, then ×1.5 as before (cold-start refusals
+  9% → 3% in the playground). Known issue: under a database throttle (Atlas M0) this opens sockets
+  that add no throughput (v3 O1).
+- **Overloaded objects queue for at most `queueMs`.** New client option `queueMs` (default
+  `min(1000, timeoutMs ÷ 4)`), sent as `maxQueueMs`: a call that would queue longer is refused (nothing
+  ran) instead of waiting out its whole deadline (playground: goodput within 500 ms at 3,000/s offered
+  ~120/s → 1,349/s with `queueMs: 200`).
+- Objects report their admission gate's load (`inFlight + waiting` of the gate's limit) rather than
+  the host's (`active / 64`), so routers see a full object as full. Its effect is not yet measured.
+
+### Fixed
+
+- An invalid request is checked before admission and never opens a connection; a call's arguments
+  are decoded only after it is admitted, so refused calls cost no decode.
+- The host's wait queue is O(1) per grant and per timeout (it was O(n), and O(n²) when a full queue
+  timed out together).
+- Background idle and lag timers no longer keep a Node process alive.
+
+### Added
+
+- **Self-hosted runtime `server/` (mep-server, Rust):** MongoDB over HTTPS+BSON for Workers, Vercel and
+  Lambda, run on your own VPS. Built on the official Rust driver, with admission (permits never above
+  sockets), `MEP_QUEUE_MS` fast refusal with `Retry-After`, deadlines as `maxTimeMS`, bearer auth, a
+  database allowlist, and HTTP/1.1 + HTTP/2. See server/README.md.
+- **`mongo-edge-pool/http`:** `mongoEdgeHttp`, the client for mep-server (findOne, find, countDocuments,
+  aggregate, insertOne, updateOne, deleteOne). It never retries; uncertain writes throw
+  `MongoEdgeAmbiguousWriteError`. See docs/http-client.md.
+- `bench/server-load.mjs`, `bench/server-check.mjs`, `bench/server-check-client.mjs`, `bench/percall.mjs`.
+- `bench/playground/`: a local stand-in for Cloudflare Durable Objects (one thread per object,
+  structured-clone RPC with region latency, overload errors) and Atlas M0 (3-member replica set,
+  500 connections per node, 100 ops/s throttle), running MEP's real code and driver.
+- `bench/capacity.mjs`: a capacity and queue calculator (Erlang C for ρ < 1, and a discrete-event
+  simulation at any load, with exponential, fixed, mixed or empirical service times).
+- Opt-in instrumentation (`instrument: true` on `mongoEdge` and `defineMongoObject`): per-attempt RTT,
+  object service time, residual, attempts per offered and per accepted call, event-loop lag.
+- `isConnectionError` and `Gate.holdAt` in `mongo-edge-pool/admission`.
+
+- **Cells** (`POOL_CELLS`, 1 to 64): more than 64 objects, so a pool is no longer capped near
+  64,000 requests a second. Each cell is a pool of `POOL_SIZE` objects that coordinates itself
+  (its object 0) and leases `POOL_MAX_CONNECTIONS ÷ POOL_CELLS` connections per node, so the cells
+  together stay inside the budget. The Worker fills cell 0 first and spills into the next cell only
+  when every object before it is busy. Cell 0's objects keep their names, so one cell behaves
+  exactly as before. Pool objects refuse a Worker whose cell count differs from `POOL_CELLS`.
+  This is the first step of the scale-out design (docs/design/scale-out.md). It raises how many
+  objects can be addressed. It is not a throughput claim: measured numbers come with the
+  benchmark gates.
+
+## 2.2.0 - 2026-12-08
+
+> **Upgrading from 2.1:** nothing to change unless you set `POOL_MAX_CONNECTIONS`. It now means
+> connections **per node** (what Atlas limits), and with coordination on (the default) objects
+> grow and shrink inside leases from `pool-0` instead of each getting a fixed share. Set it to
+> about 80% of your tier's per-node limit, minus other apps. Make sure `POOL_SIZE` matches the
+> pool size your Worker uses.
+
+### Added
+
+- **Elastic connections.** With `POOL_MAX_CONNECTIONS`, each object's MongoDB connections follow
+  its load. It starts at a small share (at most 8, never more than the uncoordinated split), grows
+  × 1.5 per second while calls wait and MongoDB's p90 latency stays near its best, backs off × 0.7
+  when MongoDB slows or refuses work, and shrinks × 0.75 when it uses under half. The ceiling is
+  `maxPoolSize`: half the budget minus 2, between 8 and 100, or `POOL_OBJECT_CONNECTIONS`.
+- **Leases in connections.** `pool-0` grants connections, not operations, when
+  `POOL_MAX_CONNECTIONS` is set. It counts each awake object as the most of its lease, the sockets
+  the driver really has open, and its starting share, plus 2 monitoring sockets. It keeps a
+  starting share free for every sleeping object of `POOL_SIZE`, and grants only from what is left.
+  Under contention it splits the budget max-min fairly. Randomized tests check that the
+  connections open on a node never exceed the budget while objects wake, grow, shrink, drain and
+  sleep.
+- **Real socket counts.** Objects count operation sockets per node from the driver's
+  `connectionCreated` and `connectionClosed` events and report the busiest node on heartbeats, so
+  sockets above a smaller lease count until the driver closes them (idle for 20 s). Checked against
+  a real server's `$currentOp` and in workerd.
+- `stats()`: `clusters[i].connections` is `{ open, limit, wanted, elastic }`; `pool.unit` on
+  `pool-0` is `'connections'` or `'operations'`.
+- `planElastic()` and `MONITOR_SOCKETS` exports; `POOL_OBJECT_CONNECTIONS` (`objectConnections` in
+  `readPoolConfig`).
+- `AdaptiveLimit` options `burst`, `shrink`, `floor` and `slackMs`, and `wanted()` and `reset()`.
+
+### Changed
+
+- **Fail safe instead of fail open, in connections.** An object that cannot reach `pool-0` keeps
+  its lease until it would have expired (30 s), then drops to its starting share. A restarted
+  `pool-0` counts every stored lease for one more lease TTL, since renewals were only in memory.
+- Lease hysteresis: while the pool is not contended, a lease that would shrink by less than 20% is
+  renewed instead of replaced, so a steady pool writes nothing to storage.
+- `DB_GLOBAL_BUDGET` leases are now shared max-min fairly when objects want more than the budget
+  (before: first come, first served).
+
+### Fixed
+
+- The adaptive limit could never grow under user-only traffic: the admin lane's reserved slots
+  were counted as free, so the limit never looked full. Fullness is now measured against what the
+  calling lane may use.
+- The adaptive limit backed off on a few milliseconds of timer or network jitter when the best
+  latency was very small: overload now needs p90 above 2 × the best latency + 5 ms (`slackMs`).
+
 ## 2.1.0 - 2026-12-08
 
 > **Upgrading from 2.0:** nothing to change. Pool objects no longer call the separate
