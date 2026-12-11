@@ -29,6 +29,8 @@ take your Worker down.
 |---|---|---|---|
 | `POOL_SIZE` | `4` | 1 to 64 | The most objects that can wake in each cell. It's a ceiling, not a number of always-on servers. |
 | `POOL_CELLS` | `1` | 1 to 64 | Cells of `POOL_SIZE` objects. Each cell coordinates itself and gets an equal share of `POOL_MAX_CONNECTIONS`. Traffic fills cell 0 first. Use more than one cell only past what 64 objects serve (about 64,000 requests a second). |
+| `POOL_MAX_CONNECTIONS` | `0` (no budget) | 0 to 1,000,000 | Connections per MongoDB node the whole pool may use, shared as leases by `pool-0`. See [Environment](environment.md#optional-elastic-connections). |
+| `POOL_RESERVE_CONNECTIONS` | 5% of the budget, at least 4 | 0 to 1,000,000 | Connections per node never leased, kept for other clients of the same nodes. |
 | `POOL_IDLE_MS` | `60000` | 1,000 to 900,000 | Quiet time before an object closes its MongoDB client and can hibernate. |
 | `POOL_MAX_INFLIGHT` | `64` | 1 to 4,096 | Requests one object runs at once before it refuses the next with `503`. |
 | `POOL_OVERFLOW_ATTEMPTS` | `2` | 1 to 64 | Objects one request tries before the caller gets `503`. Capped at `POOL_SIZE`. |

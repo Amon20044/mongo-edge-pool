@@ -277,7 +277,7 @@ const db = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, c
 | `cursorIdleMs` | `30000` | A streamed cursor with no page requested for this long is closed. |
 | `transactionIdleMs` | `30000` | A transaction with no call for this long is aborted. |
 | `idempotencyCollection`, `idempotencyTtlSec` | `'mep_idempotency'`, `86400` | Where idempotency keys are kept, and for how long. |
-| `consolidate` | `true` | Identical reads in flight at the same time share one execution. |
+| `consolidate` | `true` | Allows sharing identical reads when the **caller asks for it** (the client's `consolidate: true`). Sharing is off unless the client opts in. |
 | `batch` | off | Micro-batching: `{ windowMs: 2, maxSize: 100, findById: true, inserts: false }`. |
 | `deny` | `[]` | Methods to refuse. `watch` is always refused. |
 | `laneShares` | `{ batch: 0.75, background: 0.5 }` | The share of the in-flight limit each lane may use. |
@@ -311,7 +311,8 @@ Cheap to call per request: routing state lives once per isolate and binding.
 | `batchSize` | `100` | Documents per page when streaming a cursor. |
 | `waitUntil` | none | Pass `ctx.waitUntil` so warm-ups and shared hints outlive the response. |
 | `analytics` | none | A Workers Analytics Engine dataset: one data point per call (latency, outcome, object). |
-| `consolidate` | `true` | Ask objects to share identical concurrent reads. |
+| `consolidate` | `false` | Ask objects to share identical concurrent reads (single-flight). Off by default: a read that joins one already running can miss a write acknowledged elsewhere (another object or isolate), so sharing is not read-your-writes. Turn it on only for reads that tolerate that. |
+| `queueMs` | `min(1000, timeoutMs ÷ 4)` | The longest one attempt may wait in an object's queue. Past it the object refuses (nothing ran) and the call goes to another object or fails fast with `MongoEdgeBusyError` and a retry-after, instead of spending its whole `timeoutMs` in a queue. Set it to about your latency target minus a typical query's time. |
 | `codec` | Extended JSON | Must match the objects'. |
 
 `edge.keepWarm(n)` connects the first `n` objects; call it from a

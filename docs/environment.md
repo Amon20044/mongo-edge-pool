@@ -168,6 +168,7 @@ the default of up to 8 connections.
 | Variable | Default | Where to find the value |
 |---|---|---|
 | `POOL_MAX_CONNECTIONS` | `0` (unset: up to 8 per object) | Connections **per node** this app may use. Start from your tier's limit (below), leave headroom for other apps, scripts, the Atlas UI and deploys, and set about 80% of what is left. |
+| `POOL_RESERVE_CONNECTIONS` | automatic: 5% of `POOL_MAX_CONNECTIONS`, at least 4 | Connections per node the pool never leases, kept for everything else that connects to the same nodes (other apps, shells, monitoring, replication, Atlas). `pool-0` leases only `(POOL_MAX_CONNECTIONS − reserve) ÷ POOL_CELLS`. Set it to what your other clients actually hold at peak; `0` leases the whole budget. If the node still refuses a connection, the object holds at the sockets it has for 15 s instead of backing off. |
 | `POOL_OBJECT_CONNECTIONS` | automatic: half of `POOL_MAX_CONNECTIONS` minus 2, between 8 and 100 | The most one object may ever open (the driver's `maxPoolSize`). Lower it to keep one object from taking a large share. |
 | `POOL_SIZE` | `4` | Must match the pool size your Worker uses: `pool-0` keeps room for every object that may wake. |
 | `POOL_CELLS` | `1` | Must match the Worker (pass `...readPoolConfig(env)` to `mongoEdge`); pool objects refuse a Worker with another cell count. Each cell gets `POOL_MAX_CONNECTIONS ÷ POOL_CELLS`, so make that at least what one cell's busy objects need. A change converges within one lease TTL (30 s), like any budget change. |

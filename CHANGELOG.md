@@ -6,7 +6,51 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+Work toward 3.0.0 on branch `mep-3`; plan in docs/design/v3.md, measurements in
+docs/design/v3-benchmarks.md. Not released.
+
+### Changed (behaviour; may need action)
+
+- **Read consolidation is opt-in.** `mongoEdge({ consolidate })` now defaults to `false`, and pool
+  objects share a read only when the request asks for it. Sharing reads across callers is not
+  read-your-writes across objects or isolates. To keep the 2.x behaviour, pass `consolidate: true`.
+- **A connection reserve is kept by default.** `POOL_RESERVE_CONNECTIONS` (new; default 5% of
+  `POOL_MAX_CONNECTIONS`, at least 4) is never leased, and `pool-0` now leases
+  `(POOL_MAX_CONNECTIONS − reserve) ÷ POOL_CELLS` (it used the raw total). Set it to `0` for the 2.2
+  arithmetic.
+- **Connection refusals no longer collapse an object.** A refused or reset connection (`ECONNRESET`,
+  `MongoPoolClearedError`, …) no longer counts as slowness in the adaptive limit. The object holds
+  at the sockets it has for 15 s instead (playground: 945–1,099 → 1,633–1,989 ok/s at 2,000–3,000/s
+  offered on a budget equal to the node limit).
+- **Elastic growth jumps to measured demand.** Under pressure an object grows straight to in-flight +
+  waiting, capped at its fair share of the leasable budget, then ×1.5 as before (cold-start refusals
+  9% → 3% in the playground). Known issue: under a database throttle (Atlas M0) this opens sockets
+  that add no throughput (v3 O1).
+- **Overloaded objects queue for at most `queueMs`.** New client option `queueMs` (default
+  `min(1000, timeoutMs ÷ 4)`), sent as `maxQueueMs`: a call that would queue longer is refused (nothing
+  ran) instead of waiting out its whole deadline (playground: goodput within 500 ms at 3,000/s offered
+  ~120/s → 1,349/s with `queueMs: 200`).
+- Objects report their admission gate's load (`inFlight + waiting` of the gate's limit) rather than
+  the host's (`active / 64`), so routers see a full object as full. Its effect is not yet measured.
+
+### Fixed
+
+- An invalid request is checked before admission and never opens a connection; a call's arguments
+  are decoded only after it is admitted, so refused calls cost no decode.
+- The host's wait queue is O(1) per grant and per timeout (it was O(n), and O(n²) when a full queue
+  timed out together).
+- Background idle and lag timers no longer keep a Node process alive.
+
 ### Added
+
+- `bench/playground/`: a local stand-in for Cloudflare Durable Objects (one thread per object,
+  structured-clone RPC with region latency, overload errors) and Atlas M0 (3-member replica set,
+  500 connections per node, 100 ops/s throttle), running MEP's real code and driver.
+- `bench/capacity.mjs`: a capacity and queue calculator (Erlang C for ρ < 1, and a discrete-event
+  simulation at any load, with exponential, fixed, mixed or empirical service times).
+- Opt-in instrumentation (`instrument: true` on `mongoEdge` and `defineMongoObject`): per-attempt RTT,
+  object service time, residual, attempts per offered and per accepted call, event-loop lag.
+- `isConnectionError` and `Gate.holdAt` in `mongo-edge-pool/admission`.
 
 - **Cells** (`POOL_CELLS`, 1 to 64): more than 64 objects, so a pool is no longer capped near
   64,000 requests a second. Each cell is a pool of `POOL_SIZE` objects that coordinates itself
