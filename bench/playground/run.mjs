@@ -173,7 +173,7 @@ for (const rate of a.steps.split(',').map(Number)) {
     rate, sec, wall, out, errors,
     latency: { p50: pct(all, 50), p95: pct(all, 95), p99: pct(all, 99), byColo: Object.fromEntries(Object.entries(byColo).map(([c, v]) => [c, { n: v.length, p50: pct(v, 50), p95: pct(v, 95), p99: pct(v, 99) }])) },
     db: o0 && o1 ? { dataOpsPerSec: (dataOps(o1) - dataOps(o0)) / wall, peakConnections: peak, endConnections: o1.nodes.map((x) => x.current), createdDuringStep: o1.nodes.map((x, i) => x.totalCreated - o0.nodes[i].totalCreated), proxy: o1.proxy && o0.proxy ? { cooldowns: o1.proxy.cooldowns - o0.proxy.cooldowns, cooledOps: o1.proxy.cooledOps - o0.proxy.cooledOps, bytesIn: o1.proxy.bytesIn - o0.proxy.bytesIn, bytesOut: o1.proxy.bytesOut - o0.proxy.bytesOut } : null } : null,
-    objects: objs.map((x) => ({ k: x.k, socketsMax: x.pool.maxOpen, socketsOpen: x.pool.open, created: x.pool.created, checkoutFailed: x.pool.checkoutFailed, heapMb: x.heapMb, loop: x.loop, tally: x.tally, mep: x.mep })),
+    objects: objs.map((x) => ({ k: x.k, cpu: x.cpu, socketsMax: x.pool.maxOpen, socketsOpen: x.pool.open, created: x.pool.created, checkoutFailed: x.pool.checkoutFailed, heapMb: x.heapMb, loop: x.loop, tally: x.tally, mep: x.mep })),
     checkoutWaitMs: { p50: pct(waits, 50), p95: pct(waits, 95), p99: pct(waits, 99), n: waits.length },
     connectMs: { p50: pct(ready, 50), p95: pct(ready, 95), n: ready.length },
     gateLimits: limits,
@@ -187,6 +187,8 @@ for (const rate of a.steps.split(',').map(Number)) {
   if (row.db) console.log(`    database: data ops ${row.db.dataOpsPerSec.toFixed(1)}/s | connections per node peak ${row.db.peakConnections.join('/')} end ${row.db.endConnections.join('/')} | created ${row.db.createdDuringStep.join('/')}${row.db.proxy ? ` | M0 cooldowns ${row.db.proxy.cooldowns}, ops held ${row.db.proxy.cooledOps}, MB in/out ${(row.db.proxy.bytesIn / 2 ** 20).toFixed(1)}/${(row.db.proxy.bytesOut / 2 ** 20).toFixed(1)}` : ''}`);
   console.log(`    MEP objects: sockets max per object ${row.objects.map((x) => x.socketsMax).join(',')} (Σ ${row.objects.reduce((s, x) => s + x.socketsMax, 0)}) | gate limits ${limits.length ? `${limits[0]}/${limits[Math.floor(limits.length / 2)]}/${limits.at(-1)}` : '-'} | socket checkout wait p50/p95/p99 ${r1(row.checkoutWaitMs.p50)}/${r1(row.checkoutWaitMs.p95)}/${r1(row.checkoutWaitMs.p99)} ms, failed ${row.objects.reduce((s, x) => s + x.checkoutFailed, 0)} | connect p50 ${r1(row.connectMs.p50)} ms (n ${row.connectMs.n})`);
   console.log(`    loop delay max per object ${row.objects.map((x) => r1(x.loop.max)).join(',')} ms | heap max ${r1(Math.max(...row.objects.map((x) => x.heapMb)))} MB | overloaded (queue/age) ${row.objects.reduce((s, x) => s + x.tally.overloadedAge, 0)} age | client attempts per offered ${(tr.attempts / Math.max(1, tr.offered)).toFixed(2)} per accepted ${(tr.attempts / Math.max(1, tr.calls)).toFixed(2)} waits ${tr.waitAttempts} spills ${tr.spillAttempts} refused ${tr.refused} overloaded ${tr.overloaded} | gen drift p99 ${r1(row.genDrift.p99)} max ${r1(row.genDrift.max)}`);
+  const cpus = row.objects.map((x) => x.cpu).filter(Boolean);
+  if (cpus.length) console.log(`    object threads: ELU max ${Math.max(...cpus.map((c) => c.elu)).toFixed(2)} mean ${(cpus.reduce((s2, c) => s2 + c.elu, 0) / cpus.length).toFixed(2)} | CPU ms/s per object max ${Math.max(...cpus.map((c) => (c.cpuMs ?? 0) / (c.wallMs / 1000))).toFixed(0)} | CPU µs per offered call ${((cpus.reduce((s2, c) => s2 + (c.cpuMs ?? 0), 0) * 1000) / Math.max(1, out.sent)).toFixed(0)} | GC ms/s max ${Math.max(...cpus.map((c) => c.gcMs / (c.wallMs / 1000))).toFixed(1)} | load ${(await import('node:os')).loadavg()[0].toFixed(1)}`);
   const top = Object.entries(errors).sort((p, q) => q[1] - p[1]).slice(0, 4);
   if (top.length) console.log(`    errors ${JSON.stringify(Object.fromEntries(top))}`);
 }
@@ -198,7 +200,8 @@ if (n('after') > 0) {
 
 mkdirSync(join(HERE, 'results'), { recursive: true });
 const file = join(HERE, 'results', `${a.label}-${prefix}.json`);
-writeFileSync(file, JSON.stringify({ args: a, overload, regions: REGIONS, m0: m0?.cfg ?? null, names, results }, null, 1));
+const { execSync } = await import('node:child_process');
+writeFileSync(file, JSON.stringify({ commit: execSync('git rev-parse --short HEAD', { cwd: HERE }).toString().trim(), dirty: execSync('git status --porcelain src', { cwd: HERE }).toString().trim() !== '', loadavgAtEnd: (await import('node:os')).loadavg(), args: a, overload, regions: REGIONS, m0: m0?.cfg ?? null, names, results }, null, 1));
 console.log(`\n  saved ${file}`);
 await observer?.close();
 for (const w of [...objects, ...genWorkers]) await w.terminate();
