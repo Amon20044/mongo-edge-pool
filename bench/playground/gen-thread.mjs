@@ -42,6 +42,7 @@ const traceTotals = () => {
 
 async function run({ rate, sec, writeFrac, ids, slo }) {
   const before = traceTotals();
+  const cpu0 = process.threadCpuUsage();
   const lat = { all: [], byColo: {} };
   const out = { sent: 0, ok: 0, okInSlo: 0, busy: 0, timeout: 0, other: 0, errors: {} };
   const loop = monitorEventLoopDelay({ resolution: 5 });
@@ -81,5 +82,6 @@ async function run({ rate, sec, writeFrac, ids, slo }) {
   await Promise.all(inflight);
   const after = traceTotals();
   loop.disable();
-  return { g, out, lat, trace: Object.fromEntries(Object.entries(after).map(([k, v]) => [k, v - before[k]])), drift: { p50: loop.percentile(50) / 1e6, p99: loop.percentile(99) / 1e6, max: loop.max / 1e6 } };
+  const cpu = process.threadCpuUsage(cpu0);
+  return { g, cpuMs: (cpu.user + cpu.system) / 1000, out, lat, trace: Object.fromEntries(Object.entries(after).map(([k, v]) => [k, v - before[k]])), drift: { p50: loop.percentile(50) / 1e6, p99: loop.percentile(99) / 1e6, max: loop.max / 1e6 } };
 }

@@ -11,6 +11,7 @@
 // side (data ops/s, connections per node, connections created); MEP side (sockets per object, gate
 // limits, socket checkout waits, event-loop delay, heap); client side (attempts per call, overloads).
 import { MessageChannel, Worker } from 'node:worker_threads';
+import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +45,7 @@ const { values: a } = parseArgs({
     after: { type: 'string', default: '0' },
     ids: { type: 'string', default: '5000' },
     label: { type: 'string', default: 'run' },
+    'object-connections': { type: 'string', default: '' }, // POOL_OBJECT_CONNECTIONS ('' = automatic)
     'host-load': { type: 'string', default: '0' }, // 1: objects report 2.x host load (B2 A/B only)
     'queue-ms': { type: 'string', default: '' }, // mongoEdge queueMs ('' = MEP default)
     reserve: { type: 'string', default: '' }, // POOL_RESERVE_CONNECTIONS ('' = MEP default)
@@ -100,7 +102,7 @@ if (a.mode === 'real') {
 const fnv1a = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } return h >>> 0; };
 const prefix = `pg${Date.now().toString(36)}`;
 const names = Array.from({ length: size }, (_, i) => `${prefix}-${fnv1a(uri).toString(36)}-${i}`);
-const env = { POOL_SIZE: String(size), POOL_MAX_CONNECTIONS: String(n('budget')), POOL_MAX_INFLIGHT: String(n('inflight')), POOL_IDLE_MS: String(n('idle-ms')), MONGODB_URI: uri, ...(a.reserve !== '' ? { POOL_RESERVE_CONNECTIONS: a.reserve } : {}) };
+const env = { POOL_SIZE: String(size), POOL_MAX_CONNECTIONS: String(n('budget')), POOL_MAX_INFLIGHT: String(n('inflight')), POOL_IDLE_MS: String(n('idle-ms')), MONGODB_URI: uri, ...(a.reserve !== '' ? { POOL_RESERVE_CONNECTIONS: a.reserve } : {}), ...(a['object-connections'] !== '' ? { POOL_OBJECT_CONNECTIONS: a['object-connections'] } : {}) };
 const counters = new Int32Array(new SharedArrayBuffer(8 * size));
 const mix = a.mix.split(',').map((p) => p.split(':')).map(([c, w]) => [c, Number(w)]);
 const coloFor = (i, total) => { let x = (i + 0.5) / total; for (const [c, w] of mix) { if (x < w) return c; x -= w; } return mix.at(-1)[0]; };
@@ -154,9 +156,13 @@ for (const rate of a.steps.split(',').map(Number)) {
   let peak = o0 ? o0.nodes.map((x) => x.current) : [];
   let polling = true;
   const poller = (async () => { while (polling) { await new Promise((r) => setTimeout(r, 1000)); const o = await observe().catch(() => null); if (o) peak = peak.map((p, i) => Math.max(p, o.nodes[i]?.current ?? 0)); } })();
+  // CPU budget of the whole setup for this step: every thread here, plus the proxy process and mongods.
+  const psCpu = () => { if (!m0) return 0; try { return execSync(`ps -o time= -p ${m0.pids.join(',')}`).toString().trim().split('\n').reduce((s2, t) => { const [mm, ss] = t.trim().split(':'); return s2 + Number(mm) * 60 + Number(ss); }, 0); } catch { return 0; } };
+  const ext0 = psCpu(), main0 = process.threadCpuUsage();
   const t0 = performance.now();
   const parts = await Promise.all(genWorkers.map((w) => new Promise((res) => { w.once('message', (m) => res(m.result)); w.postMessage({ run: { rate: rate / gens, sec: n('step-sec'), writeFrac: n('write'), ids: n('ids'), slo: n('slo') } }); })));
   const wall = (performance.now() - t0) / 1000;
+  const extCpuSec = psCpu() - ext0, mainCpu = process.threadCpuUsage(main0);
   polling = false; await poller;
   const o1 = await observe();
   const objs = await objStats(true);
@@ -188,6 +194,9 @@ for (const rate of a.steps.split(',').map(Number)) {
   console.log(`    MEP objects: sockets max per object ${row.objects.map((x) => x.socketsMax).join(',')} (Σ ${row.objects.reduce((s, x) => s + x.socketsMax, 0)}) | gate limits ${limits.length ? `${limits[0]}/${limits[Math.floor(limits.length / 2)]}/${limits.at(-1)}` : '-'} | socket checkout wait p50/p95/p99 ${r1(row.checkoutWaitMs.p50)}/${r1(row.checkoutWaitMs.p95)}/${r1(row.checkoutWaitMs.p99)} ms, failed ${row.objects.reduce((s, x) => s + x.checkoutFailed, 0)} | connect p50 ${r1(row.connectMs.p50)} ms (n ${row.connectMs.n})`);
   console.log(`    loop delay max per object ${row.objects.map((x) => r1(x.loop.max)).join(',')} ms | heap max ${r1(Math.max(...row.objects.map((x) => x.heapMb)))} MB | overloaded (queue/age) ${row.objects.reduce((s, x) => s + x.tally.overloadedAge, 0)} age | client attempts per offered ${(tr.attempts / Math.max(1, tr.offered)).toFixed(2)} per accepted ${(tr.attempts / Math.max(1, tr.calls)).toFixed(2)} waits ${tr.waitAttempts} spills ${tr.spillAttempts} refused ${tr.refused} overloaded ${tr.overloaded} | gen drift p99 ${r1(row.genDrift.p99)} max ${r1(row.genDrift.max)}`);
   const cpus = row.objects.map((x) => x.cpu).filter(Boolean);
+  const objCores = cpus.reduce((s2, c) => s2 + (c.cpuMs ?? 0), 0) / 1000 / wall, genCores = parts.reduce((s2, p) => s2 + (p.cpuMs ?? 0), 0) / 1000 / wall;
+  row.cpuBudget = { objectCores: objCores, generatorCores: genCores, mainCores: (mainCpu.user + mainCpu.system) / 1e6 / wall, proxyAndMongodCores: extCpuSec / wall, machineCores: (await import('node:os')).cpus().length };
+  console.log(`    CPU budget (cores): objects ${objCores.toFixed(2)} | generators ${genCores.toFixed(2)} | main ${row.cpuBudget.mainCores.toFixed(2)} | proxy+mongod ${row.cpuBudget.proxyAndMongodCores.toFixed(2)} | total ${(objCores + genCores + row.cpuBudget.mainCores + row.cpuBudget.proxyAndMongodCores).toFixed(2)} of ${row.cpuBudget.machineCores} | CPU µs per successful call (objects) ${((cpus.reduce((s2, c) => s2 + (c.cpuMs ?? 0), 0) * 1000) / Math.max(1, out.ok)).toFixed(0)}`);
   if (cpus.length) console.log(`    object threads: ELU max ${Math.max(...cpus.map((c) => c.elu)).toFixed(2)} mean ${(cpus.reduce((s2, c) => s2 + c.elu, 0) / cpus.length).toFixed(2)} | CPU ms/s per object max ${Math.max(...cpus.map((c) => (c.cpuMs ?? 0) / (c.wallMs / 1000))).toFixed(0)} | CPU µs per offered call ${((cpus.reduce((s2, c) => s2 + (c.cpuMs ?? 0), 0) * 1000) / Math.max(1, out.sent)).toFixed(0)} | GC ms/s max ${Math.max(...cpus.map((c) => c.gcMs / (c.wallMs / 1000))).toFixed(1)} | load ${(await import('node:os')).loadavg()[0].toFixed(1)}`);
   const top = Object.entries(errors).sort((p, q) => q[1] - p[1]).slice(0, 4);
   if (top.length) console.log(`    errors ${JSON.stringify(Object.fromEntries(top))}`);
@@ -200,7 +209,7 @@ if (n('after') > 0) {
 
 mkdirSync(join(HERE, 'results'), { recursive: true });
 const file = join(HERE, 'results', `${a.label}-${prefix}.json`);
-const { execSync } = await import('node:child_process');
+
 writeFileSync(file, JSON.stringify({ commit: execSync('git rev-parse --short HEAD', { cwd: HERE }).toString().trim(), dirty: execSync('git status --porcelain src', { cwd: HERE }).toString().trim() !== '', loadavgAtEnd: (await import('node:os')).loadavg(), args: a, overload, regions: REGIONS, m0: m0?.cfg ?? null, names, results }, null, 1));
 console.log(`\n  saved ${file}`);
 await observer?.close();

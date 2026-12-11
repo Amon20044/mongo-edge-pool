@@ -118,6 +118,59 @@ A sampled heap profile (`--heap-prof`) shows only allocations alive at the end (
 
 Then the choice is, per resize, `handshakes × cost` against `over-reservation × budget scarcity`. If the resize rate is low, swap wins (tightest reservation). If it is high, fixed or large blocks win.
 
+### 0.4 Session 5: per-call cost, the laptop's scheduler, and the Rust server (`server/`)
+
+**Per-call cost, single process** (`bench/percall.mjs`, median of 3–5 runs):
+
+| Path | CPU µs per call | Bytes allocated per call |
+|---|---|---|
+| MEP object, instant fake driver | 4.1 | 11,373 |
+| `mongoEdge` client + object | 7.9 | 18,685 |
+| A refusal | 0.7 | 2,753 |
+| Raw driver, pool 8, ~2.6k ops/s | 125–150 | 44,893–49,329 |
+| MEP object + driver, pool 8 | 181–226 | 62,343–62,898 |
+
+- MEP adds about 50–75 µs and 13–17 KB per call over the driver at the same rate.
+- `Db`/`Collection` handle cache: −8% bytes per call; CPU change within noise (not credited).
+
+**Why the playground saturated:**
+- This M5 has 4 performance and 6 efficiency cores.
+- 8 worker threads doing identical work took 473–508 ms of CPU and 679–740 ms of wall time, against 315 ms for one.
+- The whole playground used 3–4 of 10 cores while object event loops sat at ELU 1.0. Threads were waiting for cores and running on efficiency cores.
+- Foreground apps (a video call, Chrome, a VM, the Scrut agent) took the fast cores.
+- **The playground's ceiling there is this laptop's scheduling, not MEP's CPU.** Its throughput numbers are not progress or regression evidence.
+
+**Rust server** (`server/`, official `mongodb` 3 driver, Tokio, Axum; one shared Client, max_pool_size 450, permits = sockets, `queueMs` 200):
+
+| Correctness | 9/9 checks pass (`bench/server-check.mjs`) |
+|---|---|
+| Results | findOne, find sort/limit, countDocuments |
+| Auth and scope | bad token 401, database outside scope 403, unsupported op 400 |
+| Writes | insertOne, duplicate key → 11000 (run once, not retried), deleteOne |
+
+**Load, warm, `bench/server-load.mjs`** (open loop, 95% findOne / 5% insertOne, same local cluster at 200 ms/op; the raw-driver ceiling that day was 2,158–2,183/s):
+
+| Offered | HTTP/1.1 keep-alive (3 runs) | HTTP/2, hyper default stream limit (3 runs) | **HTTP/2, `MEP_H2_MAX_STREAMS` 4096 (3 runs)** |
+|---|---|---|---|
+| 2,000/s | 100.00% · 1,979–1,980 ok/s · p99 223–259 | 100.00% · 1,978–1,980 · p99 229–257 | **100.00% · 1,979–1,980 · p99 219–257** |
+| 2,100/s | 100.00% · 2,072–2,078 · p99 259–282 | 100.00% · 2,077–2,078 · p99 221–244 | **100.00% · 2,078–2,079 · p99 219–220** |
+| 2,500/s | ok 2,177–2,184 = goodput; p99 ~415 | ok 2,159–2,181 but **goodput 262–264** (p50 1.3–1.5 s) | **ok = goodput 2,186–2,193; p99 412–415** |
+| 3,000/s | (earlier: 1,612 ok/s, p99 4.4 s; network errors under high machine load) | — | **ok = goodput 2,185–2,188; p99 415–416** |
+
+**Server-side figures:**
+- CPU: 0.30–0.43 cores in total, 144–205 µs per successful call.
+- Sockets created: 450 for 518k ok calls, 0 closed, 0 checkout failures.
+
+**Networking findings, each with its fix:**
+1. **HTTP/1.1 couples concurrency to connections.** Under rising latency, the client opened thousands of sockets and hit network errors (11k–20k per step in two runs at load 13–27). Fix: HTTP/2 multiplexing.
+2. **HTTP/2 queued invisibly in the transport** once the per-connection stream limit was reached, so MEP's admission never saw the excess. Fix: the server advertises 4,096 streams per connection (16 sessions gave the same result: 2,126–2,160 goodput). Waiting now happens only in admission, bounded by `queueMs` and refused fast with Retry-After.
+3. TCP_NODELAY on accepted sockets.
+
+**Local targets** (2,100+ sustainable ok/s; ≥ 99.9% at 2,000 offered; goodput reported separately) are **met by the Rust server in every repetition**, with no safety mechanism disabled and no semantic change. Open:
+- cold start: the first 1,000/s step with sockets not yet open gave 88% (`maxConnecting` 2 per pool);
+- not yet compared with a minimal Axum gateway without MEP admission (the review's control);
+- not yet measured on a real VPS pair.
+
 ## 1. Where each number comes from
 
 | Setup | What it is | Cost |

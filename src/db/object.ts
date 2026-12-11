@@ -513,7 +513,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     const ids = items.map((i) => i.id);
     const docs = await rt.host.run((client) =>
       rt.gate.run(lane, async () => {
-        const collection = client.db(db).collection(coll);
+        const collection = collectionOf(client, db, coll);
         const find = collection['find'] as (f: unknown, o?: unknown) => { toArray(): Promise<Array<Record<string, unknown>>> };
         return find.call(collection, { _id: { $in: ids } }, projection ? { projection } : undefined).toArray();
       })
@@ -530,7 +530,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     const failed = new Map<number, Error>();
     await rt.host.run((client) =>
       rt.gate.run(lane, async () => {
-        const collection = client.db(db).collection(coll);
+        const collection = collectionOf(client, db, coll);
         try {
           await (collection['insertMany'] as (d: unknown[], o: unknown) => Promise<unknown>).call(collection, docs, { ordered: false });
         } catch (error) {
@@ -569,10 +569,40 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   }
 
   /** Calls any method; applies a cursor chain; returns a cursor (raw) or the awaited result. */
+  /**
+   * Driver handles, cached per client: MongoClient.db() and Db.collection() build a new handle and
+   * re-resolve options on every call, which measured 10 % of an object's CPU per operation
+   * (bench/percall.mjs --mode driver, profile). Handles are immutable; sessions and options are still
+   * passed per operation, so semantics are unchanged. Bounded: 256 databases and 1,024 collections per
+   * client (cleared when exceeded); a closed client's entry goes with it (WeakMap). O(1).
+   */
+  const handles = new WeakMap<object, Map<string, { db: DbLike; colls: Map<string, CollectionLike> }>>();
+  function dbOf(client: MongoClientLike, name: string): { db: DbLike; colls: Map<string, CollectionLike> } {
+    let byDb = handles.get(client);
+    if (!byDb) handles.set(client, (byDb = new Map()));
+    let entry = byDb.get(name);
+    if (!entry) {
+      if (byDb.size >= 256) byDb.clear();
+      entry = { db: client.db(name), colls: new Map() };
+      byDb.set(name, entry);
+    }
+    return entry;
+  }
+  function collectionOf(client: MongoClientLike, db: string, coll: string): CollectionLike {
+    const entry = dbOf(client, db);
+    let c = entry.colls.get(coll);
+    if (!c) {
+      if (entry.colls.size >= 1024) entry.colls.clear();
+      c = entry.db.collection(coll);
+      entry.colls.set(coll, c);
+    }
+    return c;
+  }
+
   async function invoke(client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike | null): Promise<{ cursor: AsyncCursor } | { value: unknown }> {
     const op = String(call.op);
     if (!op || op.startsWith('_') || denied.has(op)) throw invalid(op === 'watch' ? 'watch (change streams) is not supported: it needs a connection that stays open; use a server or a container' : `${op} is not allowed`);
-    const target = call.target === 'db' ? (client.db(db) as unknown as CollectionLike) : client.db(db).collection(call.coll);
+    const target = call.target === 'db' ? (dbOf(client, db).db as unknown as CollectionLike) : collectionOf(client, db, call.coll);
     const method = target[op];
     if (typeof method !== 'function') throw invalid(`${call.target === 'db' ? 'db' : 'collection'}.${op} is not a method of this driver`);
     let result: unknown = method.apply(target, session ? withSession(op, args, session) : args);
@@ -638,7 +668,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   /** Runs a call inside a session's transaction; an idempotency key is checked and stored in it. */
   async function performKeyed(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[], session: SessionLike, deadline: number | null): Promise<unknown> {
     if (!call.idempotencyKey) return perform(client, db, call, args, session, deadline);
-    const store = client.db(db).collection(idempotencyCollection);
+    const store = collectionOf(client, db, idempotencyCollection);
     ensureTtl(rt, client, db);
     const prev = (await (store['findOne'] as (f: unknown, o: unknown) => Promise<unknown>).call(store, { _id: call.idempotencyKey }, { session })) as { result?: unknown } | null;
     if (prev) return codec.decode(storedPayload(prev.result));
@@ -651,7 +681,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   function ensureTtl(rt: Runtime, client: MongoClientLike, db: string): void {
     if (rt.ttlIndexed.has(db)) return;
     rt.ttlIndexed.add(db);
-    const store = client.db(db).collection(idempotencyCollection);
+    const store = collectionOf(client, db, idempotencyCollection);
     void (store['createIndex'] as (k: unknown, o: unknown) => Promise<unknown>).call(store, { at: 1 }, { expireAfterSeconds: idempotencyTtlSec }).catch(() => rt.ttlIndexed.delete(db));
   }
 
@@ -693,7 +723,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
   /** A write that runs at most once per key: the key and the encoded result are stored in the same transaction. */
   async function idempotent(rt: Runtime, client: MongoClientLike, db: string, call: OpCall, args: unknown[]): Promise<Payload> {
     if (typeof client.startSession !== 'function') throw invalid('idempotency keys need sessions (a replica set)');
-    const store = client.db(db).collection(idempotencyCollection);
+    const store = collectionOf(client, db, idempotencyCollection);
     ensureTtl(rt, client, db);
     const key = call.idempotencyKey as string;
     const session = client.startSession();

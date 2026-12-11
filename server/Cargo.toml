@@ -1,0 +1,18 @@
+[package]
+name = "mep-server"
+version = "0.1.0"
+edition = "2021"
+description = "MongoDB Edge Pool: self-hosted runtime (VPS). HTTP+BSON gateway over the official MongoDB Rust driver, with MEP admission, deadlines and metrics."
+license = "MIT"
+publish = false
+
+[dependencies]
+mongodb = "3"
+bson = "2"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["http2"] }
+serde = { version = "1", features = ["derive"] }
+futures = "0.3"
+anyhow = "1"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
