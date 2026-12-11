@@ -15,7 +15,7 @@
 //! GET /v1/stats → JSON counters (permits, waiting, refused, ok, failed, sockets created/closed).
 //!
 //! Env: MONGODB_URI (required), MEP_LISTEN (127.0.0.1:8787), MEP_MAX_POOL_SIZE (64),
-//! MEP_MAX_CONNECTING (2), MEP_QUEUE_MS (200), MEP_TOKEN (unset = no auth; set it on any real host),
+//! MEP_MAX_CONNECTING (8), MEP_QUEUE_MS (200), MEP_TOKEN (unset = no auth; set it on any real host),
 //! MEP_DATABASES (comma list, unset = any), MEP_MAX_BODY_BYTES (4 MiB).
 
 use std::{
@@ -63,6 +63,8 @@ struct App {
     max_permits: usize,
     queue_ms: u64,
     token: Option<String>,
+    /// MEP_ADMISSION=0 turns admission off (a bare gateway): for the A/B control only.
+    admission: bool,
     databases: Option<Vec<String>>,
     c: Arc<Counters>,
 }
@@ -81,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
     opts.app_name = Some("mep-server".into());
     opts.max_pool_size = Some(max_pool);
     opts.min_pool_size = Some(0);
-    opts.max_connecting = Some(env_num("MEP_MAX_CONNECTING", 2) as u32);
+    opts.max_connecting = Some(env_num("MEP_MAX_CONNECTING", 8) as u32); // 8: a VPS has no Cloudflare 6-connection cap; 2 left cold starts at 99.92% (bench, 2 runs)
     opts.max_idle_time = Some(Duration::from_secs(20));
     let cc = counters.clone();
     opts.cmap_event_handler = Some(EventHandler::callback(move |ev: CmapEvent| match ev {
@@ -105,11 +107,13 @@ async fn main() -> anyhow::Result<()> {
         permits: Arc::new(Semaphore::new(max_permits)),
         max_permits,
         queue_ms: env_num("MEP_QUEUE_MS", 200),
+        admission: std::env::var("MEP_ADMISSION").map(|v| v != "0").unwrap_or(true),
         token: std::env::var("MEP_TOKEN").ok().filter(|t| !t.is_empty()),
         databases: std::env::var("MEP_DATABASES").ok().map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()),
         c: counters,
     });
 
+    let app_admission = app.admission;
     let router = Router::new()
         .route("/v1/execute", post(execute))
         .route("/v1/stats", get(stats))
@@ -123,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
     // refused fast with Retry-After), never invisibly in the transport: with hyper's default limit a
     // client queued streams locally and goodput at 2,500/s fell from ~2,150/s to ~263/s (bench, 3 runs).
     let max_streams = env_num("MEP_H2_MAX_STREAMS", 4096) as u32;
-    eprintln!("mep-server listening on {listen}, max_pool_size {max_pool}, h2 max streams {max_streams}");
+    eprintln!("mep-server listening on {listen}, max_pool_size {max_pool}, h2 max streams {max_streams}, admission {}", if app_admission { "on" } else { "OFF (control)" });
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true); // small request/response frames: no Nagle delay
@@ -191,16 +195,20 @@ async fn execute(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
     }
 
     // Admission: one permit per call in flight, waiting at most `queue`. Refused = nothing ran.
+    let _permit = if !app.admission {
+        None // control: no permits, no queue bound; the driver's own pool wait is all there is
+    } else {
     app.c.waiting.fetch_add(1, Relaxed);
     let permit = tokio::time::timeout(queue, app.permits.clone().acquire_owned()).await;
     app.c.waiting.fetch_sub(1, Relaxed);
-    let _permit = match permit {
-        Ok(Ok(p)) => p,
+    match permit {
+        Ok(Ok(p)) => Some(p),
         _ => {
             app.c.refused.fetch_add(1, Relaxed);
             let waiting = app.c.waiting.load(Relaxed).max(0) as u64;
             return bson_reply(StatusCode::SERVICE_UNAVAILABLE, doc! { "ok": false, "busy": true, "reason": "wait timeout", "retryAfterMs": (100 + waiting * 2).min(5000) as i64 }, Some((100 + waiting * 2).min(5000)));
         }
+    }
     };
     app.c.in_flight.fetch_add(1, Relaxed);
     let mut results = Vec::with_capacity(parsed.len());
