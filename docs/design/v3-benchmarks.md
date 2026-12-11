@@ -240,6 +240,39 @@ Kept unchanged, because they are correct and out of the hot path:
 
 Expected result: fewer options to tune, fewer states that can interact, and less per-call work.
 
+### 5.1 Dynamic, growable, configured (direction agreed 2026-12-11)
+
+**Nothing capacity-related is hard-coded.** Every limit is either learned or set in a variable with a
+documented default. MEP grows from zero to what the connection budget, the database and Cloudflare allow,
+and no further.
+
+| Variable (new or changed) | Default | What it bounds |
+|---|---|---|
+| `POOL_MAX_CONNECTIONS` | 0 (no budget) | Connections per node for the whole pool, the node's limit (M0: 500) |
+| `POOL_RESERVE_CONNECTIONS` | 5%, at least 4 (**done**) | Never leased; kept for other clients |
+| learned at run time | — | pool-0 reads `serverStatus.connections` (allowed on M0); leasable = min(budget − reserve, current limit − other clients) (O5) |
+| `POOL_QUEUE_MS` (client `queueMs`) | min(1000, timeout ÷ 4) (**done** as a client option) | Queue time per attempt; set it to the SLO minus the operation time |
+| `POOL_OBJECT_MAX_RPS` | 800 | Cloudflare's per-object soft limit (~1,000 req/s, documented); above it the router spreads load before the object stalls (O4) |
+| `POOL_RPC_RETRIES` / `POOL_RPC_RETRY_MS` | 1 / 2000 | Cloudflare's automatic DO retries per stub (`getByName(name, { retry })`; default 4 / 10 s), so the observed attempt amplification is bounded and known (gap 4) |
+| `POOL_MAX_CONNECTING` | 2 | Sockets one object opens at once (Cloudflare counts `connect()` toward 6 per invocation) |
+| `POOL_SIZE` / `POOL_CELLS` | as today | Ceiling on objects; objects still wake only under load |
+
+### 5.2 Pool-0's SQLite as the central state, off the data path
+
+Pool-0 already keeps the leases in its Durable Object SQLite. In 3.0 that same SQLite becomes the single
+source of truth for everything shared, and nothing a request waits on is read from it:
+
+| Table | Holds | Used for |
+|---|---|---|
+| `leases` | object, epoch, granted, held, expires | The connection budget; the **epoch** fences a reclaimed object, which must not open sockets on a stale epoch (gap 2) |
+| `nodes` | node, limit, current, others, sampled at | The learned budget (O5) |
+| `load` | object, calls/s, in-flight, refused/s, updated at | Routing hints: two choices by load, spreading before `POOL_OBJECT_MAX_RPS` (O4) |
+| `topology` | version, objects, cells, expires | Cold Worker bootstrap and incremental updates (gap 6): replies carry the version, and a stale isolate refreshes in the background |
+
+Everything travels on the existing 1 s beats and on replies: one SQLite transaction per beat (O(objects)),
+and nothing on the request path. If pool-0 is unreachable, objects keep their last lease until it expires,
+then fall back to the even static share (O3). No request ever waits for coordination.
+
 ## 6. The 12 review-3 gaps: status
 
 | # | Gap | Status |
