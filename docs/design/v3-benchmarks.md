@@ -91,6 +91,33 @@ A sampled heap profile (`--heap-prof`) shows only allocations alive at the end (
 2. Fix the cheap, certain costs: stackless `OverloadError`; cache `Db`/`Collection` per runtime; one timer per queue instead of one per waiter (§D7 already).
 3. Re-measure **CPU µs per call at a fixed, unsaturated rate** (1,000/s), which is far less noisy than saturated throughput. Then the 2,000/3,000 A/B again.
 
+### 0.3 E-B1: fixed client vs generation swap vs geometric blocks (3 repetitions)
+
+**Setup:**
+- `bench/playground/blocks.mjs`, against the local cluster (200 ms per op).
+- Demand phases 8 → 64 → 16 → 48 → 4 concurrent ops, 8 s each; the same semaphore target for every strategy.
+- Order alternated per repetition. Raw: `results/eb1-run.log`, `results/eb1-be1311b-*.json`.
+
+| | fixed (one client, maxPoolSize 64) | swap (one client per size) | blocks (4,4,8,16,32) |
+|---|---|---|---|
+| ok/s by phase (3 runs) | 37–39 / 305–307 / 84 / 234 / 24–25 | 39 / 303–305 / 84 / 231–232 / 25 | 38–39 / 281–310 / 84 / 230–235 / 25–26 |
+| Handshakes | 64 | 140 | 96 |
+| Peak physical sockets (3 nodes, incl. monitors) | 67 | 75–78 | 79 |
+| Mean reserved vs in use | 67 vs 28 | 32 vs 28 | 40–41 vs 27–28 |
+| SDAM heartbeats | 15 | 19–23 | 51–54 |
+| Process CPU per 1k ops | 288–480 ms | 382–447 ms | 263–455 ms (the spread is larger than the differences) |
+
+**Reading:**
+- **No goodput difference** at this scale.
+- The strategies trade **reservation tightness** (swap 1.1×, blocks 1.5×, fixed 2.4× of use) against **handshakes** (fixed 1×, blocks 1.5×, swap 2.2×) and **SDAM / monitoring** (blocks 3.5× heartbeats, +1 monitor per block per node).
+- Locally a handshake is cheap. On Atlas it costs TLS + SCRAM (about 20–100 ms and mongod CPU), so the handshake count matters more there.
+
+**Decision DR-8: blocks stay the plan, not yet locked.** The deciding variable is the **resize rate** of real workloads. Two measurements are next:
+1. resizes per minute during playground ramps and the M0 throttle;
+2. the cost of one handshake against real Atlas (bounded, free tier).
+
+Then the choice is, per resize, `handshakes × cost` against `over-reservation × budget scarcity`. If the resize rate is low, swap wins (tightest reservation). If it is high, fixed or large blocks win.
+
 ## 1. Where each number comes from
 
 | Setup | What it is | Cost |
