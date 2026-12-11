@@ -446,3 +446,19 @@ test('cells: a Worker whose cell count differs from POOL_CELLS is refused before
   await assert.rejects(items.updateOne({ _id: 1 }, { $set: { x: 1 } }), (e) => e instanceof MongoEdgeError && /POOL_CELLS=1/.test(e.message));
   assert.equal(c.stats.updateOne, 0, 'nothing ran');
 });
+
+test('queueMs bounds how long a call queues in an object, apart from its deadline; refused calls never ran', async () => {
+  const c = cluster();
+  c.coll('shop', 'items').push({ _id: 1 });
+  const env = { MONGODB_URI: 'mongodb://env', POOL_MAX_INFLIGHT: '1' };
+  const pool = rpcNamespace({ c, env, objectOptions: { clientOptions: { maxPoolSize: 1 } }, perObject: () => ({ delayMs: 60 }) });
+  const edge = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, size: 1, queueMs: 20, timeoutMs: 5000, retryBudget: { ratio: 0, minPerSecond: 0, maxTokens: 1 } });
+  const items = edge.db('shop').collection('items');
+  const t0 = Date.now();
+  const settled = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => items.updateOne({ _id: 1 }, { $set: { [`k${i}`]: i } })));
+  const refused = settled.filter((s) => s.status === 'rejected');
+  assert.ok(refused.length >= 3, `${refused.length} refused`);
+  assert.ok(refused.every((s) => s.reason instanceof MongoEdgeBusyError), refused.map((s) => s.reason?.message).join());
+  assert.equal(c.stats.updateOne, settled.length - refused.length, 'refused writes never ran');
+  assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms: nobody queued toward the 5 s deadline`);
+});

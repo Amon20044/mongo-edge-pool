@@ -17,12 +17,26 @@ function window(a, { latency = 50, waiting = 0, inFlight = a.limit, overloaded =
   return a.limit;
 }
 
-test('elastic growth: ×1.5 per healthy window while calls wait, never above the ceiling', () => {
+test('elastic growth: to the larger of ×1.5 and the measured demand (in flight + waiting), never above the ceiling', () => {
   const a = new AdaptiveLimit({ initial: 8, min: 1, max: 100, burst: 0.5, shrink: 0.75, floor: 8 });
   const seen = [];
   for (let i = 0; i < 8; i += 1) seen.push(window(a, { waiting: 5 }));
-  assert.deepEqual(seen, [12, 18, 27, 41, 62, 93, 100, 100]);
+  assert.deepEqual(seen, [13, 20, 30, 45, 68, 100, 100, 100], '8 + 5 waiting = 13 beats 8 × 1.5 = 12');
   assert.equal(a.wanted(), 100, 'at the ceiling it wants no more than hardMax');
+
+  // A cold burst: 8 running and 52 waiting reaches 60 in one window, not in five (12, 18, 27, 41, 62).
+  const b = new AdaptiveLimit({ initial: 8, min: 1, max: 100, burst: 0.5, shrink: 0.75, floor: 8 });
+  assert.equal(window(b, { waiting: 52 }), 60);
+  const c = new AdaptiveLimit({ initial: 8, min: 1, max: 40, burst: 0.5 });
+  assert.equal(window(c, { waiting: 500 }), 40, 'demand never passes the ceiling');
+  assert.equal(c.wanted(), 40);
+
+  // demandCeiling (an object's fair share): one jump stops there, then growth is ×1.5 again.
+  const d = new AdaptiveLimit({ initial: 8, min: 1, max: 100, burst: 0.5, demandCeiling: 30 });
+  assert.equal(window(d, { waiting: 200 }), 30, 'the jump stops at the fair share');
+  assert.equal(window(d, { waiting: 200 }), 45, 'then ×1.5');
+  const e = new AdaptiveLimit({ initial: 8, min: 1, max: 100, burst: 0.5, growToDemand: false });
+  assert.equal(window(e, { waiting: 200 }), 12, 'growToDemand: false keeps ×1.5 only');
 });
 
 test('elastic growth needs waiting calls: a full limit with no queue grows one step', () => {
@@ -255,7 +269,7 @@ const req = (slot) => ({ v: PROTOCOL_VERSION, db: 'd', calls: [{ coll: 'c', op: 
 test('an object grows its connections under load inside its lease, and reports real sockets from the driver', async () => {
   const seen = { peak: 0, clients: [] };
   const P = defineMongoObject({ base: class {}, MongoClient: cmapClient(4, seen), beatMs: 5 });
-  const pool = poolNamespace(P, { MONGODB_URI: 'mongodb://x', POOL_MAX_CONNECTIONS: '60', POOL_SIZE: '2' });
+  const pool = poolNamespace(P, { MONGODB_URI: 'mongodb://x', POOL_MAX_CONNECTIONS: '60', POOL_RESERVE_CONNECTIONS: '0', POOL_SIZE: '2' });
   const one = pool.get(pool.idFromName('mongo-e-1'));
   const zero = pool.get(pool.idFromName('mongo-e-0'));
   await one.execute(req(1));
@@ -279,15 +293,15 @@ test('an object grows its connections under load inside its lease, and reports r
 });
 
 test('cells: POOL_CELLS splits POOL_MAX_CONNECTIONS, each cell leases only its part, together never more', async () => {
-  const config = readPoolConfig({ POOL_MAX_CONNECTIONS: '400', POOL_CELLS: '4', POOL_SIZE: '8' });
+  const config = readPoolConfig({ POOL_MAX_CONNECTIONS: '400', POOL_RESERVE_CONNECTIONS: '0', POOL_CELLS: '4', POOL_SIZE: '8' });
   assert.deepEqual({ cells: config.cells, cellConnections: config.cellConnections, warnings: config.warnings }, { cells: 4, cellConnections: 100, warnings: [] });
-  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '400' }).cellConnections, 400, 'one cell: the whole budget');
-  assert.match(readPoolConfig({ POOL_MAX_CONNECTIONS: '40', POOL_CELLS: '8', POOL_SIZE: '4' }).warnings.join(), /leaves 5 connections per cell/);
+  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '400', POOL_RESERVE_CONNECTIONS: '0' }).cellConnections, 400, 'one cell: the whole budget');
+  assert.match(readPoolConfig({ POOL_MAX_CONNECTIONS: '40', POOL_RESERVE_CONNECTIONS: '0', POOL_CELLS: '8', POOL_SIZE: '4' }).warnings.join(), /leaves 5 connections per cell/);
   assert.equal(readPoolConfig({ POOL_CELLS: '65' }).cells, 1, 'out of range: the default, with a warning');
 
   const seen = { peak: 0, clients: [] };
   const P = defineMongoObject({ base: class {}, MongoClient: cmapClient(4, seen), beatMs: 5 });
-  const pool = poolNamespace(P, { MONGODB_URI: 'mongodb://x', POOL_MAX_CONNECTIONS: '60', POOL_SIZE: '2', POOL_CELLS: '2' });
+  const pool = poolNamespace(P, { MONGODB_URI: 'mongodb://x', POOL_MAX_CONNECTIONS: '60', POOL_RESERVE_CONNECTIONS: '0', POOL_SIZE: '2', POOL_CELLS: '2' });
   const cellReq = (base, slot) => ({ ...req(slot), from: { pool: 'mongo', slot, base, cells: 2 } });
   const a = pool.get(pool.idFromName('mongo-e-1'));
   const b = pool.get(pool.idFromName('mongo-e-c1-1'));

@@ -116,6 +116,12 @@ export interface OpRequest {
    */
   wait?: boolean | undefined;
   /**
+   * The longest this call may wait for admission in the object (its queue), in ms, apart from
+   * `budgetMs`: past it the object refuses (busy, nothing ran) so the caller can go elsewhere or give
+   * up, instead of spending its whole deadline in a queue. Default: `budgetMs`.
+   */
+  maxQueueMs?: number | undefined;
+  /**
    * Which pool and slot the caller addressed, and `base`, the object-name prefix (`<prefix>-<cluster>`):
    * object `slot` is named `<base>-<slot>`, and object 0 (`<base>-0`) coordinates the pool.
    */

@@ -79,7 +79,7 @@ export interface SessionLike {
 export interface MongoClientLike {
   connect(): Promise<unknown>;
   /** The driver's events; the object counts open sockets per node from `connectionCreated` and `connectionClosed`. */
-  on?(event: string, listener: (event: { address?: string }) => void): unknown;
+  on?(event: string, listener: (event: { address?: string; reason?: string }) => void): unknown;
   close(): Promise<void>;
   db(name: string): DbLike;
   startSession?(): SessionLike;
@@ -208,7 +208,7 @@ export interface MongoObjectStats {
      * pool events), the gate's limit now, what it would take if its lease allowed, and whether the
      * limit is elastic (grows and shrinks between 1 and maxPoolSize).
      */
-    connections: { open: number | null; limit: number; wanted: number; elastic: boolean };
+    connections: { open: number | null; limit: number; wanted: number; elastic: boolean; refusals: number; held: number | null; connectionErrors: number };
     gate: ReturnType<Gate['stats']>;
     consolidated: number;
     batched: { batches: number; items: number };
@@ -263,6 +263,9 @@ export interface MongoObject extends MongoObjectRpc {
   fetch(request: Request): Promise<Response>;
 }
 
+/** How long a connection refusal holds an object's ceiling at the sockets it had, in ms. */
+const REFUSAL_HOLD_MS = 15_000;
+
 /** Experiment instrumentation: one id per isolate, set by the first instrumented object constructed in it. */
 let isolateTag: string | null = null;
 
@@ -307,6 +310,8 @@ interface Runtime {
   sockets: Map<string, number>;
   /** The driver reported pool events at least once, so `sockets` is real. */
   socketsKnown: boolean;
+  /** New sockets the node refused (checkout failed with a connection error). */
+  refusals: number;
   flights: SingleFlight<Payload>;
   finder: Batcher<{ id: unknown }, Payload> | null;
   inserter: Batcher<{ doc: Record<string, unknown> }, Payload> | null;
@@ -428,6 +433,9 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       : config.cellConnections > 0 ? planConnections({ maxConnections: config.cellConnections, poolSize: config.size, replicaSetMembers: config.replicaSetMembers }).maxPoolSize
       : 8;
     const start = Math.min(8, maxPoolSize);
+    // One jump to demand may take this object to its even share of the leasable budget, no further:
+    // past it, growth is gradual, so the first busy objects cannot take a node's last sockets at once.
+    const fairShare = config.cellConnections > 0 ? Math.max(start, Math.floor(config.cellConnections / config.size) - MONITOR_SOCKETS) : maxPoolSize;
     const elastic = maxPoolSize > start;
     const wake = plan ? plan.wake : maxPoolSize;
     const host = createPoolHost<MongoClientLike>({
@@ -442,6 +450,13 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
             const at = String(e?.address ?? '');
             rt.socketsKnown = true;
             rt.sockets.set(at, (rt.sockets.get(at) ?? 0) + 1);
+          });
+          // The node refused a new socket (its connection limit, shared with other clients): hold this
+          // object at the sockets it has for a while instead of reading the failures as slowness.
+          client.on('connectionCheckOutFailed', (e) => {
+            if (e?.reason !== 'connectionError') return;
+            rt.refusals += 1;
+            rt.gate.holdAt(Math.max(1, rt.socketsKnown ? busiestNode(rt.sockets) : rt.gate.admission.inFlight - 1), REFUSAL_HOLD_MS);
           });
           client.on('connectionClosed', (e) => {
             const at = String(e?.address ?? '');
@@ -463,10 +478,10 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     });
     // Elastic: start at 8, grow ×1.5 per healthy second while calls wait for a slot, shrink ×0.75
     // per second it uses under half, back off ×0.7 when MongoDB slows down or refuses.
-    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: start, min: 1, max: maxPoolSize, ...(elastic ? { burst: 0.5, shrink: 0.75, floor: start } : {}), ...(adaptiveOverrides ?? {}) }, targetDelayMs });
+    const gate = new Gate({ ...(lanes ? { lanes } : {}), limit: { initial: start, min: 1, max: maxPoolSize, ...(elastic ? { burst: 0.5, shrink: 0.75, floor: start, demandCeiling: fairShare } : {}), ...(adaptiveOverrides ?? {}) }, targetDelayMs });
     // Fail safe: until object 0 grants a lease, the object runs inside the wake reserve object 0 keeps for it.
     if (leased) gate.capAt(wake);
-    const rt: Runtime = { host, gate, leased, elastic, start, wake, sockets: new Map(), socketsKnown: false, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, leaseUntil: 0, failures: 0, retryAt: 0, lastError: null } };
+    const rt: Runtime = { host, gate, leased, elastic, start, wake, sockets: new Map(), socketsKnown: false, refusals: 0, flights: new SingleFlight<Payload>(), finder: null, inserter: null, maxPoolSize, ttlIndexed: new Set(), peers: { peers: [], readAt: -Infinity }, cluster: fnv1a(uri).toString(36), coord: { lastAt: -Infinity, running: false, epoch: undefined, granted: null, leaseUntil: 0, failures: 0, retryAt: 0, lastError: null } };
     if (batch) {
       const windowMs = batch.windowMs ?? 2;
       const maxSize = batch.maxSize ?? 100;
@@ -740,7 +755,10 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     if (strictLanes.has(lane)) extra += Math.max(0, adminReserve);
     return { extra, cap };
   };
-  const gateOptions = (request: { wait?: boolean | undefined; budgetMs?: number | undefined }): AcquireOptions => ({ timeoutMs: request.budgetMs ?? 30_000, patient: request.wait === true });
+  const gateOptions = (request: { wait?: boolean | undefined; budgetMs?: number | undefined; maxQueueMs?: number | undefined }): AcquireOptions => ({
+    timeoutMs: Math.min(request.budgetMs ?? 30_000, typeof request.maxQueueMs === 'number' && request.maxQueueMs >= 0 ? request.maxQueueMs : Infinity),
+    patient: request.wait === true,
+  });
 
   const abortTx = async (h: Held<TxValue>): Promise<void> => {
     await h.value.session.abortTransaction?.();
@@ -1312,7 +1330,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           limit: rt.host.limit,
           maxPoolSize: rt.maxPoolSize,
           connection: rt.host.stats().connection,
-          connections: { open: rt.socketsKnown ? busiestNode(rt.sockets) : null, limit: rt.gate.admission.limit, wanted: rt.gate.adaptive.wanted(), elastic: rt.elastic },
+          connections: { open: rt.socketsKnown ? busiestNode(rt.sockets) : null, limit: rt.gate.admission.limit, wanted: rt.gate.adaptive.wanted(), elastic: rt.elastic, refusals: rt.refusals, held: rt.gate.held(), connectionErrors: rt.gate.connectionErrors },
           gate: rt.gate.stats(),
           consolidated: rt.flights.stats().shared,
           batched: {

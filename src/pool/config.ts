@@ -4,7 +4,7 @@
 /** Cloudflare location hints: https://developers.cloudflare.com/durable-objects/reference/data-location/ */
 export const LOCATION_HINTS: readonly string[] = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me']);
 
-type IntegerKey = 'size' | 'cells' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'objectConnections' | 'replicaSetMembers';
+type IntegerKey = 'size' | 'cells' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'reserveConnections' | 'objectConnections' | 'replicaSetMembers';
 
 /** key → [var suffix, default, min, max, meaning] */
 const INTEGERS: Readonly<Record<IntegerKey, readonly [string, number, number, number, string]>> = {
@@ -15,6 +15,7 @@ const INTEGERS: Readonly<Record<IntegerKey, readonly [string, number, number, nu
   maxAttempts: ['OVERFLOW_ATTEMPTS', 2, 1, 64, 'objects one request may try before the caller gets 503'],
   hintTtlMs: ['BUSY_HINT_MS', 2_000, 100, 60_000, 'how long the router skips an object that said it is busy'],
   maxConnections: ['MAX_CONNECTIONS', 0, 0, 1_000_000, 'connections per MongoDB node this app may use; pool-0 shares them as leases that grow and shrink with load (0: no budget, 8 per object)'],
+  reserveConnections: ['RESERVE_CONNECTIONS', -1, -1, 1_000_000, 'connections per node of MAX_CONNECTIONS kept free for every other client of the cluster (other apps, shells, monitoring, Atlas itself); the pool never leases them (-1: automatic, 5% of MAX_CONNECTIONS and at least 4)'],
   objectConnections: ['OBJECT_CONNECTIONS', 0, 0, 1_000, 'most connections one object may open, its maxPoolSize (0: 8, or up to 100 inside its lease when MAX_CONNECTIONS is set)'],
   replicaSetMembers: ['REPLICA_MEMBERS', 3, 1, 50, 'replica-set members the driver monitors (2 sockets each), for the connection budget'],
 };
@@ -32,6 +33,8 @@ export interface PoolConfig {
   hintTtlMs: number;
   /** Connections per MongoDB node this app may use; 0 means unset (maxPoolSize 8 per object). */
   maxConnections: number;
+  /** Connections per node of maxConnections the pool never leases, for other clients (resolved: never -1). */
+  reserveConnections: number;
   /** Most connections one object may open (its maxPoolSize); 0 means automatic. */
   objectConnections: number;
   /** Replica-set members, for the connection budget. */
@@ -90,7 +93,12 @@ export function readPoolConfig(env: Record<string, unknown> | object = {}, { pre
   config.maxAttempts = Math.min(config.maxAttempts, config.size * config.cells);
   // Each cell's coordinator shares its part of the budget among the cell's objects, so the cells
   // together never pass MAX_CONNECTIONS.
-  config.cellConnections = config.maxConnections > 0 ? Math.max(1, Math.floor(config.maxConnections / config.cells)) : 0;
+  // MAX_CONNECTIONS is often the node's hard limit, which other clients share: leasing all of it makes the
+  // node refuse connections, and refusals used to collapse the adaptive limit (playground, v3 §0.4).
+  if (config.reserveConnections < 0) config.reserveConnections = config.maxConnections > 0 ? Math.max(4, Math.ceil(config.maxConnections * 0.05)) : 0;
+  config.reserveConnections = Math.min(config.reserveConnections, Math.max(0, config.maxConnections - 1));
+  const leasable = config.maxConnections - config.reserveConnections;
+  config.cellConnections = config.maxConnections > 0 ? Math.max(1, Math.floor(leasable / config.cells)) : 0;
   const wakeNeed = config.size * 3; // one operation and 2 monitoring sockets per object
   if (config.maxConnections > 0 && config.cells > 1 && config.cellConnections < wakeNeed) {
     warnings.push(`${prefix}MAX_CONNECTIONS ÷ ${prefix}CELLS leaves ${config.cellConnections} connections per cell, under the ${wakeNeed} its ${config.size} objects need to wake; use fewer cells`);

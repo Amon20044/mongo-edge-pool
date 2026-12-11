@@ -29,6 +29,13 @@ import { quantile } from '../core/select.js';
 export interface AdaptiveLimitOptions {
   /** Starting limit. Default 8. */
   initial?: number | undefined;
+  /**
+   * Elastic growth goes straight to the measured demand (in flight + waiting) under pressure, up to
+   * `demandCeiling`; past it, ×(1 + burst) per window as before. Default true.
+   */
+  growToDemand?: boolean | undefined;
+  /** Highest limit one jump to demand may reach (an executor's fair share of a shared budget). Default: max. */
+  demandCeiling?: number | undefined;
   /** Lowest limit. Default 1. */
   min?: number | undefined;
   /** Highest limit. Default 64. */
@@ -84,9 +91,13 @@ export class AdaptiveLimit {
   private readonly burst: number;
   private readonly shrink: number;
   private readonly floor: number;
+  private readonly growToDemand: boolean;
+  private readonly demandCeiling: number;
   /** The last window had work waiting while the limit was full and latency was healthy. */
   private pressure = false;
   private peakWaiting = 0;
+  /** In flight plus waiting at the last window's peak, when it was under pressure: the demand to grow to. */
+  private demand = 0;
   private readonly tolerance: number;
   private readonly slackMs: number;
   private readonly windowMs: number;
@@ -102,7 +113,9 @@ export class AdaptiveLimit {
   private baseline: number | null = null;
   private lastDecrease = -Infinity;
 
-  constructor({ initial = 8, min = 1, max = 64, step = 1, backoff = 0.7, burst = 0, shrink = 1, floor, tolerance = 2, slackMs = 5, windowMs = 1000, minSamples = 20, cooldownMs = 5000, baselineDecay = 0.02, onChange = null, now = () => Date.now() }: AdaptiveLimitOptions = {}) {
+  constructor({ initial = 8, min = 1, max = 64, step = 1, backoff = 0.7, burst = 0, shrink = 1, floor, tolerance = 2, slackMs = 5, windowMs = 1000, minSamples = 20, cooldownMs = 5000, baselineDecay = 0.02, growToDemand = true, demandCeiling = Infinity, onChange = null, now = () => Date.now() }: AdaptiveLimitOptions = {}) {
+    this.growToDemand = growToDemand;
+    this.demandCeiling = Math.max(1, demandCeiling);
     if (!(min >= 1 && max >= min)) throw new Error('need 1 <= min <= max');
     this.min = min;
     this.max = max;
@@ -142,6 +155,7 @@ export class AdaptiveLimit {
   reset(limit: number): void {
     this.limit = Math.min(this.max, Math.max(this.min, Math.floor(limit)));
     this.pressure = false;
+    this.demand = 0;
     this.samples = [];
     this.overloads = 0;
     this.peakInFlight = 0;
@@ -152,7 +166,7 @@ export class AdaptiveLimit {
   /** The limit this executor would use if its ceiling allowed: more than the limit while work waits. O(1). */
   wanted(): number {
     if (!this.pressure) return this.limit;
-    return Math.min(this.hardMax, Math.max(this.limit + this.step, Math.ceil(this.limit * (1 + Math.max(this.burst, 0.25)))));
+    return Math.min(this.hardMax, Math.max(this.limit + this.step, Math.ceil(this.limit * (1 + Math.max(this.burst, 0.25))), this.demand));
   }
 
   /** Reports one finished operation and returns the current limit. Amortized O(1). */
@@ -179,11 +193,15 @@ export class AdaptiveLimit {
     const healthy = !(this.overloads > 0 || p90 > baseline * this.tolerance + this.slackMs);
     const full = this.peakInFlight >= this.limit * 0.8;
     this.pressure = healthy && full && this.peakWaiting > 0;
+    // Little's law: what ran plus what waited is the concurrency the work needs now.
+    this.demand = this.pressure && this.growToDemand ? Math.min(this.demandCeiling, this.peakInFlight + this.peakWaiting) : 0;
     if (!healthy) {
       this.limit = Math.max(this.min, Math.floor(this.limit * this.backoff));
       this.lastDecrease = t;
     } else if (t - this.lastDecrease >= this.cooldownMs && full) {
-      const grown = this.burst > 0 && this.peakWaiting > 0 ? Math.ceil(this.limit * (1 + this.burst)) : this.limit + this.step;
+      // Elastic: grow straight to the measured demand (never past the ceiling: lease, refusal hold),
+      // not ×(1 + burst) per window, which left a cold burst queueing for seconds (playground, v3 §0.4).
+      const grown = this.burst > 0 && this.peakWaiting > 0 ? Math.max(Math.ceil(this.limit * (1 + this.burst)), this.demand) : this.limit + this.step;
       this.limit = Math.min(this.max, Math.max(this.limit + this.step, grown));
     } else if (this.shrink < 1 && this.peakInFlight < this.limit * 0.5) {
       this.limit = Math.min(this.limit, Math.max(this.floor, Math.ceil(this.peakInFlight * 1.5), Math.floor(this.limit * this.shrink)));
@@ -195,6 +213,19 @@ export class AdaptiveLimit {
     this.windowStart = t;
     if (this.limit !== before && this.onChange) this.onChange(this.limit, { p90, baseline });
   }
+}
+
+/**
+ * Connection-level failures: the node refused or dropped a socket (its connection limit, a pool
+ * cleared after such a refusal). They say nothing about how fast MongoDB answers, so their latency
+ * must not feed the latency signal; the executor caps its sockets instead. O(message length).
+ */
+export function isConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { name?: unknown; message?: unknown };
+  const name = String(e.name ?? '');
+  if (name === 'MongoNetworkTimeoutError') return false; // a slow answer: that is latency
+  return name === 'MongoNetworkError' || name === 'MongoPoolClearedError' || /ECONNRESET|ECONNREFUSED|EPIPE|connection pool .*cleared/i.test(String(e.message ?? ''));
 }
 
 /** Errors that mean "the database (or the way to it) is saturated", as opposed to a bad request. O(message length). */

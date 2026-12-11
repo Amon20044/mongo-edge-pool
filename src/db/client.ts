@@ -142,6 +142,12 @@ export interface MongoEdgeOptions {
    * Default true.
    */
   waitWhenFull?: boolean | undefined;
+  /**
+   * The longest one attempt may wait in an object's queue, in ms, apart from `timeoutMs`. A call
+   * that would wait longer is refused there (busy, nothing ran) and tries the next object or fails
+   * fast with MongoEdgeBusyError (retry after). Default min(1000, timeoutMs ÷ 4).
+   */
+  queueMs?: number | undefined;
   /** Clock (tests). */
   now?: (() => number) | undefined;
   /**
@@ -392,6 +398,9 @@ function replyError(reply: Busy | Failed, decode: (p: Payload) => unknown): Mong
  */
 export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   const { pool, uri, size = 4, cells = 1, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now(), instrument = false } = options;
+  // Time a call may queue in an object, apart from its deadline: overload becomes a quick refusal
+  // instead of seconds of queueing (playground, v3 §0.4).
+  const queueMs = Math.max(0, options.queueMs ?? Math.min(1000, Math.floor(timeoutMs / 4)));
   const waitQueue = waitWhenFull ? true : false;
   if (!pool || typeof pool.idFromName !== 'function') throw new TypeError('mongoEdge needs the pool object binding (for example env.MONGO_POOL)');
   if (!Number.isInteger(size) || size < 1) throw new RangeError('size must be a positive integer');
@@ -633,7 +642,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
     const started = now();
     const deadline = started + timeoutMs;
     const order = st.router.order();
-    const exec = (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number }, wait: boolean) => stub.execute({ ...request, budgetMs, from, ...(wait ? { wait } : {}) });
+    const exec = (stub: MongoObjectStub, budgetMs: number, from: { pool: string; slot: number }, wait: boolean) => stub.execute({ ...request, budgetMs, maxQueueMs: queueMs, from, ...(wait ? { wait } : {}) });
     let hedged = false;
     let index = -1;
     try {
@@ -873,7 +882,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
       st.router.onRequest();
       const started = now();
       try {
-        const { reply, index } = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.cursorOpen({ ...base(dbName), call: c, batchSize: pageSize, budgetMs, from, ...(wait ? { wait } : {}) }), now() + timeoutMs, { done: false });
+        const { reply, index } = await attempt(st.router.order().slice(0, attempts), (s, budgetMs, from, wait) => s.cursorOpen({ ...base(dbName), call: c, batchSize: pageSize, budgetMs, maxQueueMs: queueMs, from, ...(wait ? { wait } : {}) }), now() + timeoutMs, { done: false });
         stub = stubAt(index);
         cursorId = reply.cursorId;
         buffer = codec.decode(reply.docs) as unknown[];

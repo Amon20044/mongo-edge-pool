@@ -49,7 +49,7 @@ test('createPool: named objects, strip() and warm()', async () => {
 
 test('readPoolConfig: defaults, valid values, and warnings instead of crashes', () => {
   const defaults = readPoolConfig({});
-  assert.deepEqual({ ...defaults }, { size: 4, cells: 1, idleMs: 60000, maxInFlight: 64, maxAttempts: 2, hintTtlMs: 2000, maxConnections: 0, objectConnections: 0, replicaSetMembers: 3, cellConnections: 0, busyRatio: 0.85, location: undefined, warnings: [] });
+  assert.deepEqual({ ...defaults }, { size: 4, cells: 1, idleMs: 60000, maxInFlight: 64, maxAttempts: 2, hintTtlMs: 2000, maxConnections: 0, reserveConnections: 0, objectConnections: 0, replicaSetMembers: 3, cellConnections: 0, busyRatio: 0.85, location: undefined, warnings: [] });
   assert.ok(Object.isFrozen(defaults));
 
   const custom = readPoolConfig({ POOL_SIZE: '8', POOL_IDLE_MS: '30000', POOL_BUSY_RATIO: '0.5', POOL_LOCATION: 'apac', POOL_OVERFLOW_ATTEMPTS: '3' });
@@ -65,6 +65,13 @@ test('readPoolConfig: defaults, valid values, and warnings instead of crashes', 
   assert.equal(readPoolConfig({ DB_SIZE: '2' }, { prefix: 'DB_' }).size, 2);
   assert.equal(readPoolConfig({}, { defaults: { size: 16 } }).size, 16);
   assert.ok(describePoolConfig(custom).some((row) => row.name === 'POOL_SIZE' && row.value === 8));
+
+  // The reserve: 5 % of MAX_CONNECTIONS (at least 4) is never leased unless set; explicit 0 leases it all.
+  assert.deepEqual([readPoolConfig({ POOL_MAX_CONNECTIONS: '500' }).reserveConnections, readPoolConfig({ POOL_MAX_CONNECTIONS: '500' }).cellConnections], [25, 475]);
+  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '40' }).reserveConnections, 4);
+  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '500', POOL_RESERVE_CONNECTIONS: '0' }).cellConnections, 500);
+  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '500', POOL_RESERVE_CONNECTIONS: '60', POOL_CELLS: '2' }).cellConnections, 220);
+  assert.equal(readPoolConfig({ POOL_MAX_CONNECTIONS: '3', POOL_RESERVE_CONNECTIONS: '9' }).cellConnections, 1, 'never more reserve than budget');
 });
 
 test('edgeClientOptions: no idle sockets, small pool, overridable', () => {

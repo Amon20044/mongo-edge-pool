@@ -18,7 +18,7 @@
  */
 
 import { PriorityAdmission, OverloadError, DEFAULT_LANES, type Lane, type AcquireOptions, type PriorityAdmissionStats } from './admission.js';
-import { AdaptiveLimit, isOverloadError, type AdaptiveLimitOptions } from './adaptive.js';
+import { AdaptiveLimit, isConnectionError, isOverloadError, type AdaptiveLimitOptions } from './adaptive.js';
 import { TokenBuckets, type TokenBucketsStats } from './bucket.js';
 
 export interface GateOptions {
@@ -52,6 +52,12 @@ export class Gate {
   readonly adaptive: AdaptiveLimit;
   readonly buckets: TokenBuckets | null;
   private readonly now: () => number;
+  /** The lease's ceiling (Infinity: none). */
+  private lease = Infinity;
+  /** A ceiling learned from connection refusals, until `until` (null: none). */
+  private hold: { n: number; until: number } | null = null;
+  /** Calls that failed on a connection-level error (refused, reset, pool cleared). */
+  connectionErrors = 0;
 
   constructor({ lanes = DEFAULT_LANES, limit = {}, opsPerSec = null, targetDelayMs = null, delayIntervalMs = 100, now = () => Date.now(), onLimit = null }: GateOptions = {}) {
     const adaptiveOptions = typeof limit === 'number' ? { initial: limit, min: limit, max: limit } : limit;
@@ -77,6 +83,7 @@ export class Gate {
       const t = this.buckets.take(lane, cost);
       if (!t.ok) throw new OverloadError(`lane ${lane}: over its operations budget`, { lane, retryAfterMs: Math.max(1000, t.waitMs), reason: 'rate' });
     }
+    if (this.hold && this.now() >= this.hold.until) this.lift();
     const release = await this.admission.acquire(lane, { cost, signal, timeoutMs, patient });
     // Fullness as this lane sees it: slots held back for idle more important lanes (the admin
     // reserve) are not usable by it, so they count as taken. Otherwise user-only traffic on a
@@ -88,7 +95,13 @@ export class Gate {
       this.adaptive.observe({ latencyMs: this.now() - started, inFlight, waiting: this.admission.waiting });
       return out;
     } catch (error) {
-      this.adaptive.observe({ latencyMs: this.now() - started, inFlight, waiting: this.admission.waiting, overloaded: isOverloadError(error) });
+      if (isConnectionError(error)) {
+        // Not a latency signal (see isConnectionError): counted, and the caller may hold the ceiling.
+        this.connectionErrors += 1;
+        this.adaptive.observe({ latencyMs: Number.NaN, inFlight, waiting: this.admission.waiting });
+      } else {
+        this.adaptive.observe({ latencyMs: this.now() - started, inFlight, waiting: this.admission.waiting, overloaded: isOverloadError(error) });
+      }
       throw error;
     } finally {
       release();
@@ -108,10 +121,35 @@ export class Gate {
    * starting any waiters that now fit.
    */
   capAt(limit: number): void {
+    this.lease = Math.max(1, Math.floor(limit));
+    this.apply();
+  }
+
+  /**
+   * Holds the ceiling at `limit` for `ms` (the node refused a new connection at about this many), on
+   * top of any lease; it lifts by itself afterwards, and a new refusal holds again. O(1).
+   */
+  holdAt(limit: number, ms: number): void {
     const n = Math.max(1, Math.floor(limit));
-    this.adaptive.capAt(n);
+    this.hold = { n: this.hold && this.now() < this.hold.until ? Math.min(this.hold.n, n) : n, until: this.now() + ms };
+    this.apply();
+  }
+
+  /** The current refusal hold, if any. */
+  held(): number | null {
+    return this.hold && this.now() < this.hold.until ? this.hold.n : null;
+  }
+
+  private lift(): void {
+    this.hold = null;
+    this.apply();
+  }
+
+  private apply(): void {
+    const n = Math.min(this.lease, this.hold?.n ?? Infinity);
+    this.adaptive.capAt(Number.isFinite(n) ? n : this.adaptive.hardMax);
     // A fixed-limit gate (min = max) cannot move its adaptive limit, but a lease still binds.
-    this.admission.setLimit(Math.min(this.adaptive.limit, n));
+    this.admission.setLimit(Number.isFinite(n) ? Math.min(this.adaptive.limit, n) : this.adaptive.limit);
   }
 
   stats(): GateStats {
