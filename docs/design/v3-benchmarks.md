@@ -26,6 +26,19 @@ Claims follow the v3 taxonomy:
 
 The plan of record is [v3.md](v3.md) **Revision 4**. Where §5 and §7 below differ from it, Revision 4 wins.
 
+### 0.1 Session 3 (2026-12-11 evening): machine contention and the first P0 results
+
+- **The machine was overloaded during these runs.** Load average was 9–21 on 10 cores; `Scrut Endpoint Agent` sat at 100% CPU, plus VS Code and a VM.
+  - The same code at 2,000/s gave 1,611 and 1,953 ok/s in back-to-back runs.
+  - Object event-loop delay tracked it (50–150 ms vs 220–360 ms).
+- **The raw-driver control was unaffected:** 2,182 ops/s at load 18, vs 2,179 earlier. So the proxy and mongod are not the bottleneck under contention; MEP's own threads are, which makes **MEP CPU per request** a first-class metric.
+- **P0 re-run with the reserve really wired** (B1): the primary's peak was 481–485 (every earlier run hit 500).
+- **Throughput comparisons from this session are inconclusive** under the noise:
+  - B2 gate-load A/B: 2 runs each, the spread is larger than the difference;
+  - reserve 0 vs default.
+- **Rule from now on:** interleaved A/B, at least 3 runs each, a raw-driver control in the same window, and the load average recorded. Better still, a quiet machine.
+- **Capacity model** (`bench/capacity.mjs`, Erlang C): at 450 sockets and S 204 ms it predicts a ceiling of 2,206/s (measured 2,179–2,182) and < 0.1% refusals at 2,000/s. MEP's 13–25% refusals at 2,000/s are therefore MEP's own losses: uneven routing and CPU.
+
 ## 1. Where each number comes from
 
 | Setup | What it is | Cost |
