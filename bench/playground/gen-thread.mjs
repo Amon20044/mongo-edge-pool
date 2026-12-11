@@ -28,11 +28,11 @@ function setup(outbound) {
 }
 
 const traceTotals = () => {
-  const t = { calls: 0, waitAttempts: 0, spillAttempts: 0, attempts: 0, overloaded: 0, refused: 0 };
+  const t = { offered: 0, calls: 0, waitAttempts: 0, spillAttempts: 0, attempts: 0, overloaded: 0, refused: 0 };
   for (const c of clients) {
     const tr = c.client.stats().trace;
     if (!tr) continue;
-    t.calls += tr.calls; t.waitAttempts += tr.waitAttempts; t.spillAttempts += tr.spillAttempts;
+    t.offered += tr.offered ?? 0; t.calls += tr.calls; t.waitAttempts += tr.waitAttempts; t.spillAttempts += tr.spillAttempts;
     t.attempts += Object.values(tr.sentTo ?? {}).reduce((a, b) => a + b, 0);
     t.overloaded += Object.values(tr.overloadedAt ?? {}).reduce((a, b) => a + b, 0);
     t.refused += Object.values(tr.refusedBy ?? {}).reduce((a, b) => a + b, 0);

@@ -161,8 +161,9 @@ export class CoordinatorTable {
     this.key = key;
     const config = readPoolConfig(env);
     // With cells, each cell's object 0 shares only its cell's part of POOL_MAX_CONNECTIONS.
+    // B1: lease only what readPoolConfig leaves after POOL_RESERVE_CONNECTIONS, split by cells (it used the raw total).
     const total = connectionBudget(env);
-    const connections = total > 0 ? Math.max(1, Math.floor(total / config.cells)) : 0;
+    const connections = total > 0 ? config.cellConnections : 0;
     const fromEnv = Number(env['DB_GLOBAL_BUDGET']);
     const b = connections > 0 ? connections : Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : (options.budget ?? 0);
     this.budget = b > 0 ? Math.floor(b) : null;

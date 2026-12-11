@@ -12,6 +12,7 @@
 
 import { createConnection, type ConnectionStats } from '../mongo.js';
 import { createIdleShutdown } from './idle.js';
+import { Fifo } from '../core/fifo.js';
 import { busyResponse, withLoad, WAIT_HEADER } from './router.js';
 import { startClock, elapsed, withServerTiming, objectLocation } from '../timing.js';
 
@@ -136,10 +137,16 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
 
   // Requests waiting for a slot, oldest first. A slot is reserved (begin) before the waiter resumes,
   // so a request that arrives meanwhile cannot take it.
-  const waiters: Array<{ grant: () => void; timer: ReturnType<typeof setTimeout> | null }> = [];
+  // A Fifo with lazy deletion: a timed-out waiter is only marked dead and skipped when it reaches the
+  // front, so both grant and timeout are O(1) amortized (the array shift/indexOf/splice was O(n) each,
+  // O(n²) when a full wait queue timed out together).
+  type SlotWaiter = { grant: () => void; timer: ReturnType<typeof setTimeout> | null; dead: boolean };
+  const waiters = new Fifo<SlotWaiter>();
   const wake = (): void => {
-    while (waiters.length > 0 && idle.active < maxInFlight) {
-      const w = waiters.shift() as (typeof waiters)[number];
+    for (;;) {
+      waiters.dropWhile((x) => x.dead);
+      if (waiters.length === 0 || idle.active >= maxInFlight) return;
+      const w = waiters.shift() as SlotWaiter;
       if (w.timer) clearTimeout(w.timer);
       idle.begin();
       w.grant();
@@ -152,10 +159,9 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
   /** Waits for a slot; true once one is reserved, false after `ms`. O(1) amortized. */
   const waitForSlot = (ms: number): Promise<boolean> =>
     new Promise((resolve) => {
-      const w = { grant: () => resolve(true), timer: null as ReturnType<typeof setTimeout> | null };
+      const w: SlotWaiter = { grant: () => resolve(true), timer: null, dead: false };
       w.timer = setTimeout(() => {
-        const at = waiters.indexOf(w);
-        if (at >= 0) waiters.splice(at, 1);
+        w.dead = true;
         resolve(false);
       }, ms);
       waiters.push(w);

@@ -44,6 +44,7 @@ const { values: a } = parseArgs({
     after: { type: 'string', default: '0' },
     ids: { type: 'string', default: '5000' },
     label: { type: 'string', default: 'run' },
+    'host-load': { type: 'string', default: '0' }, // 1: objects report 2.x host load (B2 A/B only)
     'queue-ms': { type: 'string', default: '' }, // mongoEdge queueMs ('' = MEP default)
     reserve: { type: 'string', default: '' }, // POOL_RESERVE_CONNECTIONS ('' = MEP default)
     'rpc-cpu-us': { type: 'string', default: '0' }, // calibrated per-call CPU on the object thread (0 = Node's own cost only)
@@ -117,7 +118,7 @@ names.forEach((name, k) => {
 });
 
 const objects = names.map((name, k) => new Worker(new URL('./object-thread.mjs', import.meta.url), {
-  workerData: { name, k, mode: a.mode, env, objectOptions: { ...(a.coord === '1' ? {} : { coordinator: false }), ...(a.batch === '0' ? { batch: false } : {}), ...(a.adaptive ? { adaptiveOverrides: JSON.parse(a.adaptive) } : {}) }, counters, overload, colo: REGIONS.sin, fakeMs: n('fake-ms'), rpcCpuUs: n('rpc-cpu-us') },
+  workerData: { name, k, mode: a.mode, env, objectOptions: { ...(a.coord === '1' ? {} : { coordinator: false }), ...(a.batch === '0' ? { batch: false } : {}), ...(a.adaptive ? { adaptiveOverrides: JSON.parse(a.adaptive) } : {}), ...(a['host-load'] === '1' ? { experimentHostLoad: true } : {}) }, counters, overload, colo: REGIONS.sin, fakeMs: n('fake-ms'), rpcCpuUs: n('rpc-cpu-us') },
   resourceLimits: { maxOldGenerationSizeMb: 128 },
 }));
 await Promise.all(objects.map((w, k) => new Promise((res, rej) => {
@@ -144,7 +145,7 @@ const objStats = (reset) => Promise.all(names.map(async (nm) => ({ ...(await ns.
 const pct = (arr, p) => { if (!arr.length) return null; const s = Float64Array.from(arr).sort(); return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]; };
 const r1 = (x) => (x === null || x === undefined ? '-' : x < 10 ? x.toFixed(1) : Math.round(x));
 const results = [];
-console.log(`playground ${a.label}: mode ${a.mode} target ${a.mode === 'fake' ? 'fake driver' : m0 ? 'local M0 stand-in' : 'remote URI'} | objects ${size} budget ${a.budget} inflight ${a.inflight} | gens ${gens} isolates ${perGen * gens} mix ${a.mix} | slo ${a.slo} ms | overload thresholds (assumed) ${JSON.stringify(overload)} | queueMs ${a['queue-ms'] || 'default'} | reserve ${a.reserve || 'default'} | rpc-cpu-us ${a['rpc-cpu-us']} | batch ${a.batch} adaptive ${a.adaptive || 'default'}`);
+console.log(`playground ${a.label}: mode ${a.mode} target ${a.mode === 'fake' ? 'fake driver' : m0 ? 'local M0 stand-in' : 'remote URI'} | objects ${size} budget ${a.budget} inflight ${a.inflight} | gens ${gens} isolates ${perGen * gens} mix ${a.mix} | slo ${a.slo} ms | overload thresholds (assumed) ${JSON.stringify(overload)} | hostLoad ${a['host-load']} | queueMs ${a['queue-ms'] || 'default'} | reserve ${a.reserve || 'default'} | rpc-cpu-us ${a['rpc-cpu-us']} | batch ${a.batch} adaptive ${a.adaptive || 'default'}`);
 if (m0) console.log(`  M0 stand-in: ${JSON.stringify(m0.cfg)}`);
 await objStats(true);
 
@@ -185,7 +186,7 @@ for (const rate of a.steps.split(',').map(Number)) {
   console.log(`    e2e ms p50/p95/p99 ${r1(row.latency.p50)}/${r1(row.latency.p95)}/${r1(row.latency.p99)} | by colo p95: ${Object.entries(row.latency.byColo).map(([c, v]) => `${c} ${r1(v.p95)} (n ${v.n})`).join(', ')}`);
   if (row.db) console.log(`    database: data ops ${row.db.dataOpsPerSec.toFixed(1)}/s | connections per node peak ${row.db.peakConnections.join('/')} end ${row.db.endConnections.join('/')} | created ${row.db.createdDuringStep.join('/')}${row.db.proxy ? ` | M0 cooldowns ${row.db.proxy.cooldowns}, ops held ${row.db.proxy.cooledOps}, MB in/out ${(row.db.proxy.bytesIn / 2 ** 20).toFixed(1)}/${(row.db.proxy.bytesOut / 2 ** 20).toFixed(1)}` : ''}`);
   console.log(`    MEP objects: sockets max per object ${row.objects.map((x) => x.socketsMax).join(',')} (Σ ${row.objects.reduce((s, x) => s + x.socketsMax, 0)}) | gate limits ${limits.length ? `${limits[0]}/${limits[Math.floor(limits.length / 2)]}/${limits.at(-1)}` : '-'} | socket checkout wait p50/p95/p99 ${r1(row.checkoutWaitMs.p50)}/${r1(row.checkoutWaitMs.p95)}/${r1(row.checkoutWaitMs.p99)} ms, failed ${row.objects.reduce((s, x) => s + x.checkoutFailed, 0)} | connect p50 ${r1(row.connectMs.p50)} ms (n ${row.connectMs.n})`);
-  console.log(`    loop delay max per object ${row.objects.map((x) => r1(x.loop.max)).join(',')} ms | heap max ${r1(Math.max(...row.objects.map((x) => x.heapMb)))} MB | overloaded (queue/age) ${row.objects.reduce((s, x) => s + x.tally.overloadedAge, 0)} age | client attempts/call ${(tr.attempts / Math.max(1, tr.calls)).toFixed(2)} waits ${tr.waitAttempts} spills ${tr.spillAttempts} refused ${tr.refused} overloaded ${tr.overloaded} | gen drift p99 ${r1(row.genDrift.p99)} max ${r1(row.genDrift.max)}`);
+  console.log(`    loop delay max per object ${row.objects.map((x) => r1(x.loop.max)).join(',')} ms | heap max ${r1(Math.max(...row.objects.map((x) => x.heapMb)))} MB | overloaded (queue/age) ${row.objects.reduce((s, x) => s + x.tally.overloadedAge, 0)} age | client attempts per offered ${(tr.attempts / Math.max(1, tr.offered)).toFixed(2)} per accepted ${(tr.attempts / Math.max(1, tr.calls)).toFixed(2)} waits ${tr.waitAttempts} spills ${tr.spillAttempts} refused ${tr.refused} overloaded ${tr.overloaded} | gen drift p99 ${r1(row.genDrift.p99)} max ${r1(row.genDrift.max)}`);
   const top = Object.entries(errors).sort((p, q) => q[1] - p[1]).slice(0, 4);
   if (top.length) console.log(`    errors ${JSON.stringify(Object.fromEntries(top))}`);
 }

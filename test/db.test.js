@@ -173,11 +173,17 @@ test('find resolves to an array, honours limit, and refuses more than maxDocumen
   await assert.rejects(items.find({}).toArray(), (e) => e instanceof MongoEdgeError && e.name === 'MongoEdgeResultTooLarge');
 });
 
-test('consolidation: 50 identical concurrent reads reach the database once', async () => {
+test('consolidation is opt-in: off by default every read runs; with consolidate: true, 50 identical concurrent reads reach the database once', async () => {
+  const c0 = cluster();
+  c0.coll('shop', 'items').push({ _id: 1, sku: 'A' });
+  const plain = mongoEdge({ pool: rpcNamespace({ c: c0, perObject: () => ({ delayMs: 10 }) }), uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  await Promise.all(Array.from({ length: 10 }, () => plain.findOne({ sku: 'A' })));
+  assert.equal(c0.stats.findOne, 10, 'default: no cross-caller sharing (D10)');
+
   const c = cluster();
   c.coll('shop', 'items').push({ _id: 1, sku: 'A' });
   const pool = rpcNamespace({ c, perObject: () => ({ delayMs: 10 }) });
-  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false }).db('shop').collection('items');
+  const items = mongoEdge({ pool, uri: 'mongodb://a', hedge: false, consolidate: true }).db('shop').collection('items');
   const results = await Promise.all(Array.from({ length: 50 }, () => items.findOne({ sku: 'A' })));
   assert.ok(results.every((r) => r.sku === 'A'));
   assert.equal(c.stats.findOne, 1);

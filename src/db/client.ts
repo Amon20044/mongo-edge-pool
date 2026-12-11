@@ -120,7 +120,10 @@ export interface MongoEdgeOptions {
   timeoutMs?: number | undefined;
   /** Admission lane for this client's calls. Default 'user'. */
   lane?: string | undefined;
-  /** Share identical concurrent reads in the object. Default true. */
+  /**
+   * Share identical concurrent reads in the object (single-flight). Default false: sharing across
+   * callers is not read-your-writes across objects or isolates (v3 D10), so it is opt-in.
+   */
   consolidate?: boolean | undefined;
   /** Hedged reads; false turns them off. Default on. */
   hedge?: HedgeOptions | false | undefined;
@@ -397,7 +400,7 @@ function replyError(reply: Busy | Failed, decode: (p: Payload) => unknown): Mong
  * requests in the same isolate.
  */
 export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
-  const { pool, uri, size = 4, cells = 1, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = true, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now(), instrument = false } = options;
+  const { pool, uri, size = 4, cells = 1, maxAttempts = 2, busyRatio, hintTtlMs, rampRatio, location, prefix = 'mongo', timeoutMs = 10_000, lane = 'user', consolidate = false, hedge = {}, retryBudget, waitUntil, analytics, batchSize = 100, bson, waitWhenFull = true, now = () => Date.now(), instrument = false } = options;
   // Time a call may queue in an object, apart from its deadline: overload becomes a quick refusal
   // instead of seconds of queueing (playground, v3 §0.4).
   const queueMs = Math.max(0, options.queueMs ?? Math.min(1000, Math.floor(timeoutMs / 4)));
@@ -433,7 +436,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
    * residual = client round trip − object service time: transit both ways, RPC serialization,
    * Cloudflare's own retries, the object's input queue and isolate scheduling. Not pure queueing.
    */
-  const trace = instrument ? { calls: 0, rtt: new TraceHistogram(), rttOk: new TraceHistogram(), svc: new TraceHistogram(), residual: new TraceHistogram(), attempts: {} as Record<string, number>, served: {} as Record<string, number>, sentTo: {} as Record<string, number>, refusedBy: {} as Record<string, number>, overloadedAt: {} as Record<string, number>, waitAttempts: 0, spillAttempts: 0 } : null;
+  const trace = instrument ? { offered: 0, calls: 0, rtt: new TraceHistogram(), rttOk: new TraceHistogram(), svc: new TraceHistogram(), residual: new TraceHistogram(), attempts: {} as Record<string, number>, served: {} as Record<string, number>, sentTo: {} as Record<string, number>, refusedBy: {} as Record<string, number>, overloadedAt: {} as Record<string, number>, waitAttempts: 0, spillAttempts: 0 } : null;
   const hedgeOpts = hedge === false ? null : { quantile: hedge.quantile ?? 0.95, minMs: hedge.minMs ?? 20, ratio: hedge.ratio ?? 0.05, warmupSamples: hedge.warmupSamples ?? 50 };
   const attempts = Math.max(1, Math.min(maxAttempts, total));
 
@@ -638,6 +641,7 @@ export function mongoEdge(options: MongoEdgeOptions): MongoEdge {
   async function send(request: OpRequest, readOnly: boolean): Promise<unknown> {
     await resolvePlacement();
     st.counters.calls += 1;
+    if (trace) trace.offered += 1; // B4: attempts are reported per offered call, not only per accepted one
     st.router.onRequest();
     const started = now();
     const deadline = started + timeoutMs;

@@ -263,6 +263,19 @@ export interface MongoObject extends MongoObjectRpc {
   fetch(request: Request): Promise<Response>;
 }
 
+/**
+ * B2: the load an object reports is its gate's, not the host's. The host admits up to maxInFlight (64)
+ * calls, but only the gate limit (8 to fair share) run; reporting host.active / 64 made a full gate look
+ * 12 % busy, so routers kept sending to it and calls queued or were refused while peers sat idle.
+ * `experimentHostLoad` keeps the 2.x report for A/B runs only.
+ */
+let experimentHostLoad = false;
+function loadOf(rt: { host: { active: number; limit: number }; gate: { admission: { inFlight: number; waiting: number; limit: number; queueDelayMs: number } } }): WireLoad {
+  const g = rt.gate.admission;
+  if (experimentHostLoad) return { active: rt.host.active, limit: rt.host.limit, queueMs: g.queueDelayMs };
+  return { active: g.inFlight + g.waiting, limit: Math.max(1, Math.min(rt.host.limit, g.limit)), queueMs: g.queueDelayMs };
+}
+
 /** How long a connection refusal holds an object's ceiling at the sockets it had, in ms. */
 const REFUSAL_HOLD_MS = 15_000;
 
@@ -402,6 +415,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     instrument = false,
     adaptiveOverrides,
   } = options;
+  if ((options as { experimentHostLoad?: boolean }).experimentHostLoad) experimentHostLoad = true;
   const coordOpts: PoolCoordinatorOptions | null = coordinator === false ? null : typeof coordinator === 'object' && coordinator ? coordinator : {};
   const peersFreshMs = coordOpts?.freshMs ?? 5000;
   const leaseTtlMs = coordOpts?.leaseTtlMs ?? 30_000;
@@ -725,11 +739,17 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     return { id, projection: projection ?? null };
   }
 
-  function argsOf(call: OpCall): unknown[] {
+  /** Checks a call's shape (op, chain, collection) without decoding its payload. O(chain length). */
+  function checkCall(call: OpCall): void {
     if (!call || typeof call.op !== 'string' || !call.op) throw invalid('operation name required');
     if (call.op.startsWith('_') || denied.has(call.op)) throw invalid(call.op === 'watch' ? 'watch (change streams) is not supported: it needs a connection that stays open; use a server or a container' : `${call.op} is not allowed`);
     for (const [m] of call.chain ?? []) if (!CURSOR_METHODS.has(m)) throw invalid(`cursor.${m} is not allowed`);
     if (call.target !== 'db' && (typeof call.coll !== 'string' || !call.coll)) throw invalid('collection name required');
+  }
+
+  /** Checks the call, then decodes its arguments. O(payload). */
+  function argsOf(call: OpCall): unknown[] {
+    checkCall(call);
     const args = codec.decode(call.args);
     if (!Array.isArray(args)) throw invalid('arguments must be an array');
     return args;
@@ -802,6 +822,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
           if (Date.now() - inst.lastCallAt < 2000) tick();
           else this.lagTimer = null;
         }, 10);
+        (this.lagTimer as { unref?: () => void } | null)?.unref?.(); // B7
       };
       tick();
     }
@@ -861,7 +882,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       if (c.running || t < c.retryAt || t - c.lastAt < beatMs) return;
       c.running = true;
       c.lastAt = t;
-      const load = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      const load = loadOf(rt);
       const key = me.base ?? me.pool;
       // In connections (POOL_MAX_CONNECTIONS), an object costs its operation sockets plus the
       // driver's 2 monitoring sockets on each node; Atlas limits connections per node.
@@ -945,7 +966,7 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
     /** This object's load, plus object 0's view of the others while it is fresh. Sends a heartbeat when due. */
     private load(rt: Runtime | null): WireLoad {
       if (!rt) return { active: 0, limit: 1, queueMs: 0 };
-      const out: WireLoad = { active: rt.host.active, limit: rt.host.limit, queueMs: rt.gate.admission.queueDelayMs };
+      const out: WireLoad = loadOf(rt);
       if (this.me) {
         if (coordOpts) this.beat(rt, this.me);
         const age = Date.now() - rt.peers.readAt;
@@ -1012,10 +1033,14 @@ export function defineMongoObject<B extends DurableObjectBaseClass>(options: Mon
       try {
         const calls = request.calls;
         if (!Array.isArray(calls) || calls.length === 0) throw invalid('no operations');
-        const parsed = calls.map(argsOf);
-        // Admission and reservation in one synchronous step: refused here means nothing ran.
+        // Shape checks first (cheap, no payload decode), so an invalid request never opens a connection.
+        // Admission and reservation in one synchronous step: refused here means nothing ran. Arguments
+        // are decoded only once admitted: a refused call (49–63 % of delivered calls under overload in
+        // E1) costs O(1) on the object's single event loop instead of a full EJSON/BSON parse.
+        for (const call of calls) checkCall(call);
         const work = rt.host.tryRun(async (client) => {
-          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate !== false, deadline);
+          const parsed = calls.map(argsOf);
+          if (calls.length === 1 && !request.transaction) return this.single(rt, client, request.db, calls[0] as OpCall, parsed[0] as unknown[], lane, wait, request.consolidate === true, deadline);
           return this.many(rt, client, request.db, calls, parsed, lane, wait, request.transaction === true, deadline);
         }, admitOptions(rt, request));
         if (!work) return { ok: false, busy: true, reason: 'object full', retryAfterMs: 1000, load: this.load(rt) };

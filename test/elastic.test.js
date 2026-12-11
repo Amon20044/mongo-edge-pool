@@ -100,7 +100,7 @@ const zeroOf = (env) => new (Pool())({ storage: memoryStorage() }, env);
 const beat = (slot, want, extra = {}) => ({ pool: 'p', slot, load: { active: 0, limit: 8, queueMs: 0 }, want, ...extra });
 
 test('leases in connections: sleepers keep their wake share, growth only from free room, draining sockets still count', async () => {
-  const zero = zeroOf({ POOL_MAX_CONNECTIONS: '100', POOL_SIZE: '4' }); // wakeCost 6
+  const zero = zeroOf({ POOL_MAX_CONNECTIONS: '100', POOL_RESERVE_CONNECTIONS: '0', POOL_SIZE: '4' }); // wakeCost 6
   const s0 = await zero.coordStats();
   assert.equal(s0.budget, 100);
   assert.equal(s0.unit, 'connections');
@@ -146,7 +146,7 @@ test('leases: a small shrink is not a new lease (no storage write per heartbeat)
 
 test('a restarted object 0 counts stored leases for one more TTL, even if their stored expiry passed', async () => {
   const storage = memoryStorage();
-  const env = { POOL_MAX_CONNECTIONS: '100', POOL_SIZE: '2' };
+  const env = { POOL_MAX_CONNECTIONS: '100', POOL_RESERVE_CONNECTIONS: '0', POOL_SIZE: '2' };
   const first = new (Pool({ coordinator: { leaseTtlMs: 30_000 } }))({ storage }, env);
   await first.coordBeat(beat(0, 80));
   const saved = await storage.get('mep:leases');
@@ -318,4 +318,11 @@ test('cells: POOL_CELLS splits POOL_MAX_CONNECTIONS, each cell leases only its p
   const sb = (await b.stats()).clusters[0];
   assert.ok(sa.connections.limit > 8 || sb.connections.limit > 8, 'objects still grow inside their cell');
   assert.ok(sa.maxPoolSize <= 13 && sb.maxPoolSize <= 13, `planned inside the cell's 30 (maxPoolSize ${sa.maxPoolSize})`);
+});
+
+test('B1: the coordinator leases budget − reserve (split by cells), never the raw POOL_MAX_CONNECTIONS', async () => {
+  const s = await zeroOf({ POOL_MAX_CONNECTIONS: '500', POOL_SIZE: '8' }).coordStats();
+  assert.equal(s.budget, 475, 'default reserve 5 % (25) is not leased');
+  const c = await zeroOf({ POOL_MAX_CONNECTIONS: '500', POOL_RESERVE_CONNECTIONS: '60', POOL_CELLS: '2', POOL_SIZE: '8' }).coordStats();
+  assert.equal(c.budget, 220, '(500 − 60) ÷ 2 cells');
 });
