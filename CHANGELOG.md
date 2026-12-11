@@ -43,6 +43,14 @@ docs/design/v3-benchmarks.md. Not released.
 
 ### Added
 
+- **Self-hosted runtime `server/` (mep-server, Rust):** MongoDB over HTTPS+BSON for Workers, Vercel and
+  Lambda, run on your own VPS. Built on the official Rust driver, with admission (permits never above
+  sockets), `MEP_QUEUE_MS` fast refusal with `Retry-After`, deadlines as `maxTimeMS`, bearer auth, a
+  database allowlist, and HTTP/1.1 + HTTP/2. See server/README.md.
+- **`mongo-edge-pool/http`:** `mongoEdgeHttp`, the client for mep-server (findOne, find, countDocuments,
+  aggregate, insertOne, updateOne, deleteOne). It never retries; uncertain writes throw
+  `MongoEdgeAmbiguousWriteError`. See docs/http-client.md.
+- `bench/server-load.mjs`, `bench/server-check.mjs`, `bench/server-check-client.mjs`, `bench/percall.mjs`.
 - `bench/playground/`: a local stand-in for Cloudflare Durable Objects (one thread per object,
   structured-clone RPC with region latency, overload errors) and Atlas M0 (3-member replica set,
   500 connections per node, 100 ops/s throttle), running MEP's real code and driver.

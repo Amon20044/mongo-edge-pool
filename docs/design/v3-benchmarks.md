@@ -171,6 +171,29 @@ Then the choice is, per resize, `handshakes × cost` against `over-reservation �
 - not yet compared with a minimal Axum gateway without MEP admission (the review's control);
 - not yet measured on a real VPS pair.
 
+### 0.5 Session 6: cold start, the bare-gateway control, and the HTTP client
+
+- **Cold start** (a fresh server, the first 20 s at 1,000/s, 2 runs each). This motivated the server
+  default of 8.
+
+  | `MEP_MAX_CONNECTING` | Fulfilled | Goodput ≤ 500 ms | p99 |
+  |---|---|---|---|
+  | 2 | 99.92% | 921–923/s | 655–657 ms |
+  | 8 | 100.00% | 990/s | 223–227 ms |
+
+- **The control the review asked for: a bare gateway** (`MEP_ADMISSION=0`), 3 runs each, warm, HTTP/2.
+
+  | Offered | Admission on: ok/s · goodput (p99) | Admission off: ok/s · goodput (p99) |
+  |---|---|---|
+  | 2,000/s | 1,978–1,980 · 1,978–1,980 (228–270 ms) | 1,979 · 1,979 (231–237 ms) |
+  | 2,500/s | 2,179–2,190 · **2,179–2,190** (414–416 ms) | 2,183–2,194 · **255–257** (2.77–2.83 s) |
+  | 3,000/s | 2,182–2,186 · **2,182–2,186** (415–417 ms) | 2,185–2,193 · **98–99** (7.28–7.35 s) |
+
+  Below capacity the two are identical. Above it, admission is worth **8.5× the goodput at 2,500/s and
+  22× at 3,000/s**.
+- **`mongoEdgeHttp`:** 6 unit tests (155/155 in the suite), and 10/10 live checks against mep-server
+  (`bench/server-check-client.mjs`).
+
 ## 1. Where each number comes from
 
 | Setup | What it is | Cost |
