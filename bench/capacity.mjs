@@ -128,9 +128,8 @@ for (const lambda of o.rates.split(',').map(Number)) {
   const limit = Math.min(cpuCap, objCap);
   const bound = limit < sockCap && lambda > limit ? (cpuCap <= objCap ? 'cpu' : 'objects') : 'sockets';
   let m = model(lambda, c, S);
-  if (lambda > limit && limit < sockCap) m = { ...m, served: limit, refused: 1 - limit / lambda };
   const f = (x, d = 1) => (x === null || x === undefined ? '—' : x.toFixed(d));
-  const sim = o.sim === '1' ? simulate(Math.min(lambda, Math.min(cpuCap, objCap) === Infinity ? lambda : lambda), c, S) : null;
-  const capNote = lambda > limit && limit < sockCap ? ` (MEP ${bound} cap ${limit.toFixed(0)}/s applies first)` : '';
+  const sim = o.sim === '1' ? simulate(lambda, c, S) : null;
+  const capNote = lambda > limit ? ` | ${bound === 'sockets' ? 'cpu/objects' : bound} cap ${limit.toFixed(0)}/s applies first: served ≤ ${limit.toFixed(0)}/s, refused ≥ ${((1 - limit / lambda) * 100).toFixed(1)}% (sockets-only columns above)` : '';
   console.log(`${String(lambda).padEnd(10)} ${bound.padEnd(8)} ${f(m.rho, 2).padEnd(6)} | ${(m.pWait === null ? 'n/a ρ≥1' : f(m.pWait * 100) + '%').padEnd(15)} ${(m.refused === null ? '—' : f(m.refused * 100, 2) + '%').padEnd(9)} | ${sim ? `${f(sim.served, 0).padEnd(12)} ${(f(sim.refused * 100, 2) + '%').padEnd(9)} ${f(sim.inSloPerSec, 0).padEnd(9)} ${(f(sim.inSloShare * 100, 1) + '%').padEnd(8)} ${f(sim.p50, 0).padEnd(5)} ${f(sim.p99, 0)}` : ''}${capNote}`);
 }

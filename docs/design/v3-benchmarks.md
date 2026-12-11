@@ -39,6 +39,58 @@ The plan of record is [v3.md](v3.md) **Revision 4**. Where §5 and §7 below dif
 - **Rule from now on:** interleaved A/B, at least 3 runs each, a raw-driver control in the same window, and the load average recorded. Better still, a quiet machine.
 - **Capacity model** (`bench/capacity.mjs`, Erlang C): at 450 sockets and S 204 ms it predicts a ceiling of 2,206/s (measured 2,179–2,182) and < 0.1% refusals at 2,000/s. MEP's 13–25% refusals at 2,000/s are therefore MEP's own losses: uneven routing and CPU.
 
+### 0.2 Session 4: B2 A/B (3 repetitions) and where MEP's CPU goes
+
+**Setup:**
+- Playground commit `3220643` (src unchanged through `c692ca5`); local M0 stand-in, unthrottled, 200 ms per op.
+- 8 objects, budget 500, `queueMs` 200, steps 1,000/2,000/3,000 × 20 s.
+- Order alternated per repetition; a raw-driver control before, between and after.
+- Log: `bench/playground/results/ab-b2-3220643.log`; JSON per run: `q-b2-h*-r*-*.json`.
+
+| ok/s (goodput ≤ 500 ms) | 2.x host load (`--host-load 1`) | B2 gate load (`--host-load 0`) |
+|---|---|---|
+| 2,000/s offered | 1,862 (1,506) · 1,943 (1,799) · 1,865 (1,511) | 1,923 (1,726) · 1,606 (1,068) · 1,663 (1,234) |
+| 3,000/s offered | 1,843 (1,031) · 1,863 (1,024) · 1,810 (1,035) | 1,210 (528) · 1,643 (835) · 1,674 (896) |
+| Raw-driver controls | 2,183 → 2,171 → 2,168 → 2,158 ops/s | |
+
+**Verdict: B2 is not shown to help, and at 3,000/s it is worse.** Attempts per offered call rose from 1.63 to 1.66–1.88.
+- B2's default stays as committed for now, but it is **not credited**.
+- It is re-tested only after per-call CPU falls, because with every loop saturated, accurate "full" signals only add spills.
+
+**The constraint in every run: MEP CPU per call.**
+
+| Offered | Object ELU (event-loop utilization) | GC per object | CPU per offered call |
+|---|---|---|---|
+| 1,000/s | 0.07–0.15 mean | 1–68 ms/s | 0.42–0.97 ms |
+| 2,000/s | 0.75–0.87 mean, max 1.00 | 145–168 ms/s | 1.6–2.1 ms |
+| 3,000/s | 1.00 | 174–230 ms/s | 0.95–1.44 ms |
+
+- The machine's load average rose from 2.7 to 43 during the runs, while the raw controls moved ≤ 1.2%. **The load is MEP's own threads, not other apps.**
+- This refutes the "external contention" hypothesis of §0.1 as the main cause. The machine was quiet (2.7) when the runs started.
+
+**CPU profile** (`--cpu-prof`, all threads, 2,000/s, 12 s; busy time of the 8 object threads, idle excluded):
+
+| Share | Component |
+|---|---|
+| 24.5% | **Garbage collection**, the largest single cost |
+| 10.0% | V8 "program" (native, unattributed) |
+| 8.5% + 6.4% + 1.1% | driver: operations, CMAP/wire, SDAM |
+| 7.3% | BSON (driver replies) |
+| 8.0% + 5.0% | MEP object/host and admission |
+| 2.2% | `OverloadError` construction: a stack trace captured on every refusal |
+| 1.5% | `MongoClient.db()` called on every operation |
+| ≈3.5% | per-call timers (`setTimeout` / `listOnTimeout`) |
+| ≈4% | microtasks and `postMessage` |
+| 2.5% | emulator RPC (`cf.mjs`), so the playground itself is a small part |
+| ≈2.2% | module compile (startup; not steady state) |
+
+A sampled heap profile (`--heap-prof`) shows only allocations alive at the end (startup code). It cannot attribute GC churn and was discarded.
+
+**Next, in order:**
+1. Find the allocation sources: `--trace-gc` plus counters per call (codec, driver options, promises/closures, timers).
+2. Fix the cheap, certain costs: stackless `OverloadError`; cache `Db`/`Collection` per runtime; one timer per queue instead of one per waiter (§D7 already).
+3. Re-measure **CPU µs per call at a fixed, unsaturated rate** (1,000/s), which is far less noisy than saturated throughput. Then the 2,000/3,000 A/B again.
+
 ## 1. Where each number comes from
 
 | Setup | What it is | Cost |
