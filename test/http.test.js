@@ -43,7 +43,13 @@ test('401/403 carry the server error name', async () => {
 
 test('a write that times out is ambiguous, a read that times out is a timeout; never retried', async () => {
   let calls = 0;
-  const hang = (url, init) => { calls += 1; return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))); };
+  // A real hanging request holds an open socket; this fake holds a timer instead, so the process
+  // stays alive until the client's timeout (AbortSignal.timeout uses an unref'd timer) aborts it.
+  const hang = (url, init) => {
+    calls += 1;
+    const socket = setInterval(() => {}, 1000);
+    return new Promise((_, reject) => init.signal.addEventListener('abort', () => { clearInterval(socket); reject(init.signal.reason); }));
+  };
   const c = client(hang);
   const w = await c.db('a').collection('b').updateOne({ _id: 1 }, { $inc: { n: 1 } }).catch((e) => e);
   assert.ok(w instanceof MongoEdgeAmbiguousWriteError, w?.name);
