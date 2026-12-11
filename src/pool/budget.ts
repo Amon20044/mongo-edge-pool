@@ -5,15 +5,17 @@
  * two monitoring sockets per replica-set member. During a deploy, old and new versions of the pool
  * can be awake at once. So the worst case is
  *
- *   connections = copies × (poolSize + namedObjects) × (maxPoolSize + 2 × members)
+ *   connections = reserveConnections + copies × (poolSize + namedObjects) × (maxPoolSize + 2 × members)
  *
  * and the largest safe maxPoolSize is
  *
- *   maxPoolSize = ⌊ maxConnections ÷ (copies × objects) ⌋ − 2 × members.
+ *   maxPoolSize = ⌊ (maxConnections − reserveConnections) ÷ (copies × objects) ⌋ − 2 × members.
  *
  * O(1) time and memory.
  */
 export interface ConnectionPlanInput {
+  /** Connections set aside for other clients and recovery. */
+  reserveConnections?: number | undefined;
   /** Connections your cluster allows this application (your share of the tier's limit). */
   maxConnections: number;
   /** Pool objects that may wake (POOL_SIZE). */
@@ -40,14 +42,15 @@ export interface ConnectionPlan {
 }
 
 /** Plans per-object connection limits from a cluster-wide budget. O(1). */
-export function planConnections({ maxConnections, poolSize, namedObjects = 1, replicaSetMembers = 3, deployOverlap = true, maxPoolSizeCap = 100 }: ConnectionPlanInput): ConnectionPlan {
-  if (!(maxConnections > 0 && poolSize >= 1 && namedObjects >= 0 && replicaSetMembers >= 1)) throw new RangeError('need maxConnections > 0, poolSize >= 1, namedObjects >= 0, replicaSetMembers >= 1');
+export function planConnections({ maxConnections, reserveConnections = 0, poolSize, namedObjects = 1, replicaSetMembers = 3, deployOverlap = true, maxPoolSizeCap = 100 }: ConnectionPlanInput): ConnectionPlan {
+  if (![maxConnections, poolSize, namedObjects, replicaSetMembers, maxPoolSizeCap].every(Number.isSafeInteger) || !(maxConnections > 0 && poolSize >= 1 && namedObjects >= 0 && replicaSetMembers >= 1 && maxPoolSizeCap >= 1)) throw new RangeError('need maxConnections > 0, poolSize >= 1, namedObjects >= 0, replicaSetMembers >= 1');
+  if (!Number.isSafeInteger(reserveConnections) || reserveConnections < 0) throw new RangeError('invalid reserveConnections');
   const copies = deployOverlap ? 2 : 1;
   const objects = copies * (poolSize + namedObjects);
   const monitoring = 2 * replicaSetMembers;
-  const raw = Math.floor(maxConnections / objects) - monitoring;
+  const raw = Math.floor((maxConnections - reserveConnections) / objects) - monitoring;
   const maxPoolSize = Math.max(1, Math.min(maxPoolSizeCap, raw));
-  const worstCase = objects * (maxPoolSize + monitoring);
+  const worstCase = reserveConnections + objects * (maxPoolSize + monitoring);
   const fits = worstCase <= maxConnections;
   const notes: string[] = [];
   if (!fits) notes.push(`Even maxPoolSize 1 needs ${worstCase} connections. Lower POOL_SIZE or raise the budget.`);

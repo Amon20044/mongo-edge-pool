@@ -6,7 +6,7 @@ import { fakeNamespace } from './helpers.js';
 test('createPool: names objects pool-<i>, passes the location hint, overflows on a refusal', async () => {
   const ns = fakeNamespace((name) => (name === 'pool-0' ? busyResponse({ active: 8, limit: 8 }) : new Response(name, { headers: { [LOAD_HEADER]: '1/8' } })));
   const pool = createPool(ns, { size: 3, location: 'weur' });
-  const out = await pool.fetch(new Request('https://api.test/x', { method: 'PUT', body: 'payload' }));
+  const out = await pool.fetch(new Request('https://api.test/x', { method: 'PUT', body: 'payload', headers: { 'content-length': '7' } }));
   assert.equal(await out.text(), 'pool-1');
   assert.deepEqual(
     ns.calls.map((c) => [c.name, c.body]),
@@ -82,4 +82,13 @@ test('edgeClientOptions: no idle sockets, small pool, overridable', () => {
   const custom = edgeClientOptions({ maxPoolSize: 1, appName: 'shop' });
   assert.equal(custom.maxConnecting, 1);
   assert.equal(custom.appName, 'shop');
+});
+
+test('createPool forwards the rate target and isolates hints between prefixes', async () => {
+  const ns = fakeNamespace(() => new Response('ok', { headers: { [LOAD_HEADER]: '1/32;r=900' } }));
+  const call = prefix => createPool(ns, { size: 2, prefix, objectMaxRps: 800 }).fetch(new Request('https://api.test/'));
+  await call('red');
+  await call('red');
+  await call('blue');
+  assert.deepEqual(ns.calls.map(c => c.name), ['red-0', 'red-1', 'blue-0']);
 });

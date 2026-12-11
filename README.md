@@ -22,6 +22,16 @@ Warm connections in Durable Objects, a pool that scales to zero, and backpressur
 
 ---
 
+## 3.0 beta
+
+Install with `npm install mongo-edge-pool@next`. This prerelease targets native MongoDB
+and Mongoose inside Durable Object handlers. It requires no separate server process.
+Load, failover and soak validation for stable v3 is pending.
+
+For 2.x migrations, check the smaller connection budget after the default reserve,
+opt into read consolidation only if sharing across callers is acceptable, and count
+queueing within the two-attempt handler limit. See the changelog for details.
+
 ## Why
 
 A Worker cannot keep a TCP connection between requests. Connecting to MongoDB per request costs a
@@ -259,12 +269,13 @@ Written in strict TypeScript; types are included.
 | Option | Default | |
 |---|---|---|
 | `size` | `4` | Most objects that may wake. A ceiling, not a number of always-on servers. |
-| `maxAttempts` | `2` | Objects one request tries before it waits in a queue. |
+| `maxAttempts` | `2` | Total handler attempts including any wait, capped at two. |
 | `busyRatio` | `0.85` | Load (`active / limit`) at which the router starts skipping an object. |
 | `hintTtlMs` | `2000` | How long a busy hint is trusted. |
 | `location` | none | [Location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) for new objects. Use the one nearest your cluster. |
 | `prefix` | `'pool'` | Object names: `pool-0`, `pool-1`, … |
-| `waitWhenFull` | `true` | When every object tried is full, send once more marked to wait in that object's queue, instead of returning the `503`. |
+| `objectMaxRps` | off | Choose between two candidates using load and recent deliveries. Enable `reportRps` on the host. |
+| `waitWhenFull` | `true` | Allow the final attempt to wait within the host limits. |
 | `waitMs` | `10000` | How long that request may wait for a slot. |
 | `maxBufferBytes` | `1 MiB` | Bodies up to this size are buffered so a refused request can be retried; larger or unknown-length bodies stream to one object, marked to wait. |
 
@@ -287,6 +298,8 @@ the same isolate may not use them.
 | `idleMs` | `60000` | Quiet time before closing so the object can hibernate. |
 | `maxInFlight` | `64` | Requests run at once. The next one is refused with `503` before it runs, unless it is marked to wait. |
 | `waitQueue` | `8` | A request marked to wait (every object was full) queues FIFO for a slot; at most `waitQueue × maxInFlight` wait. `0` refuses. |
+| `reportRps` | `false` | Report recent request rate to the router. |
+| `maxQueueBytes` | 8 MiB | Cap total declared body bytes waiting. Bodies of unknown length cannot queue. |
 | `maxWaitMs` | `10000` | The longest a marked request waits before it gets the `503`. |
 | `busyBody` | generic | `({ active, limit, request }) => body`: the refusal in your API's error format. |
 | `timing` | `true` | Add `object;dur` and `queue;dur` to `Server-Timing`. |
@@ -294,8 +307,8 @@ the same isolate may not use them.
 
 Returns:
 
-- `serve(request, handler, { admit })` serves one request. Pass `admit: false` for named objects that
-  should queue rather than refuse.
+- `serve(request, handler, { admit })` serves one request. Pass `queueHere: true` to queue at a named object.
+  Setting `admit: false` bypasses admission limits.
 - `run(fn)` runs counted work (alarms, RPC methods) with the client.
 - `client()` returns the open client.
 - `close()` closes it now.
@@ -343,7 +356,7 @@ All settings are optional Worker vars, read by `readPoolConfig(env)`:
 | `POOL_SIZE` | `4` | 1–64 | Most objects that may wake. |
 | `POOL_IDLE_MS` | `60000` | 1 s – 15 min | Quiet time before an object closes MongoDB and hibernates. |
 | `POOL_MAX_INFLIGHT` | `64` | 1–4096 | Requests one object runs at once. |
-| `POOL_OVERFLOW_ATTEMPTS` | `2` | 1–64 | Objects one request may try (capped at `POOL_SIZE`). |
+| `POOL_OVERFLOW_ATTEMPTS` | `2` | 1–64 | Handler requests use at most two attempts, capped at `POOL_SIZE`. |
 | `POOL_BUSY_HINT_MS` | `2000` | 100 ms – 60 s | How long a busy object is skipped. |
 | `POOL_BUSY_RATIO` | `0.85` | 0.1–1 | Load at which an object counts as busy. |
 | `POOL_LOCATION` | none | a location hint | Where new objects are created. |

@@ -6,8 +6,16 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
-Work toward 3.0.0 on branch `mep-3`; plan in docs/design/v3.md, measurements in
-docs/design/v3-benchmarks.md. Not released.
+## 3.0.0-beta.0
+
+This prerelease targets the Durable Object handler path. Live load, failure and
+soak testing in the v3 design remains open. The npm package contains no server binary.
+
+- `createPool(namespace, { objectMaxRps })` and `createPoolHost({ reportRps: true, ... })` support rate-aware routing.
+- Two total handler attempts, including any final wait. Streamed bodies use one attempt.
+  Only a pre-handler refusal permits replay. Named lanes can set `queueHere: true`.
+- Queues bound declared body bytes, wait time and count. Aborts release reservations.
+- `planConnections` accepts `reserveConnections` for static deployments.
 
 ### Changed (behaviour; may need action)
 

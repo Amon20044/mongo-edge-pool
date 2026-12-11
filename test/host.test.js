@@ -212,7 +212,7 @@ test('router: every object full → one last attempt marked to wait, which the o
   const out = await route2(new Request('https://api.test/x', { method: 'POST', body: '{"a":1}', headers: { 'content-length': '7' } }), { router, stub, maxAttempts: 2 });
   assert.equal(out.status, 200);
   assert.equal(await out.text(), 'queued then served');
-  assert.deepEqual(seen.map(([, w]) => w), [null, null, '10000'], 'two refusals, then a waiting attempt');
+  assert.deepEqual(seen.map(([, w]) => w), [null, '10000'], 'the final attempt can wait');
   assert.match(out.headers.get('server-timing'), /wait/);
 });
 

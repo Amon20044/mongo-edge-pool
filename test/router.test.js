@@ -17,7 +17,8 @@ test('quiet traffic stays on object 0; a busy object overflows to the next until
   assert.deepEqual(router.order(), [0, 1, 2], 'light load: object 0 keeps everything');
   router.observe(0, res({ [LOAD_HEADER]: '55/64' })); // 86%
   assert.deepEqual(router.order(), [1, 2, 0], 'object 0 near its limit: new requests go to object 1');
-  assert.equal(router.observe(1, res({ [BUSY_HEADER]: '1', [LOAD_HEADER]: '64/64' })), true, 'a refusal means try another object');
+  assert.equal(router.observe(1, res({ [BUSY_HEADER]: '1' })), false, 'a success can never be a refusal');
+  assert.equal(router.observe(1, busyResponse({ active: 64, limit: 64 })), true, 'a refusal means try another object');
   assert.deepEqual(router.order(), [2, 0, 1], 'free objects first, then busy ones by soonest expiry');
   now = 2500;
   assert.deepEqual(router.order(), [0, 1, 2], 'hints expire: back to the lowest object');
@@ -45,7 +46,7 @@ test('a refused write is sent again, body intact, to the next object; internal h
       return new Response('{"ok":true}', { status: 201, headers: { [LOAD_HEADER]: '1/64', 'x-request-id': 'rid-1' } });
     },
   });
-  const out = await routeWithOverflow(new Request('https://api.test/teams', { method: 'POST', body: '{"name":"a"}' }), { router, stub, maxAttempts: 2 });
+  const out = await routeWithOverflow(new Request('https://api.test/teams', { method: 'POST', headers: { 'content-length': '12' }, body: '{"name":"a"}' }), { router, stub, maxAttempts: 2 });
   assert.deepEqual(seen, [
     [0, 'POST', '{"name":"a"}'],
     [1, 'POST', '{"name":"a"}'],

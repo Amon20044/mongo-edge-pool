@@ -21,7 +21,9 @@ export type StubOf<N extends NamespaceLike<unknown>> = ReturnType<N['get']>;
 export interface CreatePoolOptions {
   /** Most objects that may wake (the pool ceiling). Default 4. */
   size?: number | undefined;
-  /** Objects one request may try before the caller gets the last 503. Default 2. */
+  /** Target requests per second per object. Pair with reportRps on the host. */
+  objectMaxRps?: number | undefined;
+  /** Total attempts including the final queueable one. Maximum 2. */
   maxAttempts?: number | undefined;
   /** Load (active/limit) at which the router starts skipping an object. Default 0.85. */
   busyRatio?: number | undefined;
@@ -63,7 +65,7 @@ export interface Pool<Stub extends FetchTarget = FetchTarget> {
   warm(url?: string): Promise<WarmResult[]>;
 }
 
-const routers = new WeakMap<object, OverflowRouter>(); // namespace binding → router state, one per isolate
+const routers = new WeakMap<object, { key: string; router: OverflowRouter }>(); // namespace binding → router state, one per isolate
 
 /**
  * Creates the Worker-side pool over a Durable Object namespace binding.
@@ -77,14 +79,14 @@ const routers = new WeakMap<object, OverflowRouter>(); // namespace binding → 
  * };
  * ```
  */
-export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, { size = 4, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool', waitWhenFull = true, waitMs = 10_000, maxBufferBytes = 1024 * 1024 }: CreatePoolOptions = {}): Pool<StubOf<N> & FetchTarget> {
+export function createPool<N extends NamespaceLike<FetchTarget>>(namespace: N, { size = 4, objectMaxRps, maxAttempts = 2, busyRatio = 0.85, hintTtlMs = 2000, location, prefix = 'pool', waitWhenFull = true, waitMs = 10_000, maxBufferBytes = 1024 * 1024 }: CreatePoolOptions = {}): Pool<StubOf<N> & FetchTarget> {
   if (!namespace || typeof namespace.idFromName !== 'function') throw new TypeError('createPool needs a Durable Object namespace binding');
-  let router = routers.get(namespace);
-  if (!router || router.size !== size) {
-    router = createOverflowRouter({ size, busyRatio, hintTtlMs });
-    routers.set(namespace, router);
-  }
-  const routing = router;
+  // Keep one bounded cache entry per namespace. A different pool must not inherit
+  // the last pool's refusal hints, rate target or retry budget.
+  const key = JSON.stringify([prefix, size, busyRatio, hintTtlMs, objectMaxRps]);
+  const previous = routers.get(namespace);
+  const routing = previous?.key === key ? previous.router : createOverflowRouter({ size, busyRatio, hintTtlMs, objectMaxRps });
+  if (previous?.key !== key) routers.set(namespace, { key, router: routing });
   // 'auto' is a db-client feature: the HTTP pool lets Cloudflare place objects instead.
   const options = location && location !== 'auto' ? { locationHint: location } : undefined;
   const byName = (name: string): StubOf<N> & FetchTarget => namespace.get(namespace.idFromName(name) as never, options) as StubOf<N> & FetchTarget;
