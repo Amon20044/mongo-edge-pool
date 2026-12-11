@@ -1,0 +1,258 @@
+# MEP 3.0.0: benchmark record, blockers, and the simplification plan
+
+Branch `mep-3`, 2026-12-11. Nothing published or merged. EGL production and staging were not touched.
+This is the complete record of the 3.0.0 measurement work: every run, the command that reproduces it, what it
+proved, and what is still open. Raw results are JSON files (git-ignored) under `bench/cloudflare/results/`
+and `bench/playground/results/`, named `<label>-<prefix>.json`.
+
+Claims follow the v3 taxonomy:
+- **R** is routing throughput with a fake driver.
+- **D** is database throughput.
+- **G** is goodput: successful calls within the SLO (500 ms end to end unless stated).
+
+"Ok/s" is measured over wall time, including the drain after the step ends.
+
+## 1. Where each number comes from
+
+| Setup | What it is | Cost |
+|---|---|---|
+| **Cloudflare** (`bench/cloudflare/`) | The real Workers and Durable Objects. Generator DOs fire open-loop load at MEP pool objects through the fake driver (5 ms per op). | Paid; paused on 2026-12-11. |
+| **Atlas M0** `ysbb16r` (AWS Singapore) | The real free cluster. Used for the database ceiling (M1/M2) and EGL staging (M3). | Free tier |
+| **Playground** (`bench/playground/`, new) | Cloudflare emulated locally, with real MEP code, a real driver and a real MongoDB. | Free |
+
+What the playground is made of:
+- **`m0.mjs`:** a local three-member replica set (mongod 8.2, SCRAM auth) with a 500-connection limit per node. A wire proxy adds:
+  - delay (SIN↔AWS RTT 2 ms);
+  - the TLS setup cost;
+  - Atlas M0's documented throttle (100 data ops/s; past it, a 1 s cooldown on that connection);
+  - optional server time per op (`--op-ms`).
+- **`cf.mjs` + `object-thread.mjs`:** each pool object runs in its own thread, with its own event loop and a 128 MB heap. RPC uses real structured clone with one-way latency. Errors have Cloudflare's shape, including "Durable Object is overloaded".
+- **`gen-thread.mjs`:** virtual Worker isolates in SIN (users 3 ms away), BOM (DO RTT 60 ms) and DEL (80 ms). The arrivals are open-loop, and the latency is end to end including the user's last mile.
+- **`constraints.mjs`:** every Cloudflare and Atlas limit used, with its source URL.
+  - Undocumented values are marked `assumed`: the overload queue thresholds and the per-call runtime CPU.
+  - Region RTTs are assumed from public figures.
+
+**Fidelity.** On its own, Node on an Apple M5 serves a call far more cheaply than a Durable Object does:
+- Without calibration, the playground did not reproduce the Cloudflare collapse (S8 at 4,800/s: 0% errors locally, against 11–19% on Cloudflare).
+- One parameter, `--rpc-cpu-us 250` (CPU burned per delivered call), was fitted on S8 and then used to predict S32 without refitting:
+
+| Fake driver, 4,800/s offered | Playground | Cloudflare |
+|---|---|---|
+| S8 (fitted) | 88.8% ok, 11.2% errors | 80–89% ok, 10.8–19.4% errors (5 runs) |
+| S32 (predicted) | 99.3% ok, 0.7% errors | 99.75–99.88% ok, 0.12–0.25% errors (4 runs) |
+
+It agrees on direction and order of magnitude and is a little pessimistic. It does not reproduce Cloudflare's multi-second latency tail at 4,800/s.
+
+**Reproduce:**
+
+```sh
+npm run build
+node bench/playground/m0.mjs up [--ops-per-sec 100 | 0] [--op-ms 0 | 200] &      # local M0 stand-in
+node bench/playground/raw.mjs --conc 450                                          # database ceiling, no MEP
+node bench/playground/run.mjs --size 8 --budget 500 --steps 250,1000,2000,3000 --step-sec 20 [--queue-ms 200] [--coord 0] [--reserve 0] [--adaptive '{"growToDemand":false}'] --label X
+node bench/playground/run.mjs --mode fake --size 8 --budget 1000 --steps 1600,4800 --isolates 96 --mix sin:1 --rpc-cpu-us 250   # Cloudflare-calibrated routing
+node bench/playground/m0.mjs down
+```
+
+## 2. Transcript: what was run, in order
+
+### 2.1 Before revision 2 (Cloudflare and Atlas)
+
+| Id | Run | Result |
+|---|---|---|
+| M1 | Raw driver → Atlas M0, concurrency 8 and 64 | **D ceiling 106–117 ops/s**, the M0 throttle. More concurrency does not help. |
+| M2 | MEP → Atlas M0 | 100 req/s fine; at 200 req/s, 30% wait timeouts and p50 5.1 s. |
+| M3 | EGL staging API from Cloudflare | p50 13 ms and p95 30–37 ms up to 100 req/s. Knee between 100 and 150 req/s (p95 2.4 s). |
+| M4–M5 | Fake driver, 8 objects | 3,200/s gave 3.85% overloaded errors. After spilling on overloaded errors, 0 errors at 4,800/s (warm objects, budget 200). |
+| M6 | 32 objects "worse than 8" | **Retracted in E1**: it compared warm objects at budget 200 with cold objects at budget 1000. |
+
+### 2.2 E0/E1 on Cloudflare (fake driver, fresh objects, steps 1,600 then 4,800/s)
+
+| Run | 4,800/s result |
+|---|---|
+| S8, 5 runs | 3,865–4,279 ok/s; errors 10.8–19.4%; p95 6–12 s |
+| S32, 4 runs | 4,784–4,790 ok/s; errors 0.12–0.25%; p95 6.5–8.1 s |
+| S8, limiter latency signal off (2 runs) | errors 20.7% and 11.4%: **not the cause** |
+| S8, limiter 1 s windows (2 runs) | errors 21.6% and 13.6%: **not the cause** |
+| Isolate tags | each object had its own isolate apart from one pair: **not isolate sharing** |
+| Generator drift | under 1 ms: **the generators are not the bottleneck** |
+| Instrumentation on vs off (2 runs each) | the difference is below run-to-run noise |
+
+Association, not yet shown to be causal:
+- Event-loop stalls of up to 7 s happen only on objects receiving more than ~1k delivered calls/s (26–30% of wall time stalled at 1.8–2.1k/s).
+- 49–63% of delivered calls were refusals.
+- Each successful call took 1.8–3.0 attempts.
+- Fill-first concentrates calls on the low-numbered objects.
+
+### 2.3 Playground: free-tier throttle (`ops-per-sec 100`), 8 objects, budget 500, old code
+
+| Offered | ok % | Goodput ≤500 ms | p50 | Timeouts | Attempts/call | MEP sockets |
+|---|---|---|---|---|---|---|
+| 50/s | 100% | 50/s | 70 ms | 0 | 1.01 | 9 |
+| 100/s | 99.4% | 17/s | 1.8 s | 0.6% | 1.33 | 40 |
+| 200/s | 68.5% | 7/s | 4.9 s | 30% | 2.52 | 31 |
+| 400/s | 33.9% | 5/s | 5.0 s | 60% | 5.56 | 8 |
+| 800/s | 17.4% | 5/s | 5.0 s | 33% | 11.37 | 8 |
+
+The database stayed at ~88–97 data ops/s throughout, the throttle. Reading:
+- **MEP kept its sockets low** (gate limit 1 per object), so the "no new sockets without saturation" behaviour held.
+- **Overload became 10 s timeouts and retry amplification** instead of fast refusals.
+
+### 2.4 Playground: capacity with 500 connections (`ops-per-sec 0`, `op-ms 200`), budget 500
+
+The raw-driver ceiling through the same path (`raw.mjs`) is **2,179 ops/s at 450 connections** and 984 at 200. Both match Little's law exactly.
+
+MEP on the old code:
+
+| Run | 250/s | 1,000/s | 2,000/s | 3,000/s |
+|---|---|---|---|---|
+| Ramp r1 | 247 | 981 | 1,012 | 1,081 |
+| Ramp r2 | 247 | 986 | 945 | 1,646 |
+| Ramp r3 | 246 | 982 | 1,099 | 1,072 |
+| 2,000/s only, cold start | — | — | 1,854 | — |
+
+What the ramp runs show:
+- The primary hit its hard limit of 500 connections.
+- There were `ECONNRESET`s and up to 738 failed socket checkouts.
+- Gate limits collapsed to 1 on some objects and stayed there.
+- Half of the sockets sat idle.
+
+## 3. Blockers found, the fix for each, before and after
+
+Each fix changes MEP itself (`src/`) and has unit tests. The suite is 148/148.
+
+### Blocker 1: a budget at the node's hard limit makes the limiter collapse. FIXED
+
+**Mechanism:**
+1. The node refuses new sockets, because other clients (monitors, replication, observers) hold some of its 500.
+2. The driver clears its pool, so pending ops fail with network or pool-cleared errors and then server-selection errors.
+3. Their long latencies enter the limiter's latency signal.
+4. The limiter backs off ×0.7 per window down to 1, and does not recover.
+
+**Single-factor tests at 2,000/s (ok/s):**
+
+| Configuration | ok/s at 2,000/s |
+|---|---|
+| Baseline (3 runs) | 945–1,099 |
+| Latency signal off | 1,630 |
+| Budget 440, so headroom left (2 runs) | 1,708–1,732, with 0 connection errors |
+
+**Fix:**
+- `POOL_RESERVE_CONNECTIONS`: by default 5% of the budget (at least 4) is never leased.
+- Connection-level errors (`isConnectionError`) no longer feed the latency signal.
+- When the node refuses a socket, the object holds its ceiling at the sockets it has for 15 s (`Gate.holdAt`), then lifts the hold.
+
+**After, same budget-500 ramp:**
+
+| Run | 2,000/s | 3,000/s |
+|---|---|---|
+| Fix 1, r1 | 1,705 | 2,001 |
+| Fix 1, r2 | 1,680 | 2,009 |
+| Hold only, reserve 0 | 1,633 | 1,989 |
+
+There were no timeouts and no collapse. At 3,000/s this is **97% of the raw driver ceiling.**
+
+### Blocker 2: overload turns into multi-second queueing. FIXED (with a knob)
+
+**Mechanism:** a call in the wait phase queued in an object for its whole remaining deadline (10 s).
+
+**Fix:** `queueMs` on the client is the longest one attempt may wait in an object's queue. It is enforced by the object as `maxQueueMs` on the wire. The default is min(1000, timeoutMs ÷ 4). A call refused this way never ran.
+
+**Before and after (budget 500, 2 runs each):**
+
+| | Before | `queueMs` 1,000 (default) | `queueMs` 200 |
+|---|---|---|---|
+| 2,000/s ok/s | 1,705 / 1,680 | 1,959 / 1,845 | 1,941 |
+| 2,000/s goodput ≤500 ms | 981 / 1,155 | 1,468 / 1,221 | **1,851** |
+| 2,000/s p95 | 3.1 s | 1.2–1.3 s | **0.49 s** |
+| 3,000/s goodput ≤500 ms | 118 / 122 | 135 / 120 | **1,349** |
+| 3,000/s p95 | 3.5 s | 2.35 s | **0.76 s** |
+
+**Guidance:** set `queueMs` to roughly the SLO minus the typical operation time.
+
+### Blocker 3: cold start queues for seconds. FIXED
+
+**Mechanism:** the elastic limit started at 8 and grew ×1.5 per window. At 250/s with 200 ms ops this gave p95 1,289 ms cold against 300 ms warm, in the same run.
+
+**Fix:** under pressure, the limit grows straight to the measured demand (in-flight + waiting, by Little's law), up to the object's fair share of the leasable budget. Beyond that it grows ×1.5.
+
+**Before and after, interleaved A/B, 2 runs each, with `queueMs` 200:**
+
+| | Off | On, uncapped (first try) | **On, capped at fair share (kept)** |
+|---|---|---|---|
+| Cold 1,000/s refused | 8.8–9.0% | 3.2–3.3% | **3.1–3.2%** |
+| 2,000/s goodput | 1,834–1,891 | 1,339–1,568 (**regression**) | **1,895–1,909** |
+| 3,000/s goodput | 1,356–1,438 | 1,315–1,374 | 1,376–1,428 |
+| Cold 250/s p95 | ~1.2 s | 0.44 s | 0.44 s |
+
+The uncapped version let the first objects take the node's last sockets, so it was rejected.
+
+### Shared coordination: needed (A/B, budget 500, `queueMs` 200, 1 run)
+
+| Offered | Coordinator on | Coordinator off |
+|---|---|---|
+| 1,000/s | 952 ok/s | 682 ok/s |
+| 2,000/s | 1,948 ok/s | 712 ok/s |
+| 3,000/s | 2,103 ok/s | 602 ok/s |
+
+Without the coordinator, the static fallback split caps the pool at **175 of 500** connections.
+
+## 4. Open blockers (not fixed; no claim made)
+
+| # | Blocker | Evidence | Next step |
+|---|---|---|---|
+| O1 | **Throttled database: demand growth opens useless sockets.** Under the M0 throttle, the fixed code grew to 465 sockets (old code: 8), because a throttle adds no error and leaves most ops fast. The timeouts are gone (0%, p95 ~3 s against ~10 s), but goodput within the SLO is still poor: 4–22/s at the default `queueMs`, and 47–58/s at `queueMs` 200. | `m0-fixed-qdef`, `m0-fixed-q200` | Grow only when the last growth raised completions per second (a throughput gradient). One simple rule that also covers DB-side slowness. |
+| O2 | **Retry amplification under overload:** 7.5–14 attempts per call at 400–800/s against the throttle, even after the fixes. | same runs | Cap attempts at 2 (one spill), then busy with Retry-After (see §5). |
+| O3 | **Static fallback budget wastes 65%** (175 of 500). | coordinator A/B | `planConnections` must split the leasable budget evenly per object per node. |
+| O4 | **Cloudflare per-object ceiling:** objects above ~1k delivered calls/s stall (Cloudflare E1), and fill-first concentrates load. | E1 | Spread load (§5), then the causal test from E1 (keep every object under 1k/s). Needs Cloudflare runs or the calibrated playground. |
+| O5 | **The reserve is a guess:** 5% (25) was less than the ~30 connections other clients held on the local primary, so the node still hit 500 now and then (the hold absorbs it). | `fix3` runs | Let pool-0 read `serverStatus.connections.current` (allowed on M0) and lease at most current limit − others. |
+| O6 | **Not yet measured on the real Atlas M0** with the fixed code. | — | `run.mjs --target atlas` on the free cluster (the free-tier quota only). |
+| O7 | **Not yet built:** the Mongoose `setDriver` adapter (D12), the HTTP+BSON gateway with auth and scopes (gap 8), and the topology bootstrap (gap 6). | — | After the simplification (§5), so they are built on the smaller core. |
+| O8 | The overloaded-spill for writes is still EXPERIMENTAL (Cloudflare does not document that an overloaded call never ran). | v3 E2 | Keep it for reads only; writes stay non-retryable unless idempotent. |
+
+## 5. Version 3: simplify. Fewer mechanisms, each one proven
+
+The 2.x data path stacks many controls that overlap. The benchmarks show the failures came from their
+interactions, not from a missing feature:
+- a latency limiter reading connection refusals;
+- three different queue-time bounds;
+- spill, wait-phase round-robin and retry budgets multiplying attempts;
+- fill-first concentrating load.
+
+The 3.0.0 rule: **one mechanism per job; anything without measured value goes.** Each removal is done as an A/B in the playground first.
+
+| Job | 2.x today (overlapping) | 3.0 (one mechanism) | Evidence |
+|---|---|---|---|
+| How many ops an object runs at once | AIMD limiter: latency baseline, tolerance, slack, ×0.7 backoff, cooldown, burst, shrink, floor, minSamples | **Demand limit:** in-flight + waiting, capped by lease, refusal hold and fair share; grow only if completions/s rose (O1); shrink when idle | The latency signal caused blocker 1; turning it off did not hurt (Cloudflare E1, playground 1,630 vs ~1,000 ok/s); demand growth fixed blocker 3 |
+| How long a call may wait | CoDel `targetDelayMs`, lane `maxWaitMs`, the request deadline | **`queueMs`** per call, nothing else | Blocker 2: `queueMs` alone gave 10× goodput at overload |
+| Where a call goes, and retries | fill-first router, busy hints, ramp and busy ratios, spill phase, wait-phase round-robin, retry budget, `maxAttempts`, hedging | **Two choices by reported load, then at most one spill**, then busy with Retry-After | O2 (7–14 attempts per call), O4 (concentration) |
+| Connection budget | elastic leases, wake reserve, static planner, cells | **Leases from pool-0 (kept)** + reserve + refusal hold; one fallback formula | Coordinator A/B (2.7× more ok/s); O3 |
+| Overload signals | `isOverloadError` (8 cases), overloaded spill, circuit breaker | **Two classes:** connection refusal (hold) and "the database is slower / throttled" (stop growing) | Blocker 1, O1 |
+| Read optimizations | SingleFlight consolidation, findById and insert micro-batching, hedged reads | **Keep consolidation** (safe, cheap); batching stays off by default; hedging off until measured | Not exercised by these benchmarks: keep only what is measured later |
+
+Kept unchanged, because they are correct and out of the hot path:
+- transactions and cursors bound to one object;
+- idempotency keys for writes;
+- the codecs;
+- the protocol version check;
+- `defineMongoObject`;
+- the EGL handler-in-pool `createPoolHost`.
+
+Expected result: fewer options to tune, fewer states that can interact, and less per-call work.
+
+## 6. The 12 review-3 gaps: status
+
+| # | Gap | Status |
+|---|---|---|
+| 1 | Connection-creation rate (C2) | Best-effort objective (`maxConnecting` caps concurrency, not rate). Unchanged. |
+| 2 | Reclaiming leases | Open: needs epoch fencing. The refusal hold is a safety net, not reclamation. |
+| 3 | E2 can't prove a platform guarantee | Accepted: ambiguous writes stay non-retryable (O8). |
+| 4 | Observed vs configured retry amplification | Observed is now reported per run (attempts per call); the configured bound is (1 + runtime retries) × attempts. |
+| 5 | Client-side operation timeouts | Answered: drivers 7.8 and 7.10 ignore `timeoutMS`. MEP composes per-phase timeouts; `queueMs` is the queue phase. |
+| 6 | Topology bootstrap | Open (O7). |
+| 7 | Residual labels | Done. |
+| 8 | HTTP gateway scopes | Open (O7). |
+| 9 | Comparable units | Done in the playground: offered, ok/s over wall, goodput within SLO, refusals, timeouts, D at the database, all per step. |
+| 10 | Operating modes | Partly measured: cold vs warm (blocker 3), idle scale-down (sockets drain 30–40 s after load stops). |
+| 11 | Mongoose via `setDriver` | Open (O7). |
+| 12 | Targeted experiments before the full factorial | Followed throughout: single-factor tests, 2–3 runs each, interleaved A/B. |
