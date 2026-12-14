@@ -590,7 +590,7 @@ function landingPage() {
   const path = '';
   const base = './';
   searchIndex.push({ t: 'MEP: Mongo Edge Pool', u: './', s: 'Home', x: landing.description });
-  searchIndex.push({ t: 'What it saves: benchmarks', u: '#saves', s: 'Home', x: 'Median latency 37.9 ms to 4.7 ms, throughput 1,673 to 12,683 requests a second, 12,288 to 10 connections opened, 27% to 100% of a burst served.' });
+  searchIndex.push({ t: 'What you get, measured: benchmarks', u: '#saves', s: 'Home', x: 'Median 7 to 9 ms per request on Cloudflare Singapore with MongoDB Atlas, 0 errors through a redeploy, 12,288 to 10 connections opened, 8.5 to 22 times more requests on time under overload with mep-server.' });
   searchIndex.push({ t: 'Cost calculator', u: '#calculator', s: 'Home', x: 'Your monthly MEP cost next to a new connection per request, a server you run, and Cloudflare Containers.' });
   searchIndex.push({ t: 'Simulator', u: '#simulator', s: 'Home', x: 'Watch the pool fill, ramp, round robin and queue as traffic grows.' });
   searchIndex.push({ t: 'Set it up with your AI', u: '#ai-setup', s: 'Home', x: 'One copyable prompt for Claude Code, Cursor, Copilot or Codex that installs and wires MEP.' });

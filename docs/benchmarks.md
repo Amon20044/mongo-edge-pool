@@ -13,13 +13,67 @@ every request. `createPoolHost` reached 81% to 99% of a bare shared client's thr
 every MongoDB connection was closed within 2.7 seconds of the load stopping (`idleMs` of 2,000).
 
 > [!CAUTION]
-> **These are not production numbers.** Every result on this page comes from one laptop talking to
-> a MongoDB server on the same machine, with no network and no TLS. They compare approaches; they
+> **These are not production numbers.** Apart from the [Singapore run](#on-cloudflare-singapore-with-atlas),
+> every result on this page comes from one laptop talking to a MongoDB server on the same machine,
+> with no network and no TLS. They compare approaches; they
 > don't predict the latency or throughput you'll see. A load test from one device and one IP address
 > can't reproduce real traffic either: the device runs out of sockets and CPU first, and Cloudflare
 > may rate-limit or challenge heavy traffic from a single IP. To measure your own Worker, see
 > [Benchmark your own deployment](#benchmark-your-own-deployment) and
 > [Limits of these benchmarks](#limits-of-these-benchmarks).
+
+## On Cloudflare Singapore with Atlas
+
+The 3.0.0 release was validated on Cloudflare against MongoDB Atlas, on December 12, 2026:
+
+- one cell of 8 pool objects (`location: apac`), placed in Singapore;
+- an Atlas shared-tier cluster in AWS ap-southeast-1;
+- load generator Workers in the Singapore colo, 25 req/s each, open loop;
+- a read mix of `users.byId` and `teams.byId` (`findOne`), `matches.page` (paged `find`) and
+  `leaderboards.top` (top 20);
+- 40 s steps, plus a 60 s step at 50 req/s with the pool Worker redeployed during it.
+
+The harness is [`bench/cloudflare`](../bench/cloudflare) (`run.mjs --mode mep --steps 25,50,100
+--step-sec 40`). Latency is measured from the generator Worker, so it includes the hop into the pool.
+
+| Offered | Sent | Delivered | Errors | p50 | p95 | p99 | p99.9 |
+|---|---|---|---|---|---|---|---|
+| 25 req/s | 999 | 25 req/s | 0 | 9 ms | 51 ms | 128 ms | 347 ms |
+| 50 req/s | 1,998 | 50 req/s | 0 | 7 ms | 51 ms | 94 ms | 187 ms |
+| 50 req/s, pool redeployed mid-step | 2,998 | 50 req/s | 0 | 9 ms | 47 ms | 161 ms | 187 ms |
+| 100 req/s | 3,996 | 99.1 req/s | 32 (0.8%), all `MongoEdgeBusyError` | 472 ms | 1,497 ms | 2,200 ms | 3,232 ms |
+
+At 100 req/s the cluster is the limit: that Atlas tier serves about 110 operations a second at any
+concurrency, so requests wait their turn and the latency climbs. The 32 errors are refusals that
+prove nothing ran (every pool object tried was busy until the wait ran out); none was replayed.
+
+Not established by these runs: a multi-hour soak, throughput with more than one cell, the adaptive
+limit under a database throttle, and redeploys that Cloudflare defers past the test window.
+
+## Self-hosted mep-server
+
+`server/` is a Rust runtime (Tokio, Axum, the official MongoDB driver) that serves MongoDB over
+HTTP/2 and BSON, with the same admission rule: permits never exceed sockets, and a request that would
+queue longer than `MEP_QUEUE_MS` is refused before it runs. These runs used a local 3-node replica
+set with 200 ms injected per operation and 450 sockets, so the raw driver tops out near 2,180 ops/s.
+Each row is 3 runs. The control is the same server with admission off (`MEP_ADMISSION=0`).
+
+| Offered | With admission: ok within 500 ms | p99 | Admission off: ok within 500 ms | p99 |
+|---|---|---|---|---|
+| 2,000 req/s | 1,978–1,980/s (100% fulfilled) | 228–270 ms | 1,979/s | 231–237 ms |
+| 2,100 req/s | 2,078–2,079/s (100% fulfilled) | about 220 ms | not run | |
+| 2,500 req/s | 2,179–2,190/s | 414–416 ms | 255–257/s | 2.77–2.83 s |
+| 3,000 req/s | 2,182–2,186/s | 415–417 ms | 98–99/s | 7.28–7.35 s |
+
+Below capacity the two are the same. Above it, the server without admission still completes as many
+operations, but almost none inside the deadline; with admission the excess is refused at once and
+8.5–22× more requests finish within 500 ms. The server used 0.3–0.4 CPU cores and opened 450 sockets
+in total for 518,000 successful calls, closing none. From cold at 1,000 req/s, opening up to 8
+connections at a time (`MEP_MAX_CONNECTING`, the default) gave 100% fulfilment with a p99 of about
+225 ms; with 2 it was 99.92% and about 656 ms.
+
+These are local numbers: the setup is in [server/README.md](../server/README.md) and the full records
+in [docs/design/v3-benchmarks.md](design/v3-benchmarks.md). A real VPS pair has not been tested yet.
 
 ## What is measured, and why
 
