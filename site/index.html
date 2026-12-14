@@ -184,6 +184,37 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
       <article class="panel stat"><span class="adv-ic">{{ICON:hourglass}}</span><div class="v">27% → 100%</div><h3>of a burst served</h3><p>800 calls at once on 3 objects in workerd, before and after waiting. 0 errors.</p></article>
     </div>
 
+    <div class="bench" id="benchmarks">
+      <div class="shell cmp-wrap">
+        <div class="cmp-cap">
+          <h3>{{ICON:cloud}}Cloudflare Singapore → MongoDB Atlas, 3.0.0</h3>
+          <p>One cell of 8 pool objects in Singapore and an Atlas shared-tier cluster in AWS ap-southeast-1. A read mix of <code>findOne</code>, paged <code>find</code> and a top-20 read, in 40 s steps.</p>
+        </div>
+        <div class="cmp" role="table" aria-label="Cloudflare Singapore to MongoDB Atlas, 3.0.0 release validation">
+          <div class="cmp-row cmp-head" role="row"><span role="columnheader">Offered</span><span role="columnheader" class="mep">Delivered</span><span role="columnheader">Errors</span><span role="columnheader">p50 · p95 · p99</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">25 req/s</span><span class="mep good" role="cell" data-col="Delivered">{{ICON:check}}25 req/s</span><span role="cell" data-col="Errors">0</span><span role="cell" data-col="p50 · p95 · p99">9 · 51 · 128 ms</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">50 req/s</span><span class="mep good" role="cell" data-col="Delivered">{{ICON:check}}50 req/s</span><span role="cell" data-col="Errors">0</span><span role="cell" data-col="p50 · p95 · p99">7 · 51 · 94 ms</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">50 req/s, pool redeployed mid-step</span><span class="mep good" role="cell" data-col="Delivered">{{ICON:check}}50 req/s</span><span role="cell" data-col="Errors">0</span><span role="cell" data-col="p50 · p95 · p99">9 · 47 · 161 ms</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">100 req/s</span><span class="mep warn" role="cell" data-col="Delivered">{{ICON:triangle-alert}}99.1 req/s</span><span role="cell" data-col="Errors">0.8%, all clean refusals: nothing ran</span><span role="cell" data-col="p50 · p95 · p99">472 · 1,497 · 2,200 ms</span></div>
+        </div>
+        <p class="cmp-note">At 100 req/s the limit is the cluster's throttle (that tier serves about 110 operations a second), not the pool. Refusals are fast and never replayed.</p>
+      </div>
+
+      <div class="shell cmp-wrap">
+        <div class="cmp-cap">
+          <h3>{{ICON:server}}Self-hosted <code>mep-server</code> (Rust), new in 3.0</h3>
+          <p>A local 3-node replica set at 200 ms per operation with 450 sockets; the raw driver tops out near 2,180 ops/s. HTTP/2, 3 runs each. The control is the same server with admission switched off.</p>
+        </div>
+        <div class="cmp" role="table" aria-label="mep-server goodput with and without admission">
+          <div class="cmp-row cmp-head" role="row"><span role="columnheader">Offered</span><span role="columnheader" class="mep">With MEP admission: within 500 ms</span><span role="columnheader">Without admission: within 500 ms</span><span role="columnheader">p99, with / without</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">2,000 req/s</span><span class="mep good" role="cell" data-col="With MEP admission, within 500 ms">{{ICON:check}}1,978–1,980/s, 100% fulfilled</span><span role="cell" data-col="Without admission, within 500 ms">1,979/s</span><span role="cell" data-col="p99, with / without">228–270 ms / 231–237 ms</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">2,500 req/s</span><span class="mep good" role="cell" data-col="With MEP admission, within 500 ms">{{ICON:check}}2,179–2,190/s</span><span class="bad" role="cell" data-col="Without admission, within 500 ms">{{ICON:x}}255–257/s</span><span role="cell" data-col="p99, with / without">416 ms / 2.8 s</span></div>
+          <div class="cmp-row" role="row"><span class="cmp-k" role="rowheader">3,000 req/s</span><span class="mep good" role="cell" data-col="With MEP admission, within 500 ms">{{ICON:check}}2,182–2,186/s</span><span class="bad" role="cell" data-col="Without admission, within 500 ms">{{ICON:x}}98–99/s</span><span role="cell" data-col="p99, with / without">417 ms / 7.3 s</span></div>
+        </div>
+        <p class="cmp-note">100% fulfilled at 2,000 and 2,100 req/s in every run, on 0.3–0.4 CPU cores. Above capacity MEP refuses the excess at once and keeps 8.5–22× more requests inside the deadline.</p>
+      </div>
+    </div>
+
     <div class="shell calc" id="calculator" data-calc>
       <div class="panel calc-in">
         <div class="field">
@@ -282,7 +313,7 @@ c.<span class="tf">createIndex</span>({ sku: <span class="tn">1</span> })</pre><
         </article>
       </div>
     </div>
-    <p class="fine">{{ICON:info}}<span>Benchmarks ran on one laptop against a local MongoDB. <a href="{{BASE}}docs/benchmarks/">Method</a> · <a href="https://developers.cloudflare.com/durable-objects/platform/pricing/">Durable Objects pricing</a> · <a href="https://developers.cloudflare.com/containers/pricing/">Containers pricing</a></span></p>
+    <p class="fine">{{ICON:info}}<span>The four tiles and the <code>mep-server</code> table ran on one laptop against a local MongoDB; the Singapore table ran on Cloudflare against Atlas. <a href="{{BASE}}docs/benchmarks/">Method</a> · <a href="https://developers.cloudflare.com/durable-objects/platform/pricing/">Durable Objects pricing</a> · <a href="https://developers.cloudflare.com/containers/pricing/">Containers pricing</a></span></p>
   </section>
 
   <section class="wrap section" id="get-started" aria-labelledby="start-title">

@@ -828,6 +828,13 @@ main > .section#simulator { border-top: 0; margin-top: 0; padding-top: 40px; }
 .stat p { font-size: 13.5px; color: var(--fg-muted); }
 .fine { display: flex; gap: 8px; align-items: flex-start; margin-top: 14px; font-size: 13px; color: var(--fg-subtle); }
 .fine .ic { width: 15px; height: 15px; margin-top: 2px; }
+.bench { display: grid; gap: 12px; margin-bottom: 12px; scroll-margin-top: 80px; }
+.cmp-cap { display: grid; gap: 4px; padding: 12px 12px 14px; max-width: 760px; }
+.cmp-cap h3 { display: flex; align-items: center; gap: 8px; font-size: 15.5px; font-weight: 500; color: var(--fg); }
+.cmp-cap h3 .ic { width: 16px; height: 16px; color: var(--fg-muted); }
+.cmp-cap p, .cmp-note { font-size: 13.5px; color: var(--fg-muted); }
+.cmp-note { padding: 12px 12px 8px; max-width: 760px; }
+.bench .cmp-row > span { font-variant-numeric: tabular-nums; }
 
 /* steps: what Cloudflare needs */
 .needs-title { font-size: 18px; margin: 40px 0 14px; }
