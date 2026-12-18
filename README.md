@@ -277,7 +277,7 @@ Written in strict TypeScript; types are included.
 | `objectMaxRps` | off | Choose between two candidates using load and recent deliveries. Enable `reportRps` on the host. |
 | `waitWhenFull` | `true` | Allow the final attempt to wait within the host limits. |
 | `waitMs` | `10000` | How long that request may wait for a slot. |
-| `maxBufferBytes` | `1 MiB` | Bodies up to this size are buffered so a refused request can be retried; larger or unknown-length bodies stream to one object, marked to wait. |
+| `maxBufferBytes` | `1 MiB` | Bodies up to this size are buffered so a refused request can be retried. A body without `content-length` is read up to this size to learn its length. Larger bodies stream to one object, marked to wait. |
 
 Returns `{ fetch(request), object(name), stub(index), strip(response), warm(url?), size }`:
 
@@ -299,7 +299,7 @@ the same isolate may not use them.
 | `maxInFlight` | `64` | Requests run at once. The next one is refused with `503` before it runs, unless it is marked to wait. |
 | `waitQueue` | `8` | A request marked to wait (every object was full) queues FIFO for a slot; at most `waitQueue × maxInFlight` wait. `0` refuses. |
 | `reportRps` | `false` | Report recent request rate to the router. |
-| `maxQueueBytes` | 8 MiB | Cap total declared body bytes waiting. Bodies of unknown length cannot queue. |
+| `maxQueueBytes` | 8 MiB | Cap total declared body bytes waiting. Bodies of unknown length cannot queue (`routeWithOverflow` declares the length of any body it buffered). |
 | `maxWaitMs` | `10000` | The longest a marked request waits before it gets the `503`. |
 | `busyBody` | generic | `({ active, limit, request }) => body`: the refusal in your API's error format. |
 | `timing` | `true` | Add `object;dur` and `queue;dur` to `Server-Timing`. |
@@ -339,6 +339,53 @@ For custom setups the pieces are exported too:
 - `createIdleShutdown`
 - `createConnection`
 - `withServerTiming`, `objectLocation`
+- `planFromBudget`: how many objects may wake for a connection budget, or the pool size for a fixed
+  number. It never throws (see below).
+- `createIsolateOwner`, `forwardHop`, `MAX_FORWARD_HOPS`: one owner per isolate for a client kept at
+  isolate scope (see below).
+
+#### Sizing from a connection budget: `planFromBudget`
+
+```js
+import { planFromBudget } from 'mongo-edge-pool';
+
+// 154 sockets per replica-set member for this app, pools of 8, 3 objects outside the routing range.
+const plan = planFromBudget({ budget: 154, maxPoolSize: 8, reservedObjects: 3 });
+// { objects: 12, maxPoolSize: 8, connections: 150, fits: true, warnings: [] }
+const shards = plan.objects || 2; // 0 means the input was invalid: keep your default, log plan.warnings
+```
+
+Each object that may wake owns one client: `maxPoolSize` operation sockets plus 2 monitoring
+sockets on each member. `budget` is per member by default (dedicated Atlas tiers, self-hosted).
+Atlas M0 and Flex limit the whole cluster, so pass `scope: 'cluster'` and every member's monitors
+are counted. Pass `objects` to fix the number of objects; the budget then lowers `maxPoolSize`. The
+plan counts no deploy overlap, so keep that headroom outside `budget`.
+
+#### A client at isolate scope: `createIsolateOwner`
+
+Objects of one class can share an isolate, and a socket belongs to the object that opened it. If
+you keep the client at module scope (a Mongoose connection, an app loaded once), only one object
+may use it:
+
+```js
+import { createIsolateOwner, forwardHop, busyResponse } from 'mongo-edge-pool';
+const owner = createIsolateOwner(); // module scope, next to the client
+
+export class Shard extends DurableObject {
+  async fetch(request) { return this.serveFor(request, 0); }
+  async serveFor(request, hops) {
+    const ownerId = owner.claim(this.ctx.id.toString()); // null: this object owns the client
+    if (ownerId === null) return host.serve(request, handler);
+    const stub = this.env.SHARD.get(this.env.SHARD.idFromString(ownerId));
+    return forwardHop(hops, () => stub.serveFor(request, hops + 1), () => busyResponse({ active: 0, limit: 0 }));
+  }
+}
+// In the idle-shutdown close callback, after closing the client: owner.release(this.ctx.id.toString())
+```
+
+`release` keeps scale to zero intact: once the owner has closed its client, the next object to
+wake becomes the owner instead of waking the old one. A call that reaches an evicted owner now
+running in another isolate is forwarded again, at most `MAX_FORWARD_HOPS` (3) times, then refused.
 
 The optional [`mongo-edge-pool/admission`](docs/admission.md) entry point adds:
 
