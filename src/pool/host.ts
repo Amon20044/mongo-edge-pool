@@ -207,8 +207,10 @@ export function createPoolHost<T>({ open, close, idleMs = 60_000, maxInFlight = 
       }
       if (!reserved) idle.begin();
       try {
+        // queue;dur only when the request really waited: for a queue slot or for an idle close in progress.
+        const closing = idle.stats().closing;
         await idle.ready();
-        const waited = elapsed(started);
+        const waited = reserved || closing ? elapsed(started) : 0;
         const client = await connection.get();
         if (request.signal.aborted) throw request.signal.reason;
         const response = await handler(client);
