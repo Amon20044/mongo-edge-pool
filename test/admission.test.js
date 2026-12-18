@@ -322,3 +322,53 @@ test('gate: connection refusals are not a latency signal; holdAt caps under the 
   assert.equal(gate.held(), null, 'the hold lifted by itself');
   assert.ok(gate.adaptive.max === 30, 'back under the lease alone');
 });
+
+// A stream of completions: `ms` apart, `latencyMs` each, for `forMs` (windows close every 5 samples).
+function stream(al, clock, { latencyMs, ms, forMs, inFlight = () => al.limit, ...extra }) {
+  for (let elapsed = 0; elapsed < forMs; elapsed += ms) {
+    clock.now += ms;
+    al.observe({ latencyMs, inFlight: inFlight(), ...extra });
+  }
+}
+
+test('adaptive: an unhelpful latency cut is undone and the limit holds (CPU-bound object)', () => {
+  const clock = { now: 0 };
+  const al = new AdaptiveLimit({ initial: 12, min: 1, max: 64, minSamples: 5, cooldownMs: 1000, now: () => clock.now });
+  stream(al, clock, { latencyMs: 2, ms: 10, forMs: 50, inFlight: () => 0 }); // baseline 2 ms
+  const start = al.limit;
+  stream(al, clock, { latencyMs: 60, ms: 10, forMs: 50 }); // the object's CPU: p90 60 ms, far above 2 × 2 + 5
+  const cut = al.limit;
+  assert.equal(cut, Math.floor(start * 0.7), 'first latency cut is a test');
+  stream(al, clock, { latencyMs: 60, ms: 10, forMs: 990 });
+  assert.equal(al.limit, cut, 'at most one latency cut per windowMs: no cascade from small windows');
+  stream(al, clock, { latencyMs: 60, ms: 10, forMs: 50 }); // the judgement: latency did not improve
+  assert.equal(al.limit, start, 'undone');
+  stream(al, clock, { latencyMs: 60, ms: 10, forMs: 1500, waiting: 50 });
+  assert.equal(al.limit, start, 'holds during the mute: no spiral toward min, no growth');
+  stream(al, clock, { latencyMs: 60, ms: 10, forMs: 50, overloaded: true });
+  assert.equal(al.limit, Math.floor(start * 0.7), 'an overload error still cuts during the mute');
+});
+
+test('adaptive: during the mute a throttled database neither grows nor cuts the limit', () => {
+  const clock = { now: 0 };
+  const al = new AdaptiveLimit({ initial: 12, min: 1, max: 64, minSamples: 5, cooldownMs: 1000, now: () => clock.now });
+  stream(al, clock, { latencyMs: 2, ms: 10, forMs: 50, inFlight: () => 0 });
+  stream(al, clock, { latencyMs: 900, ms: 10, forMs: 50 }); // throttle cooldowns
+  stream(al, clock, { latencyMs: 900, ms: 10, forMs: 1050 }); // a second later: no better, undone
+  assert.equal(al.limit, 12);
+  stream(al, clock, { latencyMs: 2, ms: 10, forMs: 50, waiting: 50 }); // a fast window between cooldowns
+  stream(al, clock, { latencyMs: 900, ms: 10, forMs: 500, waiting: 50 });
+  assert.equal(al.limit, 12, 'no growth on fast windows, no cut on slow ones');
+});
+
+test('adaptive: a latency cut that helps keeps cutting, once per windowMs (real concurrency-driven latency)', () => {
+  const clock = { now: 0 };
+  const al = new AdaptiveLimit({ initial: 20, min: 1, max: 64, minSamples: 5, cooldownMs: 1000, now: () => clock.now });
+  stream(al, clock, { latencyMs: 2, ms: 10, forMs: 50, inFlight: () => 0 });
+  stream(al, clock, { latencyMs: 90, ms: 10, forMs: 50 });
+  assert.equal(al.limit, 14);
+  stream(al, clock, { latencyMs: 60, ms: 10, forMs: 1050 }); // better by more than 10%, still slow: judged a second later
+  assert.equal(al.limit, 9, 'cut again');
+  stream(al, clock, { latencyMs: 40, ms: 10, forMs: 1050 });
+  assert.equal(al.limit, 6, 'and again: each cut lowered latency');
+});

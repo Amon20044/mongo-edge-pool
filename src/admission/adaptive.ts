@@ -12,6 +12,13 @@
  *     otherwise                                        → hold
  * - After a decrease it waits `cooldownMs` before it may increase again (hysteresis), and the limit
  *   always stays within [min, max]. It never grows while traffic is too low to have tested it.
+ * - A decrease on latency alone happens at most once per `windowMs` and is a test: if the next
+ *   unhealthy window at least `windowMs` later does not have a p90 at least 10% lower, the latency was not caused by this executor's concurrency (its own CPU, the network, a
+ *   database that is slower or throttling for everyone). The decrease is undone and the limit holds
+ *   for two cooldowns, neither cut nor grown on latency; overload errors still decrease it. Without this, a single-threaded object
+ *   whose latency rose from its own CPU work cut its limit to 1 and served a third of its capacity at
+ *   a second's latency (bench/playground, one object, database 2 ms away: 320/s at p95 1 s instead of
+ *   1,000/s at p95 18 ms).
  * - Elastic mode (`burst`, `shrink`): a healthy window in which work waited for a slot grows the limit
  *   multiplicatively (× (1 + burst)), like slow start, so a busy executor reaches the connections it
  *   needs in a few windows instead of one step a window. A healthy window that used less than half
@@ -112,6 +119,10 @@ export class AdaptiveLimit {
   private windowStart: number;
   private baseline: number | null = null;
   private lastDecrease = -Infinity;
+  /** The last decrease made on latency alone, until a later window shows whether it helped. */
+  private probe: { limitBefore: number; p90: number } | null = null;
+  /** Latency is ignored until then and the limit holds (a decrease did not bring it down); overload errors still count. */
+  private latencyMutedUntil = -Infinity;
 
   constructor({ initial = 8, min = 1, max = 64, step = 1, backoff = 0.7, burst = 0, shrink = 1, floor, tolerance = 2, slackMs = 5, windowMs = 1000, minSamples = 20, cooldownMs = 5000, baselineDecay = 0.02, growToDemand = true, demandCeiling = Infinity, onChange = null, now = () => Date.now() }: AdaptiveLimitOptions = {}) {
     this.growToDemand = growToDemand;
@@ -160,6 +171,8 @@ export class AdaptiveLimit {
     this.overloads = 0;
     this.peakInFlight = 0;
     this.peakWaiting = 0;
+    this.probe = null;
+    this.latencyMutedUntil = -Infinity;
     this.windowStart = this.now();
   }
 
@@ -190,22 +203,49 @@ export class AdaptiveLimit {
     const baseline = this.baseline == null ? best : Math.min(best, this.baseline * (1 + this.baselineDecay));
     this.baseline = baseline;
     const before = this.limit;
-    const healthy = !(this.overloads > 0 || p90 > baseline * this.tolerance + this.slackMs);
+    const muted = t < this.latencyMutedUntil;
+    const latencyHigh = p90 > baseline * this.tolerance + this.slackMs;
+    const healthy = !(this.overloads > 0 || (latencyHigh && !muted));
+    // During a mute the limit holds: it does not grow either. A throttled database (Atlas M0, Flex)
+    // mixes fast windows between its cooldowns, and growing on those while the slow ones cannot cut
+    // ratcheted the limit up (bench/playground, M0: p99 3.6 s → 8 s, cooldowns ×4).
+    const canGrow = healthy && !muted && !latencyHigh;
     const full = this.peakInFlight >= this.limit * 0.8;
-    this.pressure = healthy && full && this.peakWaiting > 0;
+    this.pressure = canGrow && full && this.peakWaiting > 0;
     // Little's law: what ran plus what waited is the concurrency the work needs now.
     this.demand = this.pressure && this.growToDemand ? Math.min(this.demandCeiling, this.peakInFlight + this.peakWaiting) : 0;
-    if (!healthy) {
+    if (!healthy && this.overloads > 0) {
+      // Overload errors: the database (or the way to it) is saturated. Cut at once, every time.
       this.limit = Math.max(this.min, Math.floor(this.limit * this.backoff));
       this.lastDecrease = t;
-    } else if (t - this.lastDecrease >= this.cooldownMs && full) {
+      this.probe = null;
+    } else if (!healthy && t - this.lastDecrease < this.windowMs) {
+      // Latency alone, too soon after the last decrease to see its effect: hold. Small windows close
+      // every few ms under load, and cutting on each cascaded the limit to min in under 200 ms.
+    } else if (!healthy && this.probe && p90 >= this.probe.p90 * 0.9) {
+      // The last decrease did not bring latency down: it is not ours to fix (the executor's own CPU,
+      // the network, a database that is slower or throttling for everyone). Undo it and hold: no cut
+      // and no growth on latency for two cooldowns, so the limit cannot spiral down to min.
+      this.limit = Math.min(this.max, Math.max(this.limit, this.probe.limitBefore));
+      this.latencyMutedUntil = t + 2 * this.cooldownMs;
+      this.probe = null;
+      this.pressure = false;
+      this.demand = 0;
+    } else if (!healthy) {
+      // Latency alone: a decrease that the next judgement (at least windowMs later) tests.
+      this.probe = { limitBefore: this.limit, p90 };
+      this.limit = Math.max(this.min, Math.floor(this.limit * this.backoff));
+      this.lastDecrease = t;
+    } else if (canGrow && t - this.lastDecrease >= this.cooldownMs && full) {
       // Elastic: grow straight to the measured demand (never past the ceiling: lease, refusal hold),
       // not ×(1 + burst) per window, which left a cold burst queueing for seconds (playground, v3 §0.4).
       const grown = this.burst > 0 && this.peakWaiting > 0 ? Math.max(Math.ceil(this.limit * (1 + this.burst)), this.demand) : this.limit + this.step;
       this.limit = Math.min(this.max, Math.max(this.limit + this.step, grown));
-    } else if (this.shrink < 1 && this.peakInFlight < this.limit * 0.5) {
+    } else if (canGrow && this.shrink < 1 && this.peakInFlight < this.limit * 0.5) {
       this.limit = Math.min(this.limit, Math.max(this.floor, Math.ceil(this.peakInFlight * 1.5), Math.floor(this.limit * this.shrink)));
     }
+    // A healthy window after the test period: the decrease helped (one noisy fast window sooner does not count).
+    if (healthy && t - this.lastDecrease >= this.windowMs) this.probe = null;
     this.samples = [];
     this.overloads = 0;
     this.peakInFlight = 0;
