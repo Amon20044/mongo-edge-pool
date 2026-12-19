@@ -35,6 +35,12 @@ All notable changes to this project are listed here. The format follows
   close in progress). Before, any measurable delay between admission and the handler was reported
   as queueing.
 
+### Docs
+
+- Move an existing app: the Mongoose example uses `createIsolateOwner` and `forwardHop`, and releases
+  the owner when the connection closes on idle (the hand-written owner never let go).
+- Sizing and cost: sizing from a connection budget with `planFromBudget`.
+
 ## 3.0.0 - 2026-12-12
 
 > **Upgrading from 2.1:** 2.2.0 was never published to npm, so this release also carries its

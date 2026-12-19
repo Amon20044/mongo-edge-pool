@@ -80,12 +80,14 @@ object there forwards its requests to it. Your models and queries stay as they a
 // src/shard.js
 import { DurableObject } from 'cloudflare:workers';
 import mongoose from 'mongoose';
-import { createPoolHost, readPoolConfig } from 'mongo-edge-pool';
+import { busyResponse, createIsolateOwner, createPoolHost, forwardHop, readPoolConfig } from 'mongo-edge-pool';
 import app from './app.js'; // your existing Hono app (or any app with fetch) and models, unchanged
 // Express: wrap it with httpServerHandler from 'cloudflare:node' (see Frameworks → Express).
 
 // One host per isolate, like Mongoose's connection, used only by the isolate's owner.
 let host = null;
+// Which object of this isolate owns the connection (released when it closes on idle).
+const owner = createIsolateOwner();
 const hostFor = (env) =>
   (host ??= createPoolHost({
     open: () =>
@@ -94,37 +96,31 @@ const hostFor = (env) =>
         minPoolSize: 0, // keep no socket you do not use, so the object can sleep
         autoIndex: false, // build indexes in a deploy step, not when an object wakes
       }),
-    close: () => mongoose.disconnect(),
+    close: async () => {
+      await mongoose.disconnect();
+      if (owner.owner !== null) owner.release(owner.owner); // the next object to wake owns it, instead of waking this one
+    },
     ...readPoolConfig(env), // POOL_IDLE_MS, POOL_MAX_INFLIGHT
     waitQueue: 8, // when every shard is full, queue up to 8 × maxInFlight here
     maxWaitMs: 10_000,
     busyBody: ({ request }) => ({ error: 'busy', requestId: request.headers.get('x-request-id') }), // your error format
   }));
 
-// The first object of this isolate owns the app and its connection.
-let owner = null;
-const ownerOf = (ctx) => {
-  owner ??= ctx.id.toString();
-  return owner === ctx.id.toString() ? null : owner;
-};
-
 export class ApiShard extends DurableObject {
   // Pool shards go through admission; named objects (admin) are never refused.
   pooled = !this.ctx.id.equals(this.env.API_SHARD.idFromName('admin'));
 
   async fetch(request) {
-    const id = ownerOf(this.ctx);
-    if (id) return this.env.API_SHARD.get(this.env.API_SHARD.idFromString(id)).serveFor(request, this.pooled);
-    return this.serve(request, this.pooled);
+    return this.serveFor(request, this.pooled, 0);
   }
 
   /** Requests forwarded by another object of this isolate (RPC: only your bindings can call it). */
-  async serveFor(request, pooled) {
-    return this.serve(request, pooled === true);
-  }
-
-  serve(request, pooled) {
-    return hostFor(this.env).serve(request, () => app.fetch(request, this.env, this.ctx), { admit: pooled });
+  async serveFor(request, pooled, hops) {
+    const ownerId = owner.claim(this.ctx.id.toString()); // null: this object owns the connection
+    if (ownerId === null) return hostFor(this.env).serve(request, () => app.fetch(request, this.env, this.ctx), { admit: pooled === true });
+    const stub = this.env.API_SHARD.get(this.env.API_SHARD.idFromString(ownerId));
+    // An owner evicted and now running elsewhere forwards again, at most MAX_FORWARD_HOPS (3) times.
+    return forwardHop(hops, () => stub.serveFor(request, pooled, hops + 1), () => busyResponse({ active: 0, limit: 0 }));
   }
 }
 ```
