@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+## 3.1.0 - 2026-12-19
+
 ### Added
 
 - `planFromBudget({ budget, maxPoolSize, objects?, reservedObjects?, maxObjects?, scope?, replicaSetMembers? })`:
