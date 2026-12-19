@@ -392,12 +392,17 @@ export async function routeWithOverflow(request: Request, { router, stub, maxAtt
   if (request.signal.aborted) throw request.signal.reason;
   router.onRequest();
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD' && request.body !== null;
-  const length = Number(request.headers.get('content-length') ?? NaN);
-  const replayable = !hasBody || (Number.isSafeInteger(length) && length > 0 && length <= maxBufferBytes);
+  const declared = request.headers.get('content-length');
+  const length = Number(declared ?? NaN);
+  // A body without content-length (built from a string or buffer, or sent chunked) is read up to
+  // maxBufferBytes: if it fits, its length is known and it is replayable and queueable like any other.
+  const unknownLength = hasBody && (declared === null || !Number.isSafeInteger(length) || length < 0);
+  const measured = unknownLength ? await readUpTo(request.body!, maxBufferBytes) : null;
+  const replayable = !hasBody || (measured ? measured.complete : length > 0 && length <= maxBufferBytes);
   // All known busy, a streamed body or a single shard: make one queueable attempt.
   const candidates = router.pickPair?.() ?? router.order().slice(0, router.snapshot().length >= router.size ? 1 : 2);
   const order = candidates.slice(0, replayable && maxAttempts > 1 ? 2 : 1);
-  const body = hasBody && order.length > 1 ? await request.arrayBuffer() : null;
+  const body: ArrayBuffer | null = measured?.complete ? measured.bytes : hasBody && order.length > 1 ? await request.arrayBuffer() : null;
   for (const [i, index] of order.entries()) {
     if (request.signal.aborted) throw request.signal.reason;
     const wait = waitWhenFull && i === order.length - 1;
@@ -406,7 +411,10 @@ export async function routeWithOverflow(request: Request, { router, stub, maxAtt
     headers.delete(BUSY_HEADER);
     headers.delete(LOAD_HEADER);
     if (wait) headers.set(WAIT_HEADER, String(waitMs));
-    const attempt = new Request(request, body ? { headers, body } : { headers });
+    if (body) headers.set('content-length', String(body.byteLength));
+    // A body larger than maxBufferBytes with no declared length: the bytes already read, then the rest, to one object.
+    const init: RequestInit = body ? { headers, body } : measured && !measured.complete ? ({ headers, body: measured.stream, duplex: 'half' } as RequestInit) : { headers };
+    const attempt = new Request(request, init);
     // A transport exception, reset, or ordinary 503 is never proof of non-execution.
     const response = await stub(index).fetch(attempt);
     const refused = response.status === 503 && response.headers.get(BUSY_HEADER) === '1';
@@ -419,4 +427,43 @@ export async function routeWithOverflow(request: Request, { router, stub, maxAtt
     return withServerTiming(stripPoolHeaders(response), [`edge;dur=${elapsed(started)};desc="${label(index)}"`, i ? 'overflow;desc="2"' : null, wait ? 'wait' : null]);
   }
   throw new Error('empty pool order');
+}
+
+type Measured = { complete: true; bytes: ArrayBuffer } | { complete: false; stream: ReadableStream<Uint8Array> };
+
+/**
+ * Reads a body until it ends or passes `limit` bytes. A body that ends within the limit comes back
+ * as one buffer (its length is now known); a longer one as a stream that replays the chunks already
+ * read and then the rest, so nothing is lost. O(min(size, limit)) memory.
+ */
+async function readUpTo(body: ReadableStream<Uint8Array>, limit: number): Promise<Measured> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return { complete: true, bytes: bytes.buffer };
+    }
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > limit) break;
+  }
+  const stream = new ReadableStream<Uint8Array>({
+    pull: async (controller) => {
+      const next = chunks.shift();
+      if (next) return controller.enqueue(next);
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+  return { complete: false, stream };
 }

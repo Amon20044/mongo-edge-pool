@@ -99,3 +99,91 @@ export function planElastic({ maxConnections, poolSize, replicaSetMembers = 3, o
   const wake = Math.max(1, Math.min(8, maxPoolSize, split));
   return { maxPoolSize, wake, wakeCost: wake + MONITOR_SOCKETS };
 }
+
+export interface BudgetPlanInput {
+  /**
+   * Connections this app may use, in the unit of `scope`: per replica-set member (dedicated tiers,
+   * self-hosted) or for the whole cluster (Atlas M0 and Flex count every socket on every member).
+   * Leave headroom outside it for other clients and for a deploy's old and new versions overlapping.
+   */
+  budget: number;
+  /** maxPoolSize each object would like (the driver's operation sockets). */
+  maxPoolSize: number;
+  /**
+   * A fixed number of routed objects: the budget then lowers maxPoolSize to fit. Omit it to derive
+   * the routing range (how many objects may wake) from the budget instead.
+   */
+  objects?: number | undefined;
+  /** Objects outside the routing range that each own a client too (lanes, an admin object). Default 0. */
+  reservedObjects?: number | undefined;
+  /** Upper bound for a derived routing range. Default 64. */
+  maxObjects?: number | undefined;
+  /** 'member' (default) or 'cluster': the unit of `budget`. */
+  scope?: 'member' | 'cluster' | undefined;
+  /** Replica-set members, used only with scope 'cluster'. Default 3. */
+  replicaSetMembers?: number | undefined;
+}
+
+export interface BudgetPlan {
+  /** Routed objects that may wake: the pool ceiling (0 when the input is invalid). */
+  objects: number;
+  /** maxPoolSize for each object (0 when the input is invalid). */
+  maxPoolSize: number;
+  /** Connections every object awake at once would use, reserved objects included, in the unit of `budget`. */
+  connections: number;
+  /** The plan fits the budget. */
+  fits: boolean;
+  /** Why the plan differs from what was asked: invalid input, a cap, a lowered pool. Never thrown. */
+  warnings: string[];
+}
+
+/**
+ * The routing range from a connection budget, or the pool size for a fixed range. Every object that
+ * may wake owns one MongoClient: up to `maxPoolSize` operation sockets plus MONITOR_SOCKETS
+ * monitoring sockets on each member, so one object costs
+ *
+ *   perObject = maxPoolSize + MONITOR_SOCKETS              (scope 'member', the operation sockets are on one member)
+ *   perObject = maxPoolSize + MONITOR_SOCKETS × members    (scope 'cluster': every member counts)
+ *
+ * and, deriving the range, objects = ⌊ budget ÷ perObject ⌋ − reservedObjects, at most maxObjects.
+ * With a fixed `objects`, maxPoolSize = ⌊ budget ÷ (objects + reservedObjects) ⌋ − monitoring.
+ *
+ * Unlike planConnections it never throws, so a typo in a Worker var cannot take production down: an
+ * invalid input gives `objects: 0, maxPoolSize: 0, fits: false` and a warning, and the caller keeps its
+ * fixed default. It counts no deploy overlap: keep that headroom outside `budget`. O(1).
+ */
+export function planFromBudget({ budget, maxPoolSize, objects, reservedObjects = 0, maxObjects = 64, scope = 'member', replicaSetMembers = 3 }: BudgetPlanInput): BudgetPlan {
+  const warnings: string[] = [];
+  const invalid = (message: string): BudgetPlan => ({ objects: 0, maxPoolSize: 0, connections: 0, fits: false, warnings: [message] });
+  const positive = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1;
+  if (!positive(budget)) return invalid(`budget must be a positive integer, got ${JSON.stringify(budget)}`);
+  if (!positive(maxPoolSize)) return invalid(`maxPoolSize must be a positive integer, got ${JSON.stringify(maxPoolSize)}`);
+  if (!Number.isSafeInteger(reservedObjects) || reservedObjects < 0) return invalid(`reservedObjects must be a non-negative integer, got ${JSON.stringify(reservedObjects)}`);
+  if (!positive(maxObjects)) return invalid(`maxObjects must be a positive integer, got ${JSON.stringify(maxObjects)}`);
+  if (scope !== 'member' && scope !== 'cluster') return invalid(`scope must be 'member' or 'cluster', got ${JSON.stringify(scope)}`);
+  if (!positive(replicaSetMembers)) return invalid(`replicaSetMembers must be a positive integer, got ${JSON.stringify(replicaSetMembers)}`);
+  if (objects !== undefined && !positive(objects)) return invalid(`objects must be a positive integer, got ${JSON.stringify(objects)}`);
+  const monitoring = MONITOR_SOCKETS * (scope === 'cluster' ? replicaSetMembers : 1);
+  const unit = scope === 'cluster' ? 'for the cluster' : 'per member';
+
+  if (objects === undefined) {
+    const perObject = maxPoolSize + monitoring;
+    const raw = Math.floor(budget / perObject) - reservedObjects;
+    if (raw < 1) {
+      const needed = (reservedObjects + 1) * perObject;
+      return invalid(`a budget of ${budget} ${unit} holds no routed object at maxPoolSize ${maxPoolSize}: it needs at least ${needed} (${reservedObjects} reserved + 1, ${perObject} each)`);
+    }
+    const range = Math.min(raw, maxObjects);
+    if (raw > maxObjects) warnings.push(`the budget allows ${raw} objects; capped at ${maxObjects}`);
+    return { objects: range, maxPoolSize, connections: (range + reservedObjects) * perObject, fits: true, warnings };
+  }
+
+  const owners = objects + reservedObjects;
+  const raw = Math.floor(budget / owners) - monitoring;
+  const pool = Math.max(1, Math.min(maxPoolSize, raw));
+  const connections = owners * (pool + monitoring);
+  const fits = connections <= budget;
+  if (!fits) warnings.push(`a budget of ${budget} ${unit} is too small for ${owners} objects (${1 + monitoring} connections each at least); using maxPoolSize 1. Raise the budget or lower the number of objects.`);
+  else if (pool < maxPoolSize) warnings.push(`maxPoolSize lowered from ${maxPoolSize} to ${pool} to fit ${owners} objects in a budget of ${budget} ${unit}`);
+  return { objects, maxPoolSize: pool, connections, fits, warnings };
+}

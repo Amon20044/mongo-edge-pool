@@ -6,6 +6,41 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+## 3.1.0 - 2026-12-19
+
+### Added
+
+- `planFromBudget({ budget, maxPoolSize, objects?, reservedObjects?, maxObjects?, scope?, replicaSetMembers? })`:
+  the routing range (how many objects may wake) from a MongoDB connection budget, or the pool size
+  for a fixed range. It never throws: an invalid input gives `objects: 0` and a warning, so a typo in
+  a Worker var keeps the caller's default instead of taking production down. `scope: 'cluster'`
+  counts the monitoring sockets on every member, for Atlas M0 and Flex, whose limit covers the whole
+  cluster. ([#15](https://github.com/Amon20044/mongo-edge-pool/issues/15))
+- `createIsolateOwner()`, `forwardHop()` and `MAX_FORWARD_HOPS` (3): one owner per isolate for a client
+  kept at isolate scope, and the forwarding rule for the other objects. `release(id)` frees the
+  client when the owner closes it on idle, so the next object to wake becomes the owner instead of
+  waking the old one. ([#18](https://github.com/Amon20044/mongo-edge-pool/issues/18))
+
+### Fixed
+
+- `routeWithOverflow`: a request body without `content-length` (built from a string or buffer, or
+  sent chunked) is read up to `maxBufferBytes`. If it fits it is replayable on a second object and
+  can wait in the object's queue, and the attempts declare its byte length. A larger body still
+  streams to one object, with the bytes read so far replayed first. Checked in workerd
+  (`npm run test:workers`, route `/route-body`). ([#17](https://github.com/Amon20044/mongo-edge-pool/issues/17))
+- `LOCATION_HINTS` includes `apac-ne` and `apac-se`, so `readPoolConfig` no longer warns about a valid
+  hint. `location: 'auto'` now probes 11 regions once per deployment instead of 9.
+  ([#19](https://github.com/Amon20044/mongo-edge-pool/issues/19))
+- `queue;dur` in Server-Timing only when the request really waited (for a queue slot or for an idle
+  close in progress). Before, any measurable delay between admission and the handler was reported
+  as queueing.
+
+### Docs
+
+- Move an existing app: the Mongoose example uses `createIsolateOwner` and `forwardHop`, and releases
+  the owner when the connection closes on idle (the hand-written owner never let go).
+- Sizing and cost: sizing from a connection budget with `planFromBudget`.
+
 ## 3.0.0 - 2026-12-12
 
 > **Upgrading from 2.1:** 2.2.0 was never published to npm, so this release also carries its

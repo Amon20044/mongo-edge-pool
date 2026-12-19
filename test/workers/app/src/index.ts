@@ -2,7 +2,7 @@
 // and returns a report of checks; scripts/test-workers.mjs calls the routes and asserts on them.
 import { DurableObject } from 'cloudflare:workers';
 import { MongoClient, BSON, ObjectId } from 'mongodb';
-import { readPoolConfig } from '../../../../dist/index.js';
+import { readPoolConfig, createPoolHost, createOverflowRouter, routeWithOverflow, busyResponse } from '../../../../dist/index.js';
 import { defineMongoObject, mongoEdge, MongoEdgeError, MongoEdgeBusyError } from '../../../../dist/db/index.js';
 
 export class MongoPool extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON, batch: { windowMs: 5, inserts: true } }) {
@@ -32,7 +32,23 @@ export class MongoPoolCoord extends defineMongoObject({ base: DurableObject, Mon
 /** For the load comparison: no coordination at all (each object balances on its own replies). */
 export class MongoPoolNoBoard extends defineMongoObject({ base: DurableObject, MongoClient, bson: BSON, coordinator: false }) {}
 
+/**
+ * A pool host with no database: echoes the body it got and its declared length, so /route-body can see
+ * what routeWithOverflow delivers through a real Durable Object stub. `x-echo-refuse: 1` answers busy.
+ */
+export class EchoHost extends DurableObject {
+  host = createPoolHost({ open: async () => true, close: () => {}, maxInFlight: 4, timing: false });
+  override async fetch(request: Request): Promise<Response> {
+    if (request.headers.get('x-echo-refuse') === '1') {
+      await request.body?.cancel();
+      return busyResponse({ active: 4, limit: 4 });
+    }
+    return this.host.serve(request, async () => Response.json({ body: await request.text(), length: request.headers.get('content-length') }));
+  }
+}
+
 interface Env {
+  ECHO_HOST: DurableObjectNamespace<EchoHost>;
   MONGO_POOL: DurableObjectNamespace<MongoPool>;
   MONGO_POOL_NOBSON: DurableObjectNamespace<MongoPoolNoBson>;
   MONGO_POOL_NOBOARD: DurableObjectNamespace<MongoPoolNoBoard>;
@@ -244,7 +260,9 @@ export default {
         case '/limits': {
           // Deadline: a slow read stops on the server.
           const slow = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, timeoutMs: 300 }).db('mep_e2e').collection(`slow_${run}`);
-          await slow.insertMany(Array.from({ length: 40 }, (_, i) => ({ i })));
+          // Seed through the normal client: the 300 ms deadline is for the slow read only (a cold
+          // connection on a CI runner can take longer than that for the insert).
+          await db.collection(`slow_${run}`).insertMany(Array.from({ length: 40 }, (_, i) => ({ i })));
           const t0 = Date.now();
           let timedOut = false;
           try {
@@ -280,6 +298,28 @@ export default {
           check('a keyed write in a transaction runs once', (await db.collection(`keyed_${run}`).countDocuments({})) === 1);
           break;
         }
+        case '/route-body': {
+          // #17: a body built from a string has no content-length in workerd; it must still be replayable.
+          const raw = 'héllo wörld';
+          const bytes = new TextEncoder().encode(raw).length;
+          const plain = new Request(`https://echo/x?run=${run}`, { method: 'POST', body: raw });
+          check('workerd declares no length for a string body (the case #17 is about)', plain.headers.get('content-length') === null, plain.headers.get('content-length'));
+          const router = createOverflowRouter({ size: 2 });
+          const stub = (i: number) => env.ECHO_HOST.get(env.ECHO_HOST.idFromName(`echo-${run}-${i}`));
+          // Object 0 refuses (busy, nothing ran); the router must replay the same body on object 1.
+          const refusing = (i: number) => ({ fetch: (r: Request) => stub(i).fetch(i === 0 ? new Request(r, { headers: { ...Object.fromEntries(r.headers), 'x-echo-refuse': '1' } }) : r) });
+          const res = await routeWithOverflow(plain, { router, stub: refusing });
+          const echoed = (await res.json()) as { body: string; length: string | null };
+          check('a refused string body moves to the second object, whole', res.status === 200 && echoed.body === raw, echoed);
+          check('it arrives with its byte length declared', echoed.length === String(bytes), echoed.length);
+          check('Server-Timing records the overflow', /overflow;desc="2"/.test(res.headers.get('server-timing') ?? ''), res.headers.get('server-timing'));
+          const parts = ['abc', 'def', 'ghi'];
+          const stream = new ReadableStream<Uint8Array>({ pull(c) { const next = parts.shift(); if (next) c.enqueue(new TextEncoder().encode(next)); else c.close(); } });
+          const big = await routeWithOverflow(new Request(`https://echo/y?run=${run}`, { method: 'POST', body: stream, duplex: 'half' } as RequestInit), { router: createOverflowRouter({ size: 2 }), stub, maxBufferBytes: 4 });
+          const bigEchoed = (await big.json()) as { body: string };
+          check('a body over maxBufferBytes with no length streams to one object, nothing lost', big.status === 200 && bigEchoed.body === 'abcdefghi', bigEchoed);
+          break;
+        }
         case '/auto': {
           const auto = mongoEdge({ pool: env.MONGO_POOL, uri: `${env.MONGODB_URI}${env.MONGODB_URI.includes('?') ? '&' : '?'}appName=auto`, bson: BSON, location: 'auto', waitUntil: (p) => ctx.waitUntil(p) });
           const hint = await auto.placement();
@@ -313,7 +353,7 @@ export default {
           return Response.json({ ok: errors === 0, lat, busy, errors, counters: e.stats().counters, checks: [] });
         }
         default:
-          return new Response('routes: /crud /concurrent /rpc /nobson /busy /cursor /tx /idem /dynamic /coordinator /limits /auto /load', { status: 404 });
+          return new Response('routes: /crud /concurrent /rpc /nobson /busy /cursor /tx /idem /dynamic /coordinator /limits /route-body /auto /load', { status: 404 });
       }
     } catch (error) {
       check('route threw', false, { name: (error as Error)?.name, message: (error as Error)?.message, stack: (error as Error)?.stack?.split('\n').slice(0, 4) });

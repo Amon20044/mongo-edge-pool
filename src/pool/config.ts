@@ -1,8 +1,11 @@
 // Pool settings from Worker vars, validated. A missing or invalid value falls back to its default and
 // is reported in `warnings`, never thrown: a typo in a var must not take production down.
 
-/** Cloudflare location hints: https://developers.cloudflare.com/durable-objects/reference/data-location/ */
-export const LOCATION_HINTS: readonly string[] = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me']);
+/**
+ * Cloudflare location hints: https://developers.cloudflare.com/durable-objects/reference/data-location/
+ * `apac-ne` (North-East Asia) and `apac-se` (South-East Asia, Singapore) narrow `apac`.
+ */
+export const LOCATION_HINTS: readonly string[] = Object.freeze(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'apac-ne', 'apac-se', 'oc', 'afr', 'me']);
 
 type IntegerKey = 'size' | 'cells' | 'idleMs' | 'maxInFlight' | 'maxAttempts' | 'hintTtlMs' | 'maxConnections' | 'reserveConnections' | 'objectConnections' | 'replicaSetMembers';
 

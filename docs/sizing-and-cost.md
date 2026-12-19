@@ -61,6 +61,26 @@ To size from your own numbers:
 A larger `POOL_SIZE` costs nothing while traffic is low, because objects at the end of the list stay
 asleep.
 
+### From a connection budget: `planFromBudget`
+
+When the limit is your cluster's connections, let `planFromBudget` do the arithmetic:
+
+```js
+import { planFromBudget } from 'mongo-edge-pool';
+
+// 154 sockets per replica-set member for this app, pools of 8, 3 objects outside the routing range.
+const plan = planFromBudget({ budget: 154, maxPoolSize: 8, reservedObjects: 3 });
+// { objects: 12, maxPoolSize: 8, connections: 150, fits: true, warnings: [] }
+const shards = plan.objects || 2; // 0 means the input was invalid: keep your default, log plan.warnings
+```
+
+Each object that may wake owns one client: `maxPoolSize` operation sockets plus 2 monitoring
+sockets on each member. `budget` is per member by default (dedicated Atlas tiers, self-hosted).
+Atlas M0 and Flex limit the whole cluster, so pass `scope: 'cluster'` and every member's monitors
+are counted. Pass `objects` to fix the number of objects; the budget then lowers `maxPoolSize`. The
+plan counts no deploy overlap, so keep that headroom outside `budget`. It never throws: a typo in a
+Worker var gives `objects: 0` and a warning instead of an error at startup.
+
 ## Estimate the cost
 
 Durable Objects are billed for requests and for duration, which is the time an object spends in

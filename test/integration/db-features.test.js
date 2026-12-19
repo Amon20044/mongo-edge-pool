@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { MongoClient, ObjectId, BSON } from 'mongodb';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { mongoEdge, defineMongoObject, MongoEdgeError, MongoEdgeBusyError, bsonBinaryCodec } from '../../dist/db/index.js';
+import { LOCATION_HINTS } from '../../dist/index.js';
 import { poolNamespace } from '../helpers.js';
 
 let rs;
@@ -230,8 +231,8 @@ test('location auto: one measurement for the deployment, then every object uses 
   const isolates = Array.from({ length: 15 }, () => ({ ...pool, get: pool.get, idFromName: pool.idFromName }));
   const placed = await Promise.all(isolates.map((p) => client(p, { location: 'auto' }).placement()));
   assert.equal(new Set(placed).size, 1, 'everyone agrees');
-  assert.ok(['wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'oc', 'afr', 'me'].includes(placed[0]));
-  assert.equal(pool.calls.get('probe'), 9, 'nine regions probed once, not once per isolate');
+  assert.ok(LOCATION_HINTS.includes(placed[0]));
+  assert.equal(pool.calls.get('probe'), LOCATION_HINTS.length, 'every region probed once, not once per isolate');
   assert.equal(pool.calls.get('placementSet'), 1);
   await client(isolates[0], { location: 'auto' }).db('it_place').collection('c').countDocuments();
   const poolObjects = [...pool.hints].filter(([name]) => /^mongo-[a-z0-9]+-\d+$/.test(name));

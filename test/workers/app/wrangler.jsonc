@@ -10,13 +10,15 @@
       { "name": "MONGO_POOL", "class_name": "MongoPool" },
       { "name": "MONGO_POOL_NOBSON", "class_name": "MongoPoolNoBson" },
       { "name": "MONGO_POOL_NOBOARD", "class_name": "MongoPoolNoBoard" },
-      { "name": "MONGO_POOL_COORD", "class_name": "MongoPoolCoord" }
+      { "name": "MONGO_POOL_COORD", "class_name": "MongoPoolCoord" },
+      { "name": "ECHO_HOST", "class_name": "EchoHost" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["MongoPool", "MongoPoolNoBson"] },
     { "tag": "v2", "new_sqlite_classes": ["MongoPoolNoBoard", "MongoPoolMongoBoard", "MongoCoordinator", "MongoPoolCoord"] },
-    { "tag": "v3", "deleted_classes": ["MongoPoolMongoBoard", "MongoCoordinator"] }
+    { "tag": "v3", "deleted_classes": ["MongoPoolMongoBoard", "MongoCoordinator"] },
+    { "tag": "v4", "new_sqlite_classes": ["EchoHost"] }
   ],
   "vars": { "POOL_SIZE": "3", "POOL_IDLE_MS": "60000", "POOL_MAX_INFLIGHT": "64", "POOL_MAX_CONNECTIONS": "200" }
 }

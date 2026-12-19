@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPoolHost, createConnection, LOAD_HEADER, BUSY_HEADER, resetObjectLocation } from '../dist/index.js';
+import { createPoolHost, createConnection, LOAD_HEADER, BUSY_HEADER, WAIT_HEADER, resetObjectLocation } from '../dist/index.js';
 import { tick } from './helpers.js';
 
 // objectLocation() would call Cloudflare's trace endpoint; tests run with timing off or a stubbed fetch.
@@ -229,4 +229,22 @@ test('router: a large or unknown-length body is streamed once, marked to wait, n
   const out = await route2(new Request('https://api.test/upload', { method: 'POST', body: big, headers: { 'content-length': String(big.length) } }), { router, stub, maxAttempts: 3 });
   assert.equal(await out.text(), `10000:${big.length}`);
   assert.deepEqual(seen, [0], 'one object, one attempt');
+});
+
+test('timing: queue;dur only when the request really waited for a slot', async (t) => {
+  resetObjectLocation();
+  t.after(resetObjectLocation);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('fl=1\ncolo=SIN\n');
+  t.after(() => (globalThis.fetch = realFetch));
+  const db = fakeClient();
+  const host = createPoolHost({ open: db.open, close: db.close, maxInFlight: 1 });
+  const plain = await host.serve(new Request('https://x/1'), async () => new Response('1'));
+  assert.doesNotMatch(plain.headers.get('server-timing'), /queue/, 'no wait, no queue entry');
+  const release = host.hold();
+  const queued = host.serve(new Request('https://x/2', { headers: { [WAIT_HEADER]: '1000' } }), async () => new Response('2'));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  release();
+  assert.match((await queued).headers.get('server-timing'), /queue;dur=[\d.]+/);
+  await host.close();
 });
