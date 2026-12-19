@@ -260,7 +260,9 @@ export default {
         case '/limits': {
           // Deadline: a slow read stops on the server.
           const slow = mongoEdge({ pool: env.MONGO_POOL, uri: env.MONGODB_URI, bson: BSON, timeoutMs: 300 }).db('mep_e2e').collection(`slow_${run}`);
-          await slow.insertMany(Array.from({ length: 40 }, (_, i) => ({ i })));
+          // Seed through the normal client: the 300 ms deadline is for the slow read only (a cold
+          // connection on a CI runner can take longer than that for the insert).
+          await db.collection(`slow_${run}`).insertMany(Array.from({ length: 40 }, (_, i) => ({ i })));
           const t0 = Date.now();
           let timedOut = false;
           try {
