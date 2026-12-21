@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "mongo-edge-pool": "file:../..",
-    "mongodb": "^7.0.0"
+    "mongodb": "^7.10.1"
   },
   "devDependencies": {
     "wrangler": "^4.50.0"
